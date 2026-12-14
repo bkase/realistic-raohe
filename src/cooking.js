@@ -1,5 +1,5 @@
 import { PI, tau, charcoal, ink, paper, bamboo } from './stall-kit.js'
-import { vessel, leaf } from './kitchen.js'
+import { vessel, leaf, organic } from './kitchen.js'
 
 // All preparation stations share the same worktop reference H. A second
 // portion of each cooked dish lives in the illuminated case to the left.
@@ -22,7 +22,6 @@ export function cook(c){
   const tofu=surface('fried')
   const coal=mat(0xeb3406,'glow'), lava=mat(0xff8a0c,'glow')
   const roast=[0xe6a044,0xf4bd65,0xd78c37,0xd0892d,0xf0bd70]
-  const garnish=[0x8aaf3e,0x358029,0x709c31,0xd6e894,0x4e9437]
   const casing=mat(0xba2027,'coat')
   const white=glaze(0xfff3d9)
   function tray(x,y,z,w,d,rack=false){
@@ -72,8 +71,35 @@ export function cook(c){
       }
       bend(steel,[[x+side*(radius-.01),h,z-.07],[x+side*(radius+.045),h,z-.067],[x+side*(radius+.045),h,z+.067],[x+side*(radius-.01),h,z+.07]],.007,6)
     }
-    rod(steel,[x-.037,y+height,z],[x-.13,y+height+.24,z-.07],.009)
-    rod(ink,[x-.11,y+height+.19,z-.05],[x-.16,y+height+.34,z-.10],.017)
+    // A ladle set across the rolled lip. Its scoop hooks over one side,
+    // while the worn lacquer grip extends past the opposite edge.
+    if(R>.22){
+      const handle=y+h+.017
+      const dx=R*.764
+      const scoopX=x+dx, scoopZ=z-.037
+      vessel(c,washed,scoopX,handle-.065,scoopZ,[[.009,0],[.041,.009],[.064,.029],[.073,.068],
+        [.068,.07],[.058,.033],[.039,.014],[.005,.006]],21)
+      ring(steel,scoopX,handle+.004,scoopZ,.071,.0045,20)
+      cyl(brothBase,scoopX,handle-.038,scoopZ,.052,.003,.05,18)
+      const gripX=x-R-.132, gripZ=z-.127
+      rod(steel,[scoopX-.065,handle,scoopZ],[gripX,handle,gripZ],.0085,8)
+      rod(mat(0x441a12,'coat'),[x-R+.033,handle,z-.101],[gripX,handle,gripZ],.016,8)
+      ring(steel,gripX-.019,handle,gripZ-.003,.014,.004,11)
+    }else{
+      // Short-handled wire strainer resting on the noodle pot.
+      const sx=x+.028,sz=z-.039
+      const by=y+h+.014
+      ring(washed,sx,by,sz,.108,.004,24)
+      for(let i=1;i<5;i++)ring(darkSteel,sx,by-.012*i,sz,.108-i*.008,.0017,16,4)
+      for(let i=0;i<9;i++){
+        const a=i*2.4
+        rod(steel,[sx+.107*Math.cos(a),by,sz+.107*Math.sin(a)],
+          [sx+.043*Math.cos(a),by-.107,sz+.043*Math.sin(a)],.0015)
+      }
+      for(const a of [-.019,.019])rod(steel,[sx+.105,by,sz+a],[sx+.173,by,sz+a*.6],.004)
+      rod(mat(0x623818,'coat'),[sx+.16,by,sz],[sx+.289,by+.005,sz],.013,8)
+      rod(steel,[sx-.102,by,sz],[x-R-.011,by,sz],.005)
+    }
   }
   function bubbles(x,y,z,rad,count){
     for(let i=0;i<count;i++){
@@ -81,17 +107,11 @@ export function cook(c){
       fxPoint(rad>.27?'foam':'bubbles',x+Math.cos(a)*d,y,z+Math.sin(a)*d,{rate:1.3+3*r(),r:.003+r()*.01,dx:.012*r()-.006,dz:.012*r()-.006})
     }
   }
-  function shower(x,y,z,rad,palette,count,size=.008){
-    for(let i=0;i<count;i++){
-      const a=r()*tau,d=Math.sqrt(r())*rad
-      box(pick(palette),x+Math.cos(a)*d,y+r()*.003,z+Math.sin(a)*d,size*.63,size*.6,size*(1+r()))
-        .rotation.set(.26*r(),tau*r(),.24*r())
-    }
-  }
+  const shower=scatter.bind(null,c)
   function bun(x,y,z){
     const size=.061+.008*r()
     const color=pick(roast)
-    const crust=c.cut(color===roast[2]?surface('bun',0xffd6ae):bread,x,y,z,size,.044,size*.91)
+    const crust=organic(c,'bun',color===roast[2]?surface('bun',0xffd6ae):bread,x,y,z,size,.046,size*.91,Math.floor(jitter()*4))
     crust.rotation.set(.06,r()*tau,r()*.25)
     for(let i=0;i<26;i++){
       const a=tau*r(),d=Math.sqrt(r())*.87
@@ -120,9 +140,7 @@ export function cook(c){
     ring(burnt,x,y+.252,z,R*.7,.027,44,8)
     ring(steel,x,y+.24,z,R*.969,.013,34)
     ring(darkSteel,x,y+.263,z,R*.922,.008,34)
-    const casing=cyl(ink,x,y+.11,z,R*.68,.218,R*.68,30,true)
-    // The camera looks into the cylinder, so the firebrick wall faces in.
-    casing.material=mat(0x321c15,'fabric')
+    vessel(c,burnt,x,y,z,[[R*.697,.225],[R*.675,.142],[R*.641,.017]],32)
     cyl(coal,x,y+.025,z,R*.7,.016,R*.7,25)
     for(let i=0;i<38;i++){
       const a=r()*tau,d=Math.sqrt(r())*R*.65
@@ -133,8 +151,9 @@ export function cook(c){
     for(let i=0;i<8;i++){
       const a=tau*i/8
       const tint=pick(roast)
-      const o=c.cut(tint===roast[2]?surface('bun',0xffdda2):bread,x+Math.cos(a)*R*.558,y+.131+r()*.056,z+Math.sin(a)*R*.558,.035,.062,.058)
-      o.rotation.set(.12,-a,.29,'YXZ')
+      const o=organic(c,'bun',tint===roast[2]?surface('bun',0xffdda2):bread,
+        x+Math.cos(a)*R*.553,y+.129+r()*.057,z+Math.sin(a)*R*.553,.061,.041,.059,i%4)
+      o.rotation.set(.06,-a,1.77+jitter()*.16,'YXZ')
       for(let k=0;k<24;k++){
         const phi=tau*jitter(),d=.92*Math.sqrt(jitter())
         const u=.059*d*Math.cos(phi), v=.055*d*Math.sin(phi)
@@ -165,9 +184,9 @@ export function cook(c){
     for(let i=0;i<36;i++){
       dot(glaze(0x64401d),r()*1.07-.51,y+.001,z+r()*.54-.27,.009+.029*r(),.0018,.008+.011*r())
     }
-    box(steel,.474,y+.013,z-.096,.104,.004,.124).rotation.x=-.06
-    rod(darkSteel,[.474,y+.014,z-.13],[.507,y+.106,z-.237],.011)
-    rod(ink,[.507,y+.106,z-.237],[.539,y+.179,z-.321],.019)
+    box(washed,.474,y+.007,z-.096,.104,.004,.124).rotation.x=-.06
+    rod(darkSteel,[.474,y+.009,z-.13],[.509,y+.049,z-.245],.009)
+    rod(ink,[.508,y+.049,z-.245],[.539,y+.083,z-.368],.017)
     heat(0,y+.03,z,.34,.72,'oil')
     heat(-.147,y+.026,z-.03,.14,.44,'steam')
     return y
@@ -210,12 +229,28 @@ export function cook(c){
       const thick=.016+r()*.014
       bit(ember,x,H+.171,zz,.025+jitter()*.022,thick,.032+jitter()*.015).rotation.set(.24*jitter(),r()*PI,.12)
       // The orange core is mostly buried under an irregular ashy shell.
-      if(hot || jitter()>.25)bit(jitter()>.71?0x726456:charcoal,x+.011*jitter(),H+.185,zz-.009,
-        .018+.023*jitter(),.013+.009*jitter(),.024+jitter()*.023).rotation.set(.26,jitter()*PI,.24)
+      if(hot || jitter()>.25){
+        const ash=jitter()>.71?0x645449:charcoal
+        bit(ash,x+.011*jitter(),H+.185,zz-.009,
+          .018+.023*jitter(),.013+.009*jitter(),.024+jitter()*.023).rotation.set(.26,jitter()*PI,.24)
+        if(hot){
+          c.cut(surface('cast',ash===charcoal?0x968477:0xfaf8d5),x-.012,H+.198,zz+.007,
+            .024+jitter()*.022,.013+jitter()*.006,.029).rotation.set(.24,jitter()*PI,.22)
+          for(let j=0;j<4;j++){
+            bit(j%2?0x62534d:charcoal,x+.055*(jitter()-.5),H+.212,zz+.038*(jitter()-.5),
+              .008,.003,.005+jitter()*.006).rotation.y=PI*jitter()
+          }
+        }
+      }
     }
     for(let i=0;i<18;i++){
       const zz=z-.243+i*.028
       rod(burnt,[-.535,H+.228,zz],[.535,H+.228,zz],.0048,6)
+    }
+    // Sticky lacquer and crumbs adhere to the outside of the hot grate.
+    for(let k=0;k<83;k++){
+      const xx=jitter()-.5,zz=z-.243+Math.floor(jitter()*18)*.028
+      bit(k%4?0x2a170f:0x7d3b17,xx,H+.23,zz,.007+.02*jitter(),.002+.005*jitter(),.004).rotation.y=jitter()*.2
     }
     for(let side of [-1,1])for(let j=0;j<5;j++){
       const x=side*(.073+.094*j)
@@ -230,51 +265,88 @@ export function cook(c){
     light(0,H+.257,z,0xff650b,.72,1.66)
     return H+.232
   }
-  function sausage(x,y,z){
-    const m=grilled(pick([0xcd381c,0xea5332,0xe04027,0xb92c17,0xf95a34]))
-    x+=(jitter()-.5)*.014;z+=(jitter()-.5)*.026
-    const b=[x-.008,y+.023,z-.087],e=[x+.007,y+.023,z+.087]
-    bend(m,[b,[x+.014,y+.025,z-.044],[x+.017,y+.025,z+.032],e],.023,7,8)
-    dot(m,...b,.023);dot(m,...e,.023)
-    for(let k=0;k<3;k++){
-      box(0x6b210d,x+.013,y+.047,z-.047+k*.041,.022,.002,.004).rotation.y=.44
+  // Turn the complete portion so grill marks, tentacles and skewers
+  // share the same rotation, including bends in the tube geometry.
+  function turn(start,x,z,a){
+    const cos=Math.cos(a),sin=Math.sin(a)
+    for(let k=start;k<c.group.children.length;k++){
+      const o=c.group.children[k]
+      const dx=o.position.x-x,dz=o.position.z-z
+      o.position.x=x+dx*cos+dz*sin
+      o.position.z=z-dx*sin+dz*cos
+      o.rotation.reorder('YXZ')
+      o.rotation.y+=a
     }
   }
+  function sausage(x,y,z){
+    const start=c.group.children.length
+    const m=grilled(pick([0xcd381c,0xea5332,0xe04027,0xb92c17,0xf95a34]))
+    x+=(jitter()-.5)*.014;z+=(jitter()-.5)*.026
+    const bendX=.007+jitter()*.014
+    const b=[x-bendX*.61,y+.023,z-.077-jitter()*.015],e=[x+.007,y+.023,z+.079+jitter()*.011]
+    bend(m,[b,[x+bendX,y+.025,z-.044],[x+bendX+.004,y+.025,z+.032],e],.023,7,8)
+    dot(m,...b,.023);dot(m,...e,.023)
+    for(let k=0;k<3;k++){
+      const zz=z-.04+k*.037+.008*jitter()
+      dot(0x6b210d,x+bendX,y+.047,zz,.008+jitter()*.005,.0019,.0027).rotation.y=.34+jitter()*.17
+    }
+    turn(start,x,z,(jitter()-.5)*.192)
+  }
   function squid(x,y,z){
+    const start=c.group.children.length
     const m=surface('squid',jitter()>.5?0xffede9:0xf7d6bb)
-    const tilt=(jitter()-.5)*.196
-    rod(bamboo,[x-.138*tilt,y+.014,z-.138],[x+.3*tilt,y+.014,z+.3],.004)
-    ball(m,x,y+.029,z+.045,.07,.031,.125).rotation.y=tilt
-    for(let i=0;i<6;i++){
-      const zz=z-.023+i*.027
-      const top=y+.031+.027*Math.sqrt(1-((zz-z-.045)/.128)**2)
-      const angle=(jitter()-.5)*.15
-      dot(m,x+tilt*(zz-z),top-.005,zz,.063-Math.abs(i-2.5)*.004,.011,.011).rotation.y=angle+tilt
-      dot(food(0x451a0a),x-.006,top+.001,zz-.009,.042-Math.abs(i-2.5)*.004,.002,.002).rotation.y=angle+tilt
+    const width=.063+.016*jitter(),len=.117+.014*jitter()
+    const variant=Math.floor(jitter()*4)
+    rod(bamboo,[x,y+.018,z-.138],[x,y+.018,z+.27+.053*jitter()],.004)
+    organic(c,'squid',m,x,y+.025,z+.045,width,.032,len,variant)
+    for(let i=-3;i<=3;i++){
+      const w=(i*tau-variant)/28
+      const zz=z+.045+w*len
+      const top=y+.025+.032*Math.sqrt(1-w*w)
+      const half=width*(1-.33*w)*Math.sqrt(1-w*w)*.76
+      const angle=.087+jitter()*.086
+      // A knife cut curls up at one edge as the mantle contracts.
+      const dx=x+.007*w*w
+      dot(m,dx,top-.004,zz-.008,half,.008,.009).rotation.y=angle
+      dot(food(i%2?0x49180d:0x75311a),dx-.004,top-.004,zz,half*.94,.002,.0027).rotation.y=angle
+      for(let k=0;k<6;k++){
+        const d=jitter()*1.6-.8
+        bit(k%3?0x431a0d:0xfecb85,dx+half*d,top+.004-.009*d*d,zz-.008-angle*half*d,.002+.004*jitter(),.0017,.002)
+      }
     }
     dot(m,x,y+.022,z-.087,.042,.024,.045)
     for(let i=0;i<7;i++){
-      const tip=x+(i-3)*.022+(jitter()-.5)*.023
+      const tip=x+(i-3)*.022+(jitter()-.5)*.033
+      const twist=(i%3===0?-1:1)*(.01+jitter()*.013)
+      const end=z-.19+jitter()*.036
       bend(m,[[x,y+.022,z-.107],[x+(i-3)*.018,y+.011,z-.145],
-        [tip,y+.013,z-.197+.026*r()],[tip+.014,y+.031,z-.21+.025*r()],
-        [tip+.017,y+.024,z-.187]],.005+jitter()*.004,8)
+        [tip,y+.013,z-.197+.026*r()],[tip+twist,y+.031,z-.21+.025*r()],
+        [tip+twist*1.24,y+.019+jitter()*.02,end]],.005+jitter()*.004,9)
+      for(let j=0;j<3;j++)bit(food(0xffca8b),x+(i-3)*.018+j*.002,y+.018,z-.145-.006*j,.0028,.0021,.0029)
     }
     for(let i of [-1,1]){
       dot(m,x+i*.041,y+.013,z+.114,.03,.011,.06).rotation.y=-i*.55
       dot(0x29211e,x+i*.024,y+.04,z-.091,.008)
     }
+    turn(start,x,z,(jitter()-.5)*.218)
   }
   function meat(x,y,z){
-    z+=(jitter()-.5)*.055
+    const start=c.group.children.length
+    z+=(jitter()-.5)*.077
     const skew=(jitter()-.5)*.062
     rod(bamboo,[x-.181*skew,y+.022,z-.181],[x+.317*skew,y+.022,z+.317],.004)
     for(let i=0;i<8;i++){
-      const zz=z-.163+i*.043
+      const zz=z-.163+i*.043+.01*(jitter()-.5)
       const xx=x+(zz-z)*skew+(jitter()-.5)*.008
       const m=surface(i%3===0?'squid':'beef',pick([0xf7c19c,0xffe1aa,0xffd9cc,0xffffff]))
       const h=.016+.016*jitter()
       c.cut(m,xx,y+.022,zz,.026+jitter()*.007,h,.025).rotation.set(jitter()*.46,r()*.62,jitter()*.65)
-      dot(grilled(0xffcd83),xx+.014,y+.035,zz,.011,.009,.016)
+      dot(grilled(0xffcd83),xx+.012,y+.032,zz,.011,.009,.016)
+      if(i%4===1){
+        const stripe=[]
+        for(let n=-2;n<=2;n++)stripe.push([xx+.011*n,y+.022+h*(1-.1*n*n),zz+.007*Math.sin(n*2)])
+        bend(glaze(i===1?0xd57432:0xf1ac6f),stripe,.0045,6,4)
+      }
       for(let k=0;k<5;k++){
         const a=tau*jitter(),rho=.74*Math.sqrt(jitter())
         dot(k%3?0x491b0e:0xffdda1,xx+.026*rho*Math.cos(a),y+.022+h*(1-.57*rho*rho),
@@ -282,6 +354,7 @@ export function cook(c){
       }
       if(i%3===0)shower(xx,y+.022+h,zz,.022,garnish,3)
     }
+    turn(start,x,z,(jitter()-.5)*.101)
   }
   function fry(sweet){
     const y=H+.285
@@ -356,47 +429,7 @@ export function cook(c){
   function noodles(x,y,z){
     const height=bowl(x,y,z,.137)
     cyl(brothBase,x,height-.018,z,.128,.012,.126,36)
-    // Ribbon noodles diving into the stock and emerging at different angles.
-    for(let i=0;i<8;i++){
-      const a=r()*PI
-      const radius=.034+r()*.057,phase=r()*tau
-      const width=.0028+r()*.0018,off=(r()-.5)*.044
-      let points=[]
-      for(let j=0;j<14;j++){
-        const phi=a+j*.469
-        const rad=radius+.013*Math.cos(phase+.87*j)
-        points.push([x+Math.cos(phi)*rad+off,
-          height+.004+.014*Math.sin(phase+.87*j)-.021*Math.abs((j-6.5)/6.5),
-          z+.74*Math.sin(phi)*rad+.014*Math.sin(phase+.36*j)])
-      }
-      bend(glaze(i%3===0?0xf6c579:0xeedba2),points,width,18,5)
-    }
-    for(let i=0;i<5;i++){
-      const a=1.85+.673*i
-      const xx=x+Math.sin(a)*.076,zz=z+Math.cos(a)*.071
-      const m=pick([beef,beef,surface('beef',0xeac7aa)])
-      const l=.029+jitter()*.012
-      c.cut(m,xx,height+.004,zz,l,.019,.025).rotation.set(r()*.43,a+r()*.57,-.3+jitter()*.6)
-      if(i%2===0){
-        const stripe=[]
-        for(let j=-2;j<3;j++)stripe.push([xx+.008*j,height+.021-.0015*j*j,zz+.006*Math.sin(j*2)])
-        bend(food(0xd8935d),stripe,.002,6,4)
-      }
-    }
-    for(let i=-1;i<3;i++){
-      const angle=1.185+i*.233
-      const ax=x+.004,az=z+.011
-      const bx=ax+Math.sin(angle)*.067,bz=az+Math.cos(angle)*.067
-      bend(glaze(i%2===0?0xc9df81:0xd3ebad),[[ax,height-.011,az],
-        [ax+(bx-ax)*.65,height+.009,az+.01],[bx,height+.015,bz]],.009,5)
-      leaf(c,bx,height+.015,bz,angle,.03-.04*i,.056,.019,i%2?0x437415:0x51952e,i+1)
-    }
-    shower(x-.014,height+.008,z,.037,garnish,21)
-    for(let j=0;j<9;j++){
-      const a=j*2.4
-      ring(glaze(j===2?0xe5370a:0x659e1d),x-.028+.029*Math.sin(a),height+.018,
-        z+.028*Math.cos(a),.005,.0015,7,3).rotation.z=jitter()*.65
-    }
+    noodleToppings(c,x,height,z,jitter)
     heat(x,height+.022,z,.067,.22)
   }
   function soupStand(noodle){
@@ -440,32 +473,18 @@ export function cook(c){
   }
 
   function fruitStand(){
-    const palettes=[
-      [0xbad463,0x9ac158,0xd7df72], [0xf4a62e,0xec671a,0xffbf35],
-      [0xac171e,0xde3228,0xc6391d], [0xff9638,0xe87118,0xf8891a],
-      [0xf1ce3b,0xefbb30,0xffac21], [0x72a746,0x86bc37,0xafc449],
-      [0xcd236d,0xe5285c,0xef3d76], [0xe6a844,0xaebb39,0xec8b18]
-    ]
-    // The rear shelves carry the large fruit. Split watermelons, pineapple
-    // crowns and dragon fruit scales break up the outline of the display.
+    const species=['guava','mango','apple','citrus','watermelon','pineapple','dragon','mango']
+    // Heights taper independently of diameter so the bins read as different
+    // crops, with the softer fruit piled more loosely and less deeply.
+    const scale=[1.13,1.34,.98,.984,1.03,1.52,1.26,1.09]
+    const tint=[0xffffff,0xeacbbe,0xe0ffdf,0xffedd6,0xffffff,0xe4eddf,0xffd2c2]
     function melon(x,y,z,radius){
-      const green=mat(0x356634,'peel')
-      const m=ball(green,x,y,z,radius,radius*.956,radius*.91)
-      m.rotation.y=.3
-      for(let j=0;j<11;j++){
-        const a=tau*j/11
-        const stripe=[]
-        for(let k=0;k<10;k++){
-          const p=-1.31+2.64*k/9
-          const t=a+.054*Math.sin(p*11+j)
-          stripe.push([x+radius*Math.cos(p)*Math.cos(t),y+.95*radius*Math.sin(p),z+.91*radius*Math.cos(p)*Math.sin(t)])
-        }
-        bend(mat(j%2?0x234529:0x86a04b,'peel'),stripe,.005+jitter()*.003,11,4)
-      }
-      dot(0x593918,x,y+radius*.941,z,.011,.006,.008)
+      organic(c,'watermelon',surface('watermelon'),x,y,z,radius,radius*.956,radius*.91)
+        .rotation.set(.28,.3,-.52)
+      dot(0x593918,x+.055,y+radius*.793,z+.038,.008,.005,.008)
     }
     function cutMelon(x,y,z){
-      const m=mat(0x255721,'peel')
+      const m=surface('watermelon',0xdaf8bc)
       const points=[]
       for(let k=0;k<=10;k++){
         const a=k*PI*.05
@@ -474,7 +493,7 @@ export function cook(c){
       const tilt=.737
       vessel(c,m,x,y,z,points,30).rotation.x=tilt
       cyl(0xd9f2ab,x,y,z,.118,.005,.118,31).rotation.x=tilt
-      cyl(mat(0xff3931,'food'),x,y+.002,z+.002,.108,.005,.108,32).rotation.x=tilt
+      cyl(surface('slice'),x,y+.002,z+.002,.108,.005,.108,40).rotation.x=tilt
       for(let j=0;j<28;j++){
         const a=j*2.4,r=.033+.059*jitter()
         const dx=r*Math.cos(a),dz=r*Math.sin(a)
@@ -494,48 +513,49 @@ export function cook(c){
         for(let k=0;k<11;k++)box(m,x+(k-5)*.025,y+.048,z0+.158,.007,.054,.008)
         for(let j=-1;j<=1;j++)box(m,x,y+.049+j*.023,z0+.157,.274,.007,.006)
         rounded(m,x,y+.09,z0,.314,.016,.319,.006)
-        box(0x543624,x,y+.099,z0,.29,.003,.296)
+        box(0x443e24,x,y+.099,z0,.29,.003,.296)
+        // Folded anti-bruising foam sheets lining the crate, with one curled corner.
+        for(let k=0;k<4;k++){
+          const tip=.138-.01*k
+          box(k%2===1?0x6d8252:0x837453,x,y+.104,z0+tip,.283,.003,.012)
+            .rotation.x=-.17+.029*k
+        }
         if(row&&col===0){
           melon(x-.03,y+.213,z0-.031,.115)
           cutMelon(x+.035,y+.346,z0+.031)
         }
         if(row&&col===1)for(let k=0;k<3;k++){
           const xx=x+(k-1)*.093,zz=z0+(k%2===0?-.058:.064)
-          const h=.101+.029*jitter()
-          c.cut(mat(0xca8a21,'food'),xx,y+.092+h,zz,.071,h,.071)
-          for(let j=0;j<8;j++){
-            const a=j*2.4
-            for(let m=0;m<4;m++){
-              const angle=a+m*.34
-              bit(j%2?0x996322:0x77923c,xx+Math.cos(angle)*.066,
-                y+.137+m*.042,zz+Math.sin(angle)*.066,.015,.013,.016)
-            }
-          }
-          for(let j=0;j<12;j++)leaf(c,xx,y+.074+2*h,zz,j*2.4,-.68-.715*jitter(),
-            .09+.106*jitter(),.018,j%2?0x416f29:0x768c36,j%4)
+          const h=.095+.023*jitter()
+          organic(c,'pineapple',surface('pineapple'),xx,y+.101+h*.87,zz,.07,h,.07,k).rotation.y=1.75*k
+          for(let j=0;j<16;j++)leaf(c,xx,y+.072+1.88*h,zz,j*2.399,-.62-.804*jitter(),
+            .087+.119*jitter(),.014,j%2?0x51652c:0x6b7c41,j%4)
         }
         const kind=col+4*row
         for(let layer=0;layer<3;layer++)for(let a=0;a<4-layer;a++)for(let b=0;b<4-layer;b++){
           const angle=layer>0?r():0
           if(row&&col<2)continue
-          if(layer===2&&jitter()<.27)continue
-          const xx=x+(a-1.5+.5*layer)*.071+.018*(jitter()-.5)
-          const yy=y+.128+layer*.053+.009*(jitter()-.5)
-          const zz=z0+(b-1.5+.5*layer)*.071+.018*(jitter()-.5)
-          const h=.03+jitter()*.01+(col===0||col===1?.01:0)
-          const radius=.032+jitter()*.009
-          const tint=palettes[kind][Math.floor(jitter()*3)]
-          const fruit=ball(mat(tint,'peel'),xx,yy,zz,radius,h,.035)
-          fruit.rotation.set(jitter()*.37-.16,jitter()*tau,jitter()*.62-.28)
+          if(layer===2&&(kind===7||jitter()<.46))continue
+          const name=species[kind]
+          const xx=x+(a-1.5+.5*layer)*.071+.013*(jitter()-.5)
+          const yy=y+.104+scale[kind]*(.029+layer*(kind===1?.043:.051))+.006*(jitter()-.5)
+          const zz=z0+(b-1.5+.5*layer)*.071+.021*(jitter()-.5)
+          const h=(.031+jitter()*.007)*scale[kind]
+          const radius=.031+jitter()*.0073
+          const color=tint[Math.floor(jitter()*tint.length)]
+          const fruit=organic(c,name,surface(name,color),xx,yy,zz,radius,h,.035,(a+b+layer)%3)
+          fruit.rotation.set(jitter()*.54-.29,jitter()*tau,jitter()*.83-.42)
+          if(kind===1)fruit.rotation.z+=.38*Math.sin(a*1.92+b*.88+layer)
+          if(layer===0)contact(xx,y+.101,zz,radius*3.06,.086)
           if(kind===6){
-            for(let n=0;n<4;n++){
+            for(let n=0;n<5;n++){
               const a=2.4*n+xx
-              bit(0x88a028,xx+.032*Math.cos(a),yy+.013,zz+.032*Math.sin(a),.006,.016,.007)
-                .rotation.z=.47*Math.cos(a)
+              leaf(c,xx+.027*Math.sin(a),yy+.011,zz+.027*Math.cos(a),a,-1.1,.024,.006,
+                n%2?0xc88554:0xb7ba48,n%3)
             }
           }
           if(layer>0&&kind===2){
-            rod(0x4b3620,[xx,yy+h*.82,zz],[xx+.003,yy+h+.011,zz+.005],.0023)
+            rod(0x4b3620,[xx,yy+h*.63,zz],[xx+.003,yy+h+.007,zz+.005],.0023)
           }
           if(layer>0&&jitter()>.48){
             leaf(c,xx,yy+h-.005,zz,angle*tau,-.26,.032,.009,kind===6?0x827b29:0x427224,layer)
@@ -552,10 +572,11 @@ export function cook(c){
       for(let j=0;j<4;j++){
         const x=display-.228+i*.15,zz=z-.173+j*.115
         const tint=i===1?0xf72731:i===3?0xefe9ab:0xffb219
-        cyl(glass,x,H+.11,zz,.059,.14,.048,12)
+        cyl(glass,x,H+.11,zz,.059,.14,.048,14)
+        ring(white,x,H+.181,zz,.059,.0018,12,3)
         for(let l=0;l<7;l++){
           const a=l*2.4
-          box(glaze(tint),x+Math.cos(a)*.027,H+.119+l*.012,zz+Math.sin(a)*.027,.039,.04,.04).rotation.set(r(),r(),r())
+          box(i===1?surface('slice'):glaze(tint),x+Math.cos(a)*.027,H+.119+l*.012,zz+Math.sin(a)*.027,.039,.04,.04).rotation.set(r(),r(),r())
         }
         rod(bamboo,[x,H+.159,zz],[x+.026,H+.297,zz-.029],.002)
       }
@@ -681,13 +702,26 @@ export function cook(c){
     }
     tray(display,H,z,.727,.542,true)
     for(let row=0;row<3;row++)for(let i=0;i<5;i++){
-      bun(display+(i-2)*.135+r()*.009,H+.078,z-.16+row*.159+r()*.012)
+      bun(display+(i-2)*.135+r()*.009,H+.07,z-.16+row*.159+r()*.012)
     }
-    // Tongs rest on the rear edge rather than pointing into mid-air.
-    rod(steel,[-.267,H+.105,z+.061],[-.461,H+.466,z-.362],.008)
-    rod(steel,[-.206,H+.105,z+.061],[-.455,H+.466,z-.362],.008)
-    rod(ink,[-.401,H+.398,z-.291],[-.474,H+.491,z-.389],.013)
-    bend(darkSteel,[[-.267,H+.105,z+.061],[-.261,H+.075,z+.069],[-.217,H+.072,z+.071],[-.206,H+.105,z+.061]],.007,5)
+    // Folded tongs laid diagonally across the closed oven's metal lid.
+    const rest=H+(c.center?.313:.299)
+    for(const s of [-1,1]){
+      const ax=.13,az=z+.024,ex=.542,ez=z+.165+s*.026
+      rod(washed,[ax,rest,az+s*.008],[ex,rest,ez],.007,7)
+      rod(mat(0x472e1d,'coat'),[ax,rest,az+s*.008],[.282,rest,z+.076+s*.013],.009,6)
+      dot(darkSteel,ex,rest-.003,ez,.028,.008,.012).rotation.y=-.313
+      for(let k=0;k<4;k++)bit(steel,ex+.009*k-.014,rest+.004,ez+.003*k-.004,.002,.003,.008)
+    }
+    bend(steel,[[.16,rest,z+.026],[.12,rest,z+.018],[.121,rest,z+.035],[.15,rest,z+.04]],.006,7)
+    // Fallen sesame seeds and flour collect in the narrow strip of
+    // steel in front of the ovens, with gaps where the worktop was wiped.
+    for(let i=0;i<67;i++){
+      const a=tau*jitter(),d=.113*Math.sqrt(jitter())
+      const xx=(i<45?.014:-.461)+Math.cos(a)*d
+      const zz=z+.285+Math.sin(a)*d*.67
+      bit(i%9===0?0x5d3317:0xe6bf78,xx,H+.0015,zz,.0013+.0027*jitter(),.0013,.0016).rotation.y=a*.71
+    }
   }else if(type===1||type===7){
     const y=griddle()
     for(let i=0;i<3;i++)for(let j=0;j<2;j++){
@@ -711,6 +745,11 @@ export function cook(c){
   }else if(type===3||type===4){
     const y=charcoalGrill()
     tray(display,H,z,.674,.509,true)
+    for(let i=0;i<49;i++){
+      const xx=(jitter()-.54)*.92,zz=z+.281+.08*jitter()
+      const d=.001+.008*jitter()**3
+      bit(glaze(i%2?0x502310:0x8f4622),xx,H+.0013,zz,d,.0014,d*.73).rotation.y=jitter()*PI
+    }
     if(type===3){
       for(let k=0;k<3;k++)squid(-.401+k*.206,y,z+(jitter()-.5)*.068)
       for(let k=0;k<5;k++)meat(.159+k*.077,y,z)
@@ -729,4 +768,79 @@ export function cook(c){
   else if(type===10)tanghulu()
   else if(type===11)drinks()
   else iceStand()
+}
+
+const garnish=[0x8aaf3e,0x358029,0x709c31,0xd6e894,0x4e9437]
+function scatter(c,x,y,z,rad,palette,count,size=.008){
+  const {r,box,pick}=c
+  for(let i=0;i<count;i++){
+    const a=r()*tau,d=Math.sqrt(r())*rad
+    box(pick(palette),x+Math.cos(a)*d,y+r()*.003,z+Math.sin(a)*d,size*.63,size*.6,size*(1+r()))
+      .rotation.set(.26*r(),tau*r(),.24*r())
+  }
+}
+
+// One recipe for the stall display and the bowls under the umbrellas.
+export function noodleToppings(c,x,height,z,jitter=c.r,strand=c.bend){
+  const {r,pick,mat,surface,bend,ring}=c
+  const beef=surface('beef')
+  const food=color=>mat(color,'food'),glaze=color=>mat(color,'glaze')
+  // Ribbon noodles diving into the stock and emerging at different angles.
+  for(let i=0;i<8;i++){
+    const a=r()*PI
+    const radius=.034+r()*.057,phase=r()*tau
+    const width=.0028+r()*.0018,off=(r()-.5)*.044
+    let points=[]
+    for(let j=0;j<14;j++){
+      const phi=a+j*.469
+      const rad=radius+.013*Math.cos(phase+.87*j)
+      points.push([x+Math.cos(phi)*rad+off,
+        height+.004+.014*Math.sin(phase+.87*j)-.021*Math.abs((j-6.5)/6.5),
+        z+.74*Math.sin(phi)*rad+.014*Math.sin(phase+.36*j)])
+    }
+    strand(glaze(i%3===0?0xf6c579:0xeedba2),points,width,18,5)
+  }
+  for(let i=0;i<8;i++){
+    const points=[]
+    const start=(i-4)*.013
+    for(let k=0;k<11;k++){
+      const a=.286*k
+      const d=.066+.025*Math.sin(i*1.1+a*2.1)+.006*Math.sin(k*2.4+i)
+      points.push([x+(d+.012)*Math.cos(a)+start*.39,
+        height-.014+.017*Math.sin(a)+.009*Math.cos(k*1.42+i*2.3),
+        z+d*Math.sin(a)+.016+.008*Math.sin(k*.64+i)])
+    }
+    strand(glaze(i%2?0xefd18a:0xebc07b),points,.0038,14,4)
+  }
+  for(let i=0;i<5;i++){
+    const a=1.85+.673*i
+    const xx=x+Math.sin(a)*.076,zz=z+Math.cos(a)*.071
+    const m=pick([beef,beef,surface('beef',0xeac7aa)])
+    const l=.029+jitter()*.012
+    c.cut(m,xx,height+.004,zz,l,.019,.025).rotation.set(r()*.43,a+r()*.57,-.3+jitter()*.6)
+    if(i%2===0){
+      const stripe=[]
+      for(let j=-2;j<3;j++)stripe.push([xx+.008*j,height+.021-.0015*j*j,zz+.006*Math.sin(j*2)])
+      bend(food(0xd8935d),stripe,.002,6,4)
+    }
+  }
+  for(let i=-1;i<3;i++){
+    const angle=1.185+i*.233
+    const ax=x+.004,az=z+.011
+    const bx=ax+Math.sin(angle)*.067,bz=az+Math.cos(angle)*.067
+    bend(glaze(i%2===0?0xc9df81:0xd3ebad),[[ax,height-.011,az],
+      [ax+(bx-ax)*.65,height+.009,az+.01],[bx,height+.015,bz]],.009,5)
+    leaf(c,bx,height+.015,bz,angle,.09-.11*i,.055,.023,surface('greens',i%2?0xd3ebba:0xffffff),i+1)
+  }
+  scatter(c,x-.014,height+.008,z,.037,garnish,21)
+  for(let j=0;j<9;j++){
+    const a=j*2.4
+    ring(glaze(j===2?0xe5370a:0x659e1d),x-.028+.029*Math.sin(a),height+.018,
+      z+.028*Math.cos(a),.005,.0015,7,3).rotation.z=jitter()*.65
+  }
+  for(let i=0;i<6;i++){
+    const a=i*.52,d=.041+jitter()*.021
+    const xx=x-d*Math.cos(a),zz=z+.011+d*Math.sin(a)
+    ring(glaze(i%2?0xb31a0b:0x789f16),xx,height+.009,zz,.006,.0019,8,4).rotation.z=.7*jitter()
+  }
 }

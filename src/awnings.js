@@ -37,15 +37,25 @@ function roof(c,back,lip,width,eave,high,tint,striped){
   // Valance with a scalloped lower edge and a metal roller behind it.
   for(const v of fronts){
     for(let i=0;i<stripes;i++){
-      const valance=new T.PlaneGeometry(1,1,4,1)
+      const valance=new T.PlaneGeometry(1,1,8,4)
       const {uv,position}=valance.attributes
       for(let j=0;j<position.count;j++){
         const t=uv.getX(j),a=uv.getY(j)
         const [x,y,z]=surface((i+t)/stripes,v)
-        position.setXYZ(j,x,y-(1-a)*(hem+.033*Math.sin(t*PI)),z+(1-a)*.015*Math.sin(i*1.6))
+        const u=(i+t)/stripes
+        const wave=Math.sin(u*124+a*1.7+c.index)+.46*Math.cos(u*81-a*2)
+        position.setXYZ(j,x,y-(1-a)*(hem+.035*Math.sin(t*PI)+.013*Math.sin(17*u+c.index)),
+          z+(1-a)*(.017*wave+.024*Math.sin(u*32)))
       }
       valance.computeVertexNormals()
       mesh(valance,mat(striped && i%2===0?0xf7ebce:tint,'fabric'),0,0,0)
+      // A turned, stitched edge holds a few drops before they fall.
+      const edge=Array.from({length:9},(_,k)=>new T.Vector3().fromBufferAttribute(position,36+k).toArray())
+      c.bend(c.mat(striped?0xdbc8ac:0x392729,'fabric'),edge,.0038,9,4)
+      if(i%2===0){
+        const [a,b,d]=edge[4]
+        c.dot(c.steel,a,b-.004,d,.004,.005+.004*Math.sin(i+c.index),.004)
+      }
     }
     const a=surface(0,v),b=surface(1,v)
     a[1]-=.08;b[1]-=.08
@@ -278,7 +288,7 @@ export function coverCart(c) {
     }
   }
   bend(charcoal,[[-w*.46,rail,front-.118],[-w*.316,rail-.133,front-.202],[.021,rail+.069,front-.243],[w*.332,rail-.026,front-.32],[w*.46,rail,front-.118]],.0065,14)
-  // Vinyl side curtains leave the serving window and vendors' hands exposed.
+  // Vinyl side curtains leave the serving window accessible.
   const curtainSide=index%2===0?-1:1
   curtain(c,curtainSide*(w*.5-.096),rail,.023,front*1.813,eave-1.002,PI*.5)
   if(index%3!==0)curtain(c,-w*.5+.49,rail-.016,front+.029,.777,eave-1.572,0)

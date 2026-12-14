@@ -437,7 +437,7 @@ export function buildArchitecture(ctx) {
       for(let i=0;i<4;i++)curve(city,cable,[[pole,7.94-i*.103,4.223],[s*10.8,7.487-i*.119,11.296],[s*8.48,8.477-i*.119,19]],.021,13)
     }
     // Two generations of street lamps at the crossing. The older left lamp
-    // gives the crowd an amber edge, the replacement LED casts colder light.
+    // gives the awning an amber edge, the replacement LED casts colder light.
     for(const s of [-1,1]){
       const x=s<0?-6.69:6.92,z=9.12+s*.29,y=s<0?5.72:6.05
       const base=group(city,x,0,z)

@@ -1,21 +1,23 @@
 # Raohe in the rain · 饒河街觀光夜市
 
-A real-time Three.js walk through a rainy evening in Taipei. Start across the street from the east entrance. Take the left aisle to the black pepper bun ovens, look back across the sausage grill from under the awnings, then turn right at the first crossing into the scooter alley.
+A real-time Three.js walk through a rainy evening in Taipei. Start across the street from the east entrance. Pass the pepper bun ovens in the left aisle and turn left at the first crossing. Beneath the red umbrella, table 06 has fried tofu, cabbage pickles and a bowl of braised pork rice. Press **0** for a view across the table.
 
-[Compare fifteen views before and after the realism pass](captures/index.html) · [Watch the recorded walk with sound](captures/Walkthrough.mp4) · [Read the rendering notes and references](SCENE.md)
+[Compare 23 matched views of the temple, market and tables](captures/index.html) · [Watch the recorded walk with sound](captures/Walkthrough.mp4) · [Read the rendering notes and references](SCENE.md)
 
-![The entrance reflected in the wet street](captures/gate.jpg)
+At the temple, the lioness shelters a cub and the male holds an embroidered ball. Start beside the male with `?view=lions`, or press **7** to see the whole facade.
+
+![The stone lions guarding Ciyou Temple](captures/guardians.jpg)
 
 ## Play
 
-Open **dist/Raohe.html** in a desktop browser with GPU acceleration. The standalone build embeds the modules, textures, fonts, voices and crowd model and works offline. If you have the source checkout, run the following commands with Node.js 22.12 or newer and open the local address printed by Vite.
+After building, open [Raohe.html](dist/Raohe.html) in a desktop browser with GPU acceleration. The standalone build embeds the modules, textures and fonts and works offline. If you have the source checkout, run the following commands with Node.js 22.12 or newer and open the local address printed by Vite.
 
 ```sh
 npm ci
 npm run dev
 ```
 
-WebGL 2 and floating-point render targets are required. Give the scene a few seconds to build the lighting and compile the shaders. The first movement, click or tap enables sound. Headphones help with positioning the rain, voices and cooking sounds.
+WebGL 2 and floating-point render targets are required. Give the scene a few seconds to build the lighting and compile the shaders. The first movement, click or tap enables sound. Headphones help with locating the sources of dripping water, simmering stock and sizzling oil.
 
 | Control | Action |
 | --- | --- |
@@ -28,8 +30,17 @@ WebGL 2 and floating-point render targets are required. Give the scene a few sec
 | 1 / 2 / 3 | Gate / left aisle / pepper buns |
 | 4 / 5 / 6 | Puddle / overhead signs / sheltered view |
 | 7 / 8 / 9 | Ciyou Temple / alley / beef noodle soup |
+| 0 | Table 06 under the red umbrella |
 
 On touchscreens, slide on the left side to walk and drag on the right to look. The controls fade while walking. Move the mouse to the bottom edge or press H to show them again.
+
+## Phones and frame pacing
+
+The regular link automatically selects the phone renderer on iPhone, iPad and Android. Open the page in portrait or landscape. Drag on the left to walk and on the right to aim. A first tap enables sound. The renderer targets smooth 60 Hz motion, with actual frame times depending on the device, temperature and browser.
+
+- `?stats` shows the frame rate, the 95th percentile frame interval, the number of intervals longer than 25 ms in the last 120 frames, and the current render size. It runs locally and sends no measurements.
+- `?performance&stats` starts at a lower resolution while keeping the meter visible. Remove `&stats` to hide it.
+- `?mobile` previews the phone graphics settings on a desktop. Touch controls depend on the input hardware.
 
 ## Build and verify
 
@@ -44,14 +55,22 @@ The build produces a static site in `dist/` and the independent `dist/Raohe.html
 npx playwright install chromium
 npm test
 npm test -- --capture
+npm test -- --profile
+npm test -- --phone
+npx playwright install webkit
+npm test -- --webkit
 ```
 
-The browser test starts a temporary local Vite instance, visits each viewpoint, checks rendering, shadow allocation, reflections, shelter, keyboard, mouse and multi-touch input, and exercises the offline build if present. Set `CHROMIUM_PATH` to select an installed Chromium executable. The optional capture run writes fifteen 1680 × 1050 JPEGs to `captures/`. In the gallery, drag across an image to compare renders. The earlier images in `captures/previous/` use the same camera positions. Pedestrians, weather and cooking motions vary between takes. The MP4 is a live recording of the canvas and Web Audio mix.
+The browser test starts a temporary local Vite instance, visits each viewpoint, checks rendering, shadow allocation, reflections, shelter, keyboard, mouse and multi-touch input, and exercises the offline build if present. Set `CHROMIUM_PATH` to select an installed Chromium executable. The optional capture run writes 23 images at 1680 × 1050 to `captures/`. In the gallery, drag across an image to compare renders. The earlier images in `captures/previous/` show the three guardian views before the sculpting pass. The other twenty show checkpoint `37293fe` with the crowd disabled. Weather and cooking motions vary between takes. The MP4 is a live recording of the canvas and Web Audio mix.
 
-The default renderer scales resolution with frame time. Use `?compact` to force simpler lighting, smaller reflections, fewer rain particles and shorter detail distances. Use `?scale=1` for one render pixel per CSS pixel, or `?view=temple` to start at a named camera. See [the camera list](src/walk.js) for all names.
+The phone checks exercise a 440 × 956 CSS pixel viewport at a device pixel ratio of 3, audio unlock, movement, shader reuse and rotation. `--phone` runs in Chromium with simultaneous touch input. `--webkit` runs in Playwright WebKit with a tap and keyboard movement. Set `WEBKIT_PATH` to use a local Playwright WebKit launcher. These checks run on the host computer. Use the live meter to check performance on a physical phone.
+
+The optional profiler walks five fixed camera paths at 1920 × 1080 with the frame limiter disabled. Use `npm test -- --profile=2880` to stress the renderer at 2880 × 1620. Each route has 38 warmup frames and 148 timed frames. A synchronous readback includes queued GPU work in the timing. Compare runs on the same device and browser. The test also simulates slow and recovered frame rates to exercise the real render targets through all four quality tiers.
+
+The default renderer adapts detail, shading and finally resolution to frame time. For a slower device, try `?performance` to start with less expensive effects and a 1440-pixel limit on the longer side for desktop. Phones start at up to 1180 pixels on the longer side by default and about 1015 pixels with `?performance`. Both settings keep HDR lighting. Use `?compact` to force simpler lighting, smaller reflections, fewer rain particles and shorter detail distances. Use `?scale=1` for one render pixel per CSS pixel and fixed quality, or `?view=table` to start at a named camera. See [the camera list](src/walk.js) for all names.
 
 ## Scope and performance
 
-The walk covers about 66 metres of market street, the entrance forecourt and two cross streets. Its layout, adjacent temple, shops and menus are a compressed artistic interpretation. Prices are illustrative. Recurring faces, food shapes and imperfect contact between hands, umbrellas and props remain visible at close range.
+The walk covers about 66 metres of market street, the entrance forecourt and two cross streets. Its layout, adjacent temple, shops and menus are a compressed artistic interpretation. Prices are illustrative. This version leaves the market unoccupied. Rain, cooking, steam, fans and footsteps continue, with no character models or voice tracks. Some small ingredients repeat, and reflective surfaces can lose detail near the edge of the frame.
 
-The desktop renderer combines a precomputed two-bounce lighting volume with live local shadows, glossy screen-space reflections and a mirrored street view. It also uses temporal antialiasing, exposure and focus adaptation. The updated walk recorded at 1440 × 900 on an NVIDIA GB10 sampled 44–52 fps at the stalls and crossing, with video encoding active. The finished video plays at 30 fps. Performance varies with the GPU, driver and resolution. Software rendering can be too slow for walking, even in compact mode.
+The desktop renderer combines a precomputed two-bounce lighting volume with live local shadows, glossy screen-space reflections, a moving local reflection probe and a mirrored street view. It also uses temporal antialiasing, exposure and focus adaptation. The walkthrough was captured in Chromium at 1440 × 900 and encoded at 30 fps. Performance varies with the GPU, driver and resolution. Software rendering can be too slow for walking even in compact mode.

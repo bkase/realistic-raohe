@@ -10,7 +10,8 @@ export const views = {
   shelter:[-3.07,1.54,-8.36,-.93,-.08,69],
   temple:[8.78,1.57,11.9,-.46,.29,68],
   alley:[3.52,1.55,-21.5,-1.58,-.02,66],
-  noodles:[2.74,1.55,-2.03,-1.53,-.54,59]
+  noodles:[2.74,1.55,-2.03,-1.53,-.54,59],
+  table:[-3.83,1.23,-21.68,.85,-.575,51]
 }
 
 export function walking(ctx,camera,audio) {
@@ -31,8 +32,8 @@ export function walking(ctx,camera,audio) {
   function hud(){
     buttons.classList.toggle('quiet',hide)
     hint.textContent=coarse?'Slide left to walk · Drag right to look':help?
-      'WASD / arrows to walk · Drag to look · C crouch · Shift hurry · 1–9 viewpoints · M audio · F full screen · H help':
-      'W A S D  to walk   ·   Drag to look   ·   1 – 9  viewpoints'
+      'WASD / arrows to walk · Drag to look · C crouch · Shift hurry · 1–9 viewpoints · 0 dining · M audio · F full screen · H help':
+      'W A S D  to walk   ·   Drag to look   ·   1 – 9  viewpoints   ·   0  dining'
     clearTimeout(timeout)
     if(!help)timeout=setTimeout(()=>buttons.classList.add('quiet'),5500)
   }
@@ -52,7 +53,9 @@ export function walking(ctx,camera,audio) {
   }
   document.getElementById('sound').onclick=()=>listen(mute!==false)
   document.getElementById('help').onclick=()=>{hide=false;help=!help;hud()}
-  document.getElementById('full').onclick=full
+  const fullButton=document.getElementById('full')
+  if(!document.fullscreenEnabled)fullButton.style.display='none'
+  fullButton.onclick=full
   addEventListener('keydown',e=>{
     if(e.ctrlKey||e.altKey||e.metaKey||e.repeat)return
     const key=e.code
@@ -60,7 +63,7 @@ export function walking(ctx,camera,audio) {
     if(key==='KeyF')return full()
     if(key==='KeyH'){help=!help;hide=false;return hud()}
     if(key==='Escape'){help=false;hide=true;return hud()}
-    if(/^Digit[1-9]$/.test(key)){jump(Object.values(views)[Number(key.at(-1))-1]);start();return}
+    if(/^Digit[0-9]$/.test(key)){jump(Object.values(views).at(Number(key.at(-1))-1));start();return}
     if(key.startsWith('Arrow') || ['KeyW','KeyS','KeyA','KeyD','KeyC','KeyQ','KeyE','ShiftLeft','ShiftRight'].includes(key)){
       e.preventDefault();keys.add(key);start()
     }
@@ -86,10 +89,11 @@ export function walking(ctx,camera,audio) {
       lx=e.clientX;ly=e.clientY
     }else if(e.clientY>innerHeight-110 && !hide)hud()
   })
-  canvas.addEventListener('lostpointercapture',e=>{
+  function release(e){
     if(e.pointerId===moveID){moveID=undefined;move.set(0,0);stick.style.display='none'}
     if(e.pointerId===lookID)lookID=undefined
-  })
+  }
+  for(const event of ['pointerup','pointercancel','lostpointercapture'])canvas.addEventListener(event,release)
   canvas.addEventListener('wheel',e=>{angle=T.MathUtils.clamp(angle+e.deltaY*.03,38,82)},{passive:true})
   canvas.addEventListener('contextmenu',e=>e.preventDefault())
   const pressed=(a,b)=>+(keys.has(a)||keys.has(b))
@@ -104,13 +108,6 @@ export function walking(ctx,camera,audio) {
     const velocity=speed.length()
     if(velocity>.002){
       p.x+=speed.x*dt;p.z+=speed.y*dt
-      for(const q of ctx.people){
-        const dx=p.x-q.x,dz=p.z-q.z,dist=Math.hypot(dx,dz)
-        if(dist>.001&&dist<.44){
-          const push=(.44-dist)*Math.min(1.,dt*13)/dist
-          p.x+=dx*push;p.z+=dz*push
-        }
-      }
       for(const b of ctx.blocks){
         const dx=p.x-b.x,dz=p.z-b.z
         const ox=.21+b.w/2-Math.abs(dx), oz=.21+b.d/2-Math.abs(dz)
@@ -136,10 +133,17 @@ export function walking(ctx,camera,audio) {
       yaw+.0027*Math.cos(time*1.48)+step*.007*Math.cos(phase),step*.011*Math.sin(phase)+.0018*Math.sin(time*1.11),'YXZ')
     camera.fov=T.MathUtils.damp(camera.fov,lensAngle(angle),8,dt)
     camera.updateProjectionMatrix()
-    ctx.sheltered=ctx.roofs.some(a=>Math.abs(a.x-p.x)<a.w/2&&Math.abs(a.z-p.z)<a.d/2)
+    ctx.cover=ctx.roofs.find(a=>{
+      const x=Math.abs(a.x-p.x),z=Math.abs(a.z-p.z)
+      if(!a.parasol)return x<a.w/2&&z<a.d/2
+      return Math.max(x,z)+(Math.SQRT2-1)*Math.min(x,z)<a.w/2
+    })
+    ctx.sheltered=!!ctx.cover
     audio.update(time,camera)
   }
   const zero=new T.Vector2()
-  jump(views.gate); hud()
+  const firstView=new URLSearchParams(location.search).get('view')
+  jump(firstView==='lions'?[17.045,1.21,2.4,-.41,-.077,54]:views.gate)
+  hud()
   return {walk,jump,hud,look(ry,rx){yaw=ry;pitch=rx}}
 }

@@ -1,4 +1,5 @@
 import * as T from 'three'
+import {surfaceImage} from './assets.js'
 
 export function architectureTools(ctx) {
   let seed = 71461
@@ -23,15 +24,16 @@ export function architectureTools(ctx) {
     c.width=width
     c.height=height
     paint(c.getContext('2d'),width,height)
-    const map = new T.CanvasTexture(c)
+    const map = new T.CanvasTexture(surfaceImage(ctx,c,Math.max(width,height)>2500?1728:896))
     map.colorSpace=T.SRGBColorSpace
-    map.anisotropy=4
+    map.anisotropy=ctx.mobile?2:4
     return light ? new T.MeshBasicMaterial({map,color:new T.Color().setScalar(light)}) :
       new T.MeshStandardMaterial({map,roughness:.8})
   }
+  const lean=ctx.mobile||ctx.compact
   const cube = new T.BoxGeometry(), sheet = new T.PlaneGeometry(),
     rod = new T.CylinderGeometry(1,1,1,6), bulb = new T.IcosahedronGeometry(1,0),
-    round = new T.SphereGeometry(1,12,8)
+    round = new T.SphereGeometry(1,lean?9:12,lean?6:8)
   const up = new T.Vector3(0,1,0), edge = new T.Vector3()
   function group(p,x=0,y=0,z=0,angle=0) {
     const g = new T.Group()
@@ -67,7 +69,7 @@ export function architectureTools(ctx) {
   }
   function curve(p,m,controls,r,n=16) {
     const shape=new T.CatmullRomCurve3(controls.map(a=>new T.Vector3(...a)))
-    const g=new T.TubeGeometry(shape,n,r,5)
+    const g=new T.TubeGeometry(shape,lean?Math.max(4,Math.round(n*.7)):n,r,lean?4:5)
     return draw(p,g,m,0,0,0)
   }
   function string(p,m,a,b,size=.032,spacing=.092) {

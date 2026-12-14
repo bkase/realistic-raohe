@@ -1,5 +1,6 @@
 import * as T from 'three'
-import {pantiles,relief} from './archFinishes.js'
+import {guardians} from './guardians.js'
+import {pantiles,relief,variation,weather,atlasCell} from './archFinishes.js'
 import { gateArt, lanternCloth, templeInlay, shrineArt } from './archGraphics.js'
 
 // A continuous corrugated clay-tile roof. Each row follows both the sag of
@@ -291,10 +292,33 @@ export function monuments(k) {
   function incenseHall(p) {
     const artPanels=shrineArt(k)
     const door=relief(artPanels.door,.207,.56)
-    const shrine=k.shops.shrine.clone()
-    const uv=shrine.attributes.uv
-    // Keep the warm recesses behind the real burners, columns and silk lanterns.
-    for(let i=0;i<uv.count;i++)uv.setX(i,.25+(uv.getX(i)-.25)*.591)
+    const tablets=canvas(768,768,(c,w,h)=>{
+      for(const [i,verse] of ['風調雨順','天上聖母','國泰民安'].entries()) {
+        c.save()
+        c.translate(i*256,0)
+        const maroon=c.createLinearGradient(0,0,0,h)
+        maroon.addColorStop(0,'#3a0d0a')
+        maroon.addColorStop(.53,'#aa2b0b')
+        maroon.addColorStop(1,'#320b07')
+        c.fillStyle=maroon;c.fillRect(0,0,256,h)
+        c.strokeStyle='#fcdc86'
+        for(const t of [9,18,27]){
+          c.lineWidth=t===18?6:2
+          c.strokeRect(t,t,256-2*t,h-2*t)
+        }
+        for(const y of [38,h-38])for(const x of [38,218]){
+          c.beginPath();c.arc(x,y,17,0,Math.PI*2);c.stroke()
+        }
+        c.textAlign='center';c.font='bold 159px Brush, serif'
+        for(let j=0;j<4;j++){
+          const y=187+164*j
+          c.fillStyle='#440b07';c.fillText(verse[j],132,y+6)
+          c.fillStyle='#ffdf8b';c.fillText(verse[j],128,y)
+        }
+        c.restore()
+      }
+      weather(c,w,h,variation(3819),.39)
+    },1.47)
     const stone=patina(0xa59d88,.85,.07), granite=patina(0x70665e,.87,.07)
     const warmGold=glow(0xffb642,1.23)
     const column=new T.CylinderGeometry(1,1,1,14)
@@ -341,9 +365,24 @@ export function monuments(k) {
       plane(p,opening?inlay:art.fascia,center,3.445,1.508,1.759,.397)
       if(opening) {
         box(p,red,center,1.788,-1.133,pitch,2.71,.134)
-        if(j===3)draw(p,shrine,k.shops.shrineLight,center,1.777,-1.054,pitch-.095,2.544)
-        else draw(p,k.shops.shrine,k.shops.shrineLight,center,1.777,-1.054,pitch-.095,2.544)
+        box(p,dark,center,1.836,-.844,.753,2.365,.443)
+        plane(p,inlay,center,2.858,-.602,.733,.235)
+        draw(p,atlasCell((j-1)/2,3,1),tablets,center,1.946,-.616,.701,1.839)
         for(const s of [-1,1]) {
+          draw(p,k.shops.incenseWalls[s<0?0:1],k.shops.shrineLight,center+s*.677,1.777,-1.054,.763,2.544)
+          box(p,gold,center+s*.372,1.986,-.591,.041,2.092,.084)
+          const stand=center+s*.432
+          for(const [h,r,d] of [[1.276,.085,.044],[1.418,.024,.265],[1.52,.062,.054],[1.593,.082,.031]]) {
+            carved(stand,h,.163,r,d,brass)
+          }
+          orb(p,glow(0xff3c10,2.29),stand,1.703,.163,.077,.132,.077)
+          dot(p,warmGold,stand,1.835,.163,.035)
+          carved(stand,1.27,.449,.127,.026,gold)
+          for(let n=0;n<4;n++){
+            const t=n*2.094
+            dot(p,n%2?0xf58222:0xe46012,stand+(n===3?0:Math.cos(t)*.064),
+              n===3?1.414:1.334,.449+(n===3?0:Math.sin(t)*.064),.064)
+          }
           carved(center+s*.78,1.829,.195,.114,2.842,red)
           carved(center+s*.78,.647,.195,.162,.338,gold)
           lantern(p,center+s*.51,2.699,.664,.343)
@@ -397,31 +436,54 @@ export function monuments(k) {
       }
       ctx.light(center+15.7,3.533,.605,0xffab2f,3.478,4.194)
     }
-    // Freestanding stone guardians at the central stairs.
-    for(const s of [-1,1]) {
-      const x=s*2.204
-      const lion=group(p,x,.092,2.029,s*-.376)
-      box(lion,granite,0,.249,0,.855,.519,.856)
-      box(lion,stone,0,.534,0,.924,.093,.896)
-      box(lion,stone,0,.056,0,.928,.112,.959)
-      plane(lion,art.skirt,0,.285,.431,.411,.357)
-      orb(lion,stone,0,.937,-.074,.274,.342,.329)
-      orb(lion,granite,0,1.212,.066,.361,.337,.318)
-      for(let j=0;j<14;j++){
-        const t=j*Math.PI/7
-        dot(lion,stone,.314*Math.sin(t),1.23+.284*Math.cos(t),.103,.104)
-      }
-      orb(lion,stone,0,1.19,.279,.23,.193,.167)
-      orb(lion,granite,0,1.267,.419,.085,.044,.055)
-      for(const dir of [-1,1]) {
-        dot(lion,granite,.116*dir,1.316,.337,.055,.057,.045)
-        orb(lion,stone,.179*dir,.831,.147,.083,.218,.091)
-        dot(lion,granite,.185*dir,.665,.248,.113,.074,.152)
-        dot(lion,stone,.207*dir,1.434,.226,.127,.075,.088)
-      }
-      ctx.block(x+15.7,.529,.984,.974)
-      ctx.shadow(x+15.7,.529,1.328,1.321,.832)
+    guardians(k,p)
+  }
+
+  function forecourt() {
+    // Heavy cast-bronze incense burner with a rolled lip and three claw feet.
+    const x=11.488,z=1.915,r=variation(753)
+    const urn=group(ctx.world,x,0,z,-.156)
+    const bronze=patina(0x846239,.37,.69),oxide=patina(0x4b4935,.57,.51)
+    const ash=patina(0xaea28e,.87,.03)
+    const shell=new T.LatheGeometry([
+      [.12,.282],[.329,.284],[.417,.332],[.519,.435],[.554,.551],[.544,.758],
+      [.486,.862],[.452,.909],[.471,.976],[.533,.995],[.533,1.046],[.461,1.041],
+      [.455,.922],[.38,.878],[.001,.878]
+    ].map(([a,b])=>new T.Vector2(a,b)),32)
+    draw(urn,shell,bronze,0,0,0)
+    for(const [height,radius,rim] of [[.324,.4,.031],[.436,.519,.019],[.779,.542,.019],[.882,.478,.023],[1.022,.535,.029]]){
+      draw(urn,new T.TorusGeometry(radius,rim,6,32),gold,0,height,0).rotation.x=Math.PI/2
     }
+    for(let i=0;i<3;i++){
+      const leg=group(urn,0,0,0,i*2*Math.PI/3)
+      curve(leg,bronze,[[0,.413,.338],[0,.343,.454],[0,.072,.408],[0,.073,.49]],.071,11)
+      orb(leg,oxide,0,.062,.433,.113,.062,.124)
+    }
+    for(const s of [-1,1]){
+      const handle=[[.458,.554],[.693,.882],[.723,1.204],[.592,1.271],[.536,1.13],[.607,1.11]]
+      curve(urn,bronze,handle.map(([a,b])=>[a*s,b,0]),.062,17)
+      curve(urn,gold,handle.map(([a,b])=>[a*s,b,.054]),.014,17)
+      dot(urn,oxide,.679*s,.953,0,.137,.128,.148)
+      line(urn,gold,[.711*s,1.001,0],[.821*s,1.216,0],.029)
+    }
+    for(let j=0;j<21;j++){
+      const motif=group(urn,0,.611,0,j*2*Math.PI/21)
+      box(motif,oxide,0,0,.544,.108,.108,.026).rotation.z=Math.PI/4
+      dot(motif,brass,0,0,.561,.054,.054,.024)
+    }
+    draw(urn,new T.CylinderGeometry(.457,.454,.048,32),ash,0,.967,0)
+    const stick=finish(0xbc7344,.68)
+    for(let j=0;j<57;j++){
+      const theta=j*2.39996,rad=.396*Math.sqrt(r())
+      const u=Math.cos(theta)*rad,v=Math.sin(theta)*rad,h=r(1.074,1.583)
+      const end=[u+r(-.055,.055),h,v+r(-.065,.065)]
+      line(urn,stick,[u,.972,v],end,.005)
+      dot(urn,j%4?glow(0xff3511,2.44):ash,...end,.007)
+    }
+    ctx.heat(x,1.42,z,.124,.235,'smoke')
+    ctx.shadow(x,z,1.392,1.412,.92)
+    ctx.block(x,z,1.421,1.061)
+    ctx.light(x,1.661,z+.406,0xff9c52,.82,1.932)
   }
 
   function temple() {
@@ -435,6 +497,7 @@ export function monuments(k) {
     },1.68)
     box(p,dark,0,3,-3.62,17,6,4.798)
     incenseHall(p)
+    forecourt()
     ctx.block(15.7,-4.3,17,7.8)
     ctx.shelter(15.7,-3.25,17.5,8.1,6.1)
     const tiers=[
@@ -536,12 +599,19 @@ export function monuments(k) {
         ctx.light(15.7+x+s*w*.315,y+.661,z+d-.84,0xffa33d,2.2,5.6)
       }
       const size=side?.27:i===3?.68:.39
-      for(let j=-1;j<=1;j++) {
-        const a=h+.546
-        dot(g,red,j*size*.73,a+size*.35,0,size*.326,size*.539,size*.323)
-        dot(g,gold,j*size*.73,a+size*.885,0,size*.237,size*.299,size*.248)
-        dot(g,brass,j*size*.73,a+size*1.29,0,size*.134,size*.338,size*.141)
-        line(g,gold,[j*size*.73+.31*size,a+size*.3,.09],[j*size*.73-.31*size,a+size*.3,.09],.067)
+      // The central pearl sits on a lotus of separately glazed petals.
+      const lotus=group(g,0,h+.552,.097)
+      lotus.scale.setScalar(size)
+      orb(lotus,gold,0,.735,0,.497,.497,.497)
+      for(let j=0;j<10;j++) {
+        const petal=group(lotus,0,0,0,j*Math.PI*.2)
+        dot(petal,j%2?red:brass,0,.227,.61,.226,.486,.233).rotation.x=.957
+        dot(petal,gold,0,.434,.874,.151,.181,.139)
+      }
+      for(const s of [-1,1]) {
+        const scroll=[[.151,.102],[.858,.129],[1.417,.661],[1.242,.904],[.977,.783],[1.055,.602]]
+        curve(lotus,brass,scroll.map(([a,b])=>[a*s,b,0]),.103,14)
+        curve(lotus,jade,scroll.map(([a,b])=>[a*s,b+.087,.045]),.042,14)
       }
     }
     box(p,brass,0,4.07,1.588,3.956,1.016,.269)

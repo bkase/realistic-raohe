@@ -4,10 +4,10 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
 <meta name="theme-color" content="#090f16"><title>饒河街觀光夜市 · Raohe in the rain</title>
 <link rel="icon" href="/lantern.svg">
-<link rel="preload" as="font" type="font/woff2" href="/fonts/market.woff2" crossorigin>
+<link rel="preload" as="font" type="font/woff2" href="/fonts/market.woff2?v=lions" crossorigin>
 <style>
-@font-face{font-family:Market;src:url(/fonts/market.woff2);font-weight:700}
-@font-face{font-family:Brush;src:url(/fonts/brush.woff2);font-weight:700}
+@font-face{font-family:Market;src:url(/fonts/market.woff2?v=lions);font-weight:700}
+@font-face{font-family:Brush;src:url(/fonts/brush.woff2?v=lions);font-weight:700}
 *{box-sizing:border-box}html,body,canvas{margin:0;width:100%;height:100%;overflow:hidden;touch-action:none}
 body{background:#080f18;color:#fff;font:14px system-ui,sans-serif;user-select:none}
 canvas{display:block;cursor:grab}canvas:active{cursor:grabbing}
@@ -16,7 +16,7 @@ canvas{display:block;cursor:grab}canvas:active{cursor:grabbing}
 #loading span{letter-spacing:.29em;font-size:11px;text-transform:uppercase}
 #loading progress{width:100%;height:2px;appearance:none;margin-top:18px}
 progress::-webkit-progress-bar{background:#ffffff26}progress::-webkit-progress-value{background:#e75d3e;transition:width .45s}
-#controls{position:fixed;bottom:max(16px,env(safe-area-inset-bottom));left:18px;right:18px;display:flex;align-items:center;gap:8px;transition:opacity .5s;pointer-events:none}
+#controls{position:fixed;bottom:max(16px,env(safe-area-inset-bottom));left:max(18px,env(safe-area-inset-left));right:max(18px,env(safe-area-inset-right));display:flex;align-items:center;gap:8px;transition:opacity .5s;pointer-events:none}
 #controls.quiet{opacity:0}#controls:focus-within,#controls:hover{opacity:1}
 button{appearance:none;display:grid;place-items:center;cursor:pointer;color:white;padding:0;width:40px;height:40px;border-radius:50%;background:#0c0f16a1;backdrop-filter:blur(9px);border:1px solid #ffffff3d;pointer-events:auto}
 button:hover{background:#141821df}button:focus-visible{outline:2px solid #ffe09d}
@@ -26,7 +26,9 @@ svg{fill:none;stroke:currentColor;stroke-width:1.6;stroke-linejoin:round;stroke-
 #controls[data-sound=off] .on,#controls[data-sound=on] .off{display:none}
 #stick{display:none;position:fixed;border:1px solid #ffffffa0;width:104px;height:104px;border-radius:50%;transform:translate(-50%,-50%);pointer-events:none}
 #stick b{display:block;position:absolute;width:36px;height:36px;background:#fffc;border-radius:50%;left:33px;top:33px}
-@media(max-width:700px){#controls{left:10px;right:10px;gap:5px}button{flex-shrink:0}#hint{font-size:11px}}
+@media(max-width:700px){#controls{left:max(10px,env(safe-area-inset-left));right:max(10px,env(safe-area-inset-right));gap:5px}button{flex-shrink:0}#hint{font-size:11px}}
+#frame-meter{position:fixed;top:max(12px,env(safe-area-inset-top));left:max(12px,env(safe-area-inset-left));pointer-events:none;padding:7px 11px;font:11px/1.6 ui-monospace,monospace;white-space:pre;color:#fff;background:#101117c9;border-radius:6px}
+@media(pointer:coarse){button{backdrop-filter:none;background:#0c0f16c7}#stick b{will-change:transform}}
 </style>
 </head>
 <body>

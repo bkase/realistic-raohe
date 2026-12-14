@@ -1,9 +1,9 @@
 // Positions in metres. Carts face across the street. Two open cross streets
 // punctuate the longer rows, with a few narrower spots on the way through.
 export const dining = [
-  {x:-4.56,z:-22.42, color:0xffad26,roof:0xad2822,ids:[3,1]},
-  {x:4.52,z:-43.97, color:0xc74423,roof:0x16485b,ids:[4,16]},
-  {x:-10.28,z:1.54, color:0xffb02b,roof:null,ids:[0,12]}
+  {x:-4.56,z:-22.42, roof:0xad2822},
+  {x:4.52,z:-43.97, roof:0x16485b},
+  {x:-10.28,z:1.54, roof:null}
 ]
 
 export function layout() {

@@ -1,6 +1,8 @@
 import * as T from 'three'
 import {architectureTools} from './archTools.js'
-import {dining} from './layout.js'
+import {scooterParts} from './archScooter.js'
+import {streetDetails} from './archStreetLife.js'
+import {variation,weather} from './archFinishes.js'
 
 // Ground-level service details in the recesses between the main cart rows.
 export function streetFurniture(ctx) {
@@ -11,12 +13,7 @@ export function streetFurniture(ctx) {
   const alloy=finish(0x77736b,.43,.68),mud=finish(0x392e29,.68,.32)
   const black=finish(0x0e1116,.41,.16),rust=finish(0x663830,.71,.34)
   const tyre=new T.TorusGeometry(.178,.049,7,19),rim=new T.TorusGeometry(.125,.013,5,18)
-  const plate=canvas(256,128,(c,w,h)=>{
-    c.fillStyle='#e3e1d4';c.fillRect(0,0,w,h);c.fillStyle='#151915';c.textAlign='center'
-    c.font='bold 22px Market';c.fillText('台 灣',128,31)
-    c.font='bold 65px Market';c.fillText('RHM-186',128,104,230)
-    for(const x of [20,236])c.fillRect(x-4,15,8,9)
-  },0)
+  const bodywork=scooterParts(k)
   function scooter(x,z,rot,paint,extra){
     const scooter=group(street,x,0,z,rot)
     const body=finish(paint,.21,.38),seat=finish(0x201f20,.49)
@@ -31,24 +28,15 @@ export function streetFurniture(ctx) {
         line(q,alloy,[.067*side,0,0],[.073*side,.293,-.099*dir],.018)
         line(q,black,[.073*side,.14,-.054*dir],[.089*side,.339,-.105*dir],.024)
       }
-      orb(q,body,0,.227,0,.104,.054,.235)
+      ctx.shadow(x+Math.sin(rot)*dir*.594,z+Math.cos(rot)*dir*.594,.264,.308,.89)
     }
     line(scooter,black,[0,.269,-.2],[.219,.013,-.34],.019)
     line(scooter,alloy,[-.173,.233,-.31],[-.173,.288,-.783],.067)
     line(scooter,black,[-.173,.284,-.756],[-.173,.299,-.837],.036)
     box(scooter,black,0,.241,.057,.392,.07,.854)
     for(let i=-4;i<=4;i++)box(scooter,seat,i*.038,.281,.12,.011,.009,.486)
-    orb(scooter,body,0,.476,-.383,.246,.261,.48)
-    orb(scooter,body,0,.538,-.542,.268,.183,.347)
-    orb(scooter,seat,0,.704,-.394,.231,.099,.451).rotation.x=.09
+    bodywork(scooter,body,seat)
     curve(scooter,chrome,[[-.158,.68,-.65],[-.19,.751,-.818],[0,.777,-.865],[.19,.751,-.818],[.158,.68,-.65]],.016,10)
-    orb(scooter,body,0,.547,.44,.232,.381,.099).rotation.x=-.19
-    orb(scooter,black,0,.561,.395,.21,.319,.069).rotation.x=-.19
-    orb(scooter,body,0,.732,.433,.194,.232,.13).rotation.x=-.28
-    line(scooter,alloy,[0,.659,.412],[0,.935,.335],.047)
-    orb(scooter,body,0,.946,.358,.235,.115,.122)
-    orb(scooter,chrome,0,.954,.453,.125,.078,.064)
-    orb(scooter,finish(0xe0d5be,.12,.41),0,.961,.474,.106,.061,.054)
     for(const i of [-1,1]) {
       const grip=i*.35
       line(scooter,black,[.14*i,.957,.362],[grip,.963,.28],.023)
@@ -56,25 +44,52 @@ export function streetFurniture(ctx) {
       line(scooter,alloy,[.17*i,.977,.341],[.278*i,1.154,.368],.008)
       orb(scooter,black,.293*i,1.16,.36,.074,.051,.028)
       orb(scooter,chrome,.293*i,1.16,.346,.065,.043,.018)
-      orb(scooter,finish(0xdf6726,.18),i*.16,.672,.521,.031,.068,.025)
-      orb(scooter,finish(0xdd2720,.18),i*.084,.619,-.845,.091,.033,.031)
+      line(scooter,black,[.256*i,.964,.319],[.349*i,.964,.28],.028)
     }
-    box(scooter,black,0,.471,-.853,.224,.242,.042)
-    plane(scooter,plate,0,.482,-.878,.204,.104,Math.PI)
     if(extra===1){
       const helmet=finish(choose([0xe1d1b7,0x9d2924,0x203144]),.12,.3)
-      orb(scooter,helmet,0,.895,-.41,.144,.145,.167)
-      orb(scooter,finish(0x313e47,.102,.48),0,.883,-.312,.145,.075,.095)
+      orb(scooter,helmet,0,.927,-.45,.144,.145,.167)
+      orb(scooter,finish(0x313e47,.102,.48),0,.912,-.352,.145,.075,.095)
     }else if(extra===2){
       box(scooter,0x1b484b,0,.936,-.65,.52,.363,.478)
       box(scooter,0x376967,0,1.118,-.65,.542,.045,.5)
       box(scooter,0xd3b78e,0,.915,-.892,.52,.024,.012)
+      for(const s of [-1,1]){
+        box(scooter,black,s*.151,.943,-.891,.043,.386,.017)
+        box(scooter,black,s*.151,1.145,-.647,.043,.013,.498)
+        box(scooter,alloy,s*.151,1.055,-.905,.051,.069,.021)
+        box(scooter,0xd3b78e,s*.262,.915,-.65,.01,.024,.474)
+      }
     }
     const w=.49+1.15*Math.abs(Math.sin(rot)),d=.49+1.15*Math.abs(Math.cos(rot))
     ctx.shadow(x,z,w+.16,d+.16,.8);ctx.block(x,z,w,d)
   }
   const colors=[0x2d3442,0x7b1720,0x93afb6,0xe2dacc,0x23272b,0x435360,0x1a414b]
   const tape=finish(0xbc9058,.42)
+  const wear=variation(8252)
+  const parcel=canvas(384,224,(c,w,h)=>{
+    c.fillStyle='#d4cdb8';c.fillRect(0,0,w,h)
+    c.fillStyle='#211c18'
+    c.fillRect(0,0,128,64)
+    c.font='bold 38px Market';c.fillStyle='#f8f0d7';c.fillText('105',23,47)
+    c.fillStyle='#30261f';c.font='bold 38px Market';c.fillText('松山 饒河街',152,47)
+    c.fillRect(0,68,w,4)
+    c.font='bold 27px Market';c.fillText('台北市  松山區   105',18,104)
+    for(let j=17;j<w-20;j+=wear(5,12))c.fillRect(j,117,wear(2,6),53)
+    c.font='27px monospace';c.fillText('043  5927   1841  63',24,207)
+    weather(c,w,h,wear,.577)
+  },0)
+  const meter=canvas(288,160,(c,w,h)=>{
+    c.fillStyle='#e2dbb6';c.fillRect(0,0,w,h)
+    c.font='bold 24px Market'
+    c.fillStyle='#335456';c.fillText('TAIPOWER',7,29)
+    c.fillStyle='#2e2f28';c.fillRect(11,41,266,77)
+    c.fillStyle='#b52316';c.fillRect(226,43,49,73)
+    c.font='bold 59px monospace'
+    c.fillStyle='#ede9d6';c.fillText('0 4 1 2 6 8',17,99,252)
+    c.fillStyle='#1b1e1b';c.font='bold 24px Market';c.fillText('60 Hz       220V     kWh',12,149,264)
+  },0)
+  meter.roughness=.234
   const stamp=canvas(256,128,(c,w,h)=>{
     c.fillStyle='#af7645';c.fillRect(0,0,w,h);c.strokeStyle='#572619';c.lineWidth=4;c.strokeRect(6,6,w-12,h-12)
     c.fillStyle='#56251b';c.font='bold 46px Market';c.fillText('台灣鮮果',35,65)
@@ -85,7 +100,15 @@ export function streetFurniture(ctx) {
     if(!mat){
       box(p,0xb78753,0,.14,0,.48,.28,.342)
       box(p,tape,0,.28,0,.059,.004,.342)
-      plane(p,stamp,0,.128,.172,.33,.165)
+      box(p,tape,0,.231,0,.059,.098,.345)
+      for(const dir of [-1,1]){
+        plane(p,stamp,0,.114,.174*dir,.33,.165,dir>0?0:Math.PI)
+        plane(p,parcel,.241*dir,.154,0,.191,.113,dir*Math.PI/2)
+        box(p,0x614535,.246*dir*.964,.238,0,.012,.024,.091)
+      }
+      const label=plane(p,parcel,-.081,.284,.036,.178,.105)
+      label.rotation.set(-Math.PI/2,0,-.128)
+      box(p,0x885e39,0,.283,0,.002,.001,.335)
       return
     }
     box(p,mat,0,.016,0,.52,.031,.365)
@@ -138,14 +161,34 @@ export function streetFurniture(ctx) {
     }
     const pipe=group(street,5.83*side,0,z-w*1.842,w>0?0:Math.PI)
     cylinder(pipe,rust,0,1.62,0,.053,3.22)
+    for(const h of [.166,.461,1.898,2.901]){
+      cylinder(pipe,chrome,0,h,0,.062,.027)
+      box(pipe,alloy,0,h,-.103,.069,.058,.166)
+    }
+    curve(pipe,rubber,[[side*.584,1.767,.062],[side*.585,2.521,.072],
+      [side*.494,2.763,.065],[side*.157,2.844,.077],[side*.136,3.378,.038]],.019,12)
+    cylinder(pipe,alloy,.164*side,.128,.013,.052,.235)
+    box(pipe,rubber,.162*side,.304,.111,.117,.022,.026)
     for(let n=0;n<7;n++)cylinder(pipe,0xdaa22c,0,.14+n*.179,0,.056,.085)
     for(let n=0;n<3;n++){
       box(pipe,alloy,side*.47,1.15+n*.285,.011,.34,.272,.177)
       box(pipe,black,side*.47,1.185+n*.285,.107,.164,.095,.022)
-      curve(pipe,rubber,[[side*.465,1.1+n*.28,.071],[side*.514,.93,.133],[side*.37,.42,.123],[side*.245,.122,.085]],.009)
+      const y=1.15+n*.285,u=side*.47
+      plane(pipe,meter,u,y+.035,.119,.147,.082)
+      plane(pipe,parcel,u+.021,y-.068,.105,.089,.052)
+      box(pipe,rubber,u,y+.115,.11,.328,.014,.042)
+      box(pipe,alloy,u,y+.12,.117,.339,.011,.055)
+      k.dot(pipe,k.glow(n%2?0x71cb7c:0xca3821,1.08),u-.08,y-.061,.11,.009)
+      for(const sign of [-1,1]){
+        k.dot(pipe,chrome,u+sign*.139,y-.085,.101,.009)
+        cylinder(pipe,rust,u+.166*sign,y,.09,.014,.079)
+      }
+      const splice=u-side*(.203+n*.033)
+      curve(pipe,rubber,[[u-.133*side,y-.059,.112],[splice,y-.12,.143],
+        [splice,.532,.127],[splice-.073*side,.264,.071],[splice-.07*side,.116,0]],.01,10)
     }
   }
-  for(let j=0;j<4;j++)scooter(16.28+j*.971,2.49+random(-.23,.23),-.34,choose(colors),j%3)
+  for(let j=0;j<4;j++)scooter(19.18+j*.942,2.57+random(-.23,.23),-.43,choose(colors),j%3)
   scooter(8.17,3.97,1.06,0x435867,2)
   scooter(8.84,4.92,1.19,0xc7c9c5,0)
   scooter(-9.05,5.69,1.18,0x622530,1)
@@ -178,8 +221,8 @@ export function streetFurniture(ctx) {
   const paint=finish(0x938d79,.52,.15)
   for(let j=0;j<9;j++)box(street,paint,-4.15,.002,10.43+j*.755,3.54,.003,.34)
   for(const x of [-12,9])box(street,finish(0x931b1a,.49),x,.002,9.42,x<0?11.71:22,.003,.099)
-  for(const table of dining) diningCorner(ctx,k,table)
   accessCovers(ctx,k,street)
+  streetDetails(k,street)
 }
 
 // Cast iron street covers. The raised tread and lettering use the same
@@ -224,100 +267,4 @@ function accessCovers(ctx,k,street){
     }
     ctx.shadow(x,z,.88,.88,.63)
   }
-}
-
-function diningCorner(ctx,k,{x,z,color,roof}){
-  const {group,finish,glow,canvas,draw,box,plane,orb,cylinder,line,random}=k
-  const p=group(ctx.world,x,0,z)
-  const steel=finish(0xa29f95,.36,.78),trim=finish(0x282429,.4,.28)
-  const red=finish(0xcd271d,.37),blue=finish(0x194d92,.36)
-  const ceramic=finish(0xf1e5d6,.17),wood=finish(0xd8b379,.68)
-  const soup=finish(0x8a3917,.14)
-  const bowl=new T.CylinderGeometry(.118,.069,.091,24,1,true)
-  const lip=new T.TorusGeometry(.119,.004,5,28)
-  const menu=canvas(512,288,(g,w,h)=>{
-    g.fillStyle=x>0?'#16425b':'#c9301c';g.fillRect(0,0,w,h)
-    g.strokeStyle='#ffe18c';g.lineWidth=4;g.strokeRect(8,8,w-16,h-16)
-    g.font='bold 54px Brush';g.fillStyle='#ffe591';g.fillText('內 用 請 入 座',72,68)
-    g.font='bold 46px Market';g.fillStyle='#fffaf0'
-    const items=roof&&x<0?['酥炸臭豆腐','麻辣臭豆腐','滷肉飯']:['紅燒牛肉麵','牛肉湯麵','滷肉飯']
-    const prices=roof&&x<0?[65,90,45]:[180,100,45]
-    for(let i=0;i<3;i++){
-      g.fillText(items[i],42,130+i*61)
-      g.fillText(prices[i]+' 元',351,130+i*61)
-    }
-  },1.24)
-  box(p,trim,0,.715,0,.784,.054,1.26)
-  box(p,finish(color,.36),0,.743,0,.781,.015,1.259)
-  for(const a of [-1,1]){
-    for(const b of [-1,1]){
-      line(p,steel,[a*.341,.021,b*.57],[a*.32,.704,b*.53],.019)
-      line(p,steel,[a*.34,.132,b*.55],[a*.31,.669,b*.22],.009)
-    }
-    box(p,steel,0,.637,a*.537,.66,.06,.028)
-  }
-  for(const side of [-1,1]){
-    for(const row of [0,1]){
-      const s=group(p,side*(row?.555:.64),0,row?.396:-.18,random(-.19,.19))
-      const m=side===1&&row===1?blue:red
-      box(s,m,0,.376,0,.324,.04,.312)
-      for(const a of [-1,1])for(const b of [-1,1]){
-        line(s,m,[a*.156,.02,b*.146],[a*.129,.369,b*.122],.024,true)
-        box(s,m,a*.14,.313,b*.077,.024,.089,.137)
-      }
-      for(const a of [-1,1]){
-        box(s,m,a*.142,.141,0,.023,.037,.28)
-        box(s,m,0,.141,a*.137,.28,.037,.023)
-      }
-      ctx.shadow(x+s.position.x,z+s.position.z,.59,.52,.75)
-    }
-    const bx=.209*side,bz=-.18
-    draw(p,bowl,ceramic,bx,.802,bz)
-    draw(p,lip,ceramic,bx,.847,bz).rotation.x=Math.PI*.5
-    cylinder(p,soup,bx,.833,bz,.114,.009)
-    for(let j=0;j<12;j++){
-      const a=j*2.4,d=random(.02,.078)
-      orb(p,j%3?0x78401e:0x4f8a35,bx+Math.sin(a)*d,.842,bz+Math.cos(a)*d,.017,.008,.014)
-    }
-    for(const d of [0,.012])line(p,wood,[bx-.106,.852,bz+.077+d],[bx+.141,.852,bz+.061+d],.003)
-    cylinder(p,ceramic,side*.282,.813,.23,.04,.125)
-    ctx.heat(x+bx,.854,z+bz,.084,.17)
-  }
-  // A tissue box, chopstick pot and hanging menu.
-  box(p,finish(0x529383,.48),0,.801,.417,.224,.105,.121)
-  orb(p,0xffede4,0,.858,.416,.073,.034,.02)
-  cylinder(p,red,-.029,.823,.217,.055,.144)
-  for(let i=0;i<21;i++){
-    const dx=random(-.03,.03),dz=random(-.029,.029)
-    line(p,wood,[-.029+dx,.854,.217+dz],[-.028+dx*1.63,random(.951,1.023),.217+dz*1.55],.003)
-  }
-  const facing=x>0?-1:1
-  const height=roof?2.227:2.53
-  const placard=group(p,roof?-.42*Math.sign(x):0,height-.273,.49,roof?-Math.sign(x)*1.09:0)
-  placard.rotation.z=.036*facing
-  box(placard,trim,0,0,0,.815,.478,.024)
-  plane(placard,menu,0,0,.015,.8,.456)
-  for(const a of [-1,1])line(placard,trim,[a*.322,.232,0],[a*.322,.46,0],.004)
-  if(roof){
-    const fabric=finish(roof,.5)
-    fabric.side=T.DoubleSide
-    const shade=new T.ConeGeometry(1.26,.42,8,1,true)
-    draw(p,shade,fabric,0,2.415,0)
-    cylinder(p,steel,0,1.32,0,.018,2.643)
-    for(let i=0;i<8;i++){
-      const a=i*Math.PI/4,u=Math.sin(a),v=Math.cos(a)
-      line(p,steel,[0,2.608,0],[u*1.26,2.194,v*1.26],.009)
-      line(p,steel,[0,2.054,0],[u*.53,2.442,v*.53],.007)
-      const b=a+Math.PI/8
-      box(p,fabric,Math.sin(b)*1.161,2.159,Math.cos(b)*1.161,.966,.101,.01).rotation.y=b
-    }
-    ctx.shelter(x,z,2.134,2.134,2.32)
-  }
-  line(p,trim,[0,height+.155,-.39],[0,2.054,-.39],.006)
-  cylinder(p,trim,0,2.038,-.39,.031,.08)
-  orb(p,glow(0xffedc9,3.01),0,1.969,-.39,.05,.066,.05)
-  ctx.light(x,1.92,z-.39,0xffc680,3.63,3.31)
-  ctx.light(x+.69*facing,1.94,z+.32,x>0?0x91e4ff:0xff6942,1,2.72)
-  ctx.block(x,z,1.65,1.23)
-  ctx.shadow(x,z,2.21,1.65,.72)
 }

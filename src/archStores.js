@@ -1,5 +1,5 @@
 import * as T from 'three'
-import {asset} from './assets.js'
+import {asset,surfaceImage} from './assets.js'
 import {atlasCell,variation,weather} from './archFinishes.js'
 
 // The six shop photographs are back-wall dressings. The display case, door,
@@ -9,12 +9,20 @@ export function shopRooms(k) {
   const r=variation(13423)
   const map=new T.Texture()
   map.colorSpace=T.SRGBColorSpace
-  map.anisotropy=6
+  map.anisotropy=ctx.mobile?2:6
   ctx.models.push(new T.ImageLoader().loadAsync(asset('architecture/shops.webp')).then(image=>{
-    map.image=image
+    map.image=surfaceImage(ctx,image,1024)
     map.needsUpdate=true
   }))
   const interiors=Array.from({length:6},(_,i)=>atlasCell(i,2,3,.011))
+  // Sample only the two shelves of incense, lanterns and offering vessels.
+  // The temple's central bay has its own gilded inscriptions and altar.
+  const incenseWalls=[.006,.375].map(left=>{
+    const section=interiors[4].clone(), uv=section.attributes.uv
+    for(let i=0;i<uv.count;i++)uv.setX(i,left+.239*uv.getX(i))
+    return section
+  })
+  interiors[4]=incenseWalls[0]
   const lit=[.68,.95,1.34].map(t=>new T.MeshBasicMaterial({map,color:new T.Color().setScalar(t)}))
   const glass=new T.MeshStandardMaterial({transparent:true,opacity:.145,depthWrite:false,
     color:0x9ab6c1,metalness:.73,roughness:.096,envMapIntensity:1.32})
@@ -167,7 +175,7 @@ export function shopRooms(k) {
         const aisle=group(interior,s*(half-.038),1.454,-depth*.5,-s*Math.PI/2)
         const section=interiors[type].clone(),uv=section.attributes.uv
         const edge=type%2*.5+.004+(s>0?.314:0)
-        for(let j=0;j<uv.count;j++)uv.setX(j,edge+(j%2)*.181)
+        if(type!==4)for(let j=0;j<uv.count;j++)uv.setX(j,edge+(j%2)*.181)
         if(type===2){
           plane(aisle,backsplash,0,0,.004,depth-.025,2.598)
           for(const y of [.17,.613])box(aisle,steel,0,y,.046,depth-.055,.026,.032)
@@ -233,5 +241,5 @@ export function shopRooms(k) {
     const cz=p.position.z-x*Math.sin(phi)-Math.cos(phi)*depth*.39
     ctx.light(cx,2.134,cz,color,2.65,3.2)
   }
-  return {room, shrine:interiors[4],shrineLight:lit[2]}
+  return {room,incenseWalls,shrineLight:lit[2]}
 }

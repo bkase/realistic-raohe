@@ -175,7 +175,7 @@ export function lightBoxes(k) {
       })
       weather(c,cols*w,rows*h,variation(1257),.28)
     })
-    material.map.anisotropy=8
+    material.map.anisotropy=k.ctx.mobile?2:8
     const geos=shops.map((_,i)=>{
       const g=new T.PlaneGeometry(), uv=g.attributes.uv
       for(let j=0;j<uv.count;j++) {

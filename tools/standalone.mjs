@@ -6,22 +6,21 @@ import { extname, join, sep } from 'node:path'
 const read = (file, enc = 'utf8') => readFileSync(join('dist', file), enc)
 const dataURL = (file, type) => 'data:' + type + ';base64,' + read(file, null).toString('base64')
 const files = {}
-const types = {'.glb':'model/gltf-binary','.webp':'image/webp','.jpg':'image/jpeg','.mp3':'audio/mpeg'}
+const types = {'.webp':'image/webp','.jpg':'image/jpeg','.bin':'application/octet-stream'}
 for (const file of readdirSync('public',{recursive:true}).sort()) {
   const type=types[extname(file).toLowerCase()]
   if(type)files[file.split(sep).join('/')]=type
 }
 const data = Object.fromEntries(Object.entries(files).map(([name,type]) => [name, dataURL(name, type)]))
 const mit = readFileSync('node_modules/three/LICENSE', 'utf8')
-const meshopt = readFileSync('node_modules/three/examples/jsm/libs/meshopt_decoder.module.js', 'utf8')
 const notices = [
-  mit, meshopt.split('\n').slice(0,2).join('\n') + '\n' + mit.slice(mit.indexOf('Permission is hereby granted')),
-  read('fonts/UKai-license.txt'), read('fonts/Noto-license.txt'), read('cast/SOURCES.md'),
-  read('ground/SOURCES.md'),read('voices/SOURCES.md'),
-  'The menu photos, kitchen material atlas and six shop interior panels were generated for this scene with ImageGen.'
+  mit,
+  read('fonts/UKai-license.txt'), read('fonts/Noto-license.txt'),
+  read('ground/SOURCES.md'),
+  'The menu photos, kitchen and dining material atlases and six shop interior panels were generated for this scene with ImageGen.'
 ].join('\n\n')
 writeFileSync('dist/THIRD_PARTY.txt', notices)
-let html = read('index.html').replace(/<link rel="preload"[^>]+>/g, '')
+let html = read('index.html').replaceAll('.woff2?v=lions','.woff2').replace(/<link rel="preload"[^>]+>/g, '')
 for (const file of ['fonts/market.woff2', 'fonts/brush.woff2', 'lantern.svg']) {
   const uri = dataURL(file, file.endsWith('svg') ? 'image/svg+xml' : 'font/woff2')
   html = html.replaceAll('./' + file, uri).replaceAll('url(' + file + ')', 'url(' + uri + ')')

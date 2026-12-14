@@ -1,7 +1,8 @@
+import {buildDining} from './dining.js'
 import {stallArt} from './stall-art.js'
 import {createKit,PI,tau,ink,charcoal,paper,bamboo} from './stall-kit.js'
 import {cook} from './cooking.js'
-import {vessel,leaf} from './kitchen.js'
+import {vessel,leaf,organic} from './kitchen.js'
 import {coverCart} from './awnings.js'
 
 function stainlessCart(c){
@@ -208,23 +209,40 @@ function prepArea(c){
       }
       for(let i=0;i<3;i++){
         const x=.755+rnd()*.018,zz=z-.083+.082*i
-        c.cut(mat(0xffebcf,'food'),x,H+.06,zz,.041,.024,.039).rotation.y=i*1.31
-        dot(0xf5e5c7,x,H+.08,zz,.016,.009,.015)
+        const dough=mat(i===0?0xe9cda0:0xffebcf,'food')
+        organic(c,'bun',dough,x,H+.061,zz,.042,.031,.037,i).rotation.y=i*1.31
+        for(let j=0;j<8;j++){
+          const a=j*.785
+          dot(dough,x+.01*Math.sin(a),H+.088,zz+.01*Math.cos(a),.004,.004+rnd()*.003,.011)
+            .rotation.y=a+.39
+        }
+        bit(0xb69c75,x,H+.091,zz,.004,.002,.004)
       }
     }else if(spice){
       for(let i=0;i<4;i++){
-        const dx=.735+.026*i
-        bend(mat(0xc42f16,'glaze'),[[dx,H+.047,z-.084],[dx+.014,H+.049,z-.031],
-          [dx-.007,H+.046,z+.054],[dx+.007,H+.05,z+.071]],.009,6)
-        rod(0x577324,[dx-.009,H+.045,z-.109],[dx,H+.047,z-.084],.004)
+        const dx=.727+.026*i,zz=z-.096+rnd()*.051
+        const lean=(rnd()-.5)*.027,whip=(rnd()-.5)*.031
+        const skin=mat([0xb52912,0xdb3821,0x912009,0xda4921][i],'glaze')
+        bend(skin,[[dx,H+.048,zz],[dx+.008,H+.05,zz+.029],[dx+lean,H+.046,zz+.075]],.009,6)
+        bend(skin,[[dx+lean,H+.046,zz+.071],[dx+lean+.004,H+.045,zz+.102],
+          [dx+lean+whip,H+.044,zz+.121]],.006,5)
+        rod(skin,[dx+lean+whip,H+.044,zz+.12],[dx+lean+whip*1.43,H+.047,zz+.137],.003)
+        dot(0x47661b,dx,H+.048,zz,.01,.01,.008)
+        bend(0x577324,[[dx-.009,H+.045,zz-.026],[dx+.002,H+.047,zz-.016],[dx,H+.047,zz]],.0034,4)
       }
     }else{
       for(let i=0;i<6;i++){
-        const x=.719+i*.015
-        const zz=z-.097+rnd()*.052
-        bend(mat(i%2===0?0x46811a:0x73a336,'glaze'),[[x+.026*rnd(),H+.045,zz],
-          [x+.012,H+.047,zz+.073],[x-.009+i*.002,H+.046,zz+.156]],.004+rnd()*.002,5)
-        rod(0xdceaab,[x-.009+i*.002,H+.046,zz+.156],[x-.018+i*.002,H+.044,zz+.195],.006)
+        const x=.717+i*.015
+        const zz=z-.11+rnd()*.051
+        const bendX=(rnd()-.5)*.039,topX=x+.034*rnd()
+        const green=mat([0x46811a,0x73a336,0x397419][i%3],'glaze')
+        const root=[x+bendX,H+.045,zz+.153]
+        bend(green,[[topX,H+.044,zz],[x+.006,H+.047,zz+.073],root],.004+rnd()*.002,6)
+        if(i%2===0)bend(green,[[x-.009,H+.044,zz+.006],[x,H+.05,zz+.08],root],.0035,5)
+        const x2=x+1.36*bendX-.008
+        rod(0xacc751,root,[x+bendX-.004,H+.045,zz+.168],.006)
+        rod(0xe2eec9,[x+bendX-.004,H+.045,zz+.168],[x2,H+.044,zz+.195],.0051)
+        dot(0xf2ecd0,x2,H+.044,zz+.196,.006,.006,.008)
       }
     }
     const bladeY=H+.043
@@ -365,11 +383,98 @@ function sideEquipment(c){
   bowls(c,.704,level,middle,6+Math.floor(8*r()))
   if(center){
     for(let i=0;i<3;i++){
-      const bx=(i-1)*.189
+      const bx=.057+i*.189
       cyl(steel,bx,level+.096,middle,.079,.193,.073,12,true)
       cyl(ink,bx,level+.197,middle,.074,.008,.074,12)
       for(let j=0;j<5;j++)rod(steel,[bx,level+.179,middle],[bx+.093*r()-.042,level+.329+.106*r(),middle+.048*r()],.006)
     }
+  }
+}
+
+// Compact appliances fill the working side of a cart. The cooker switch,
+// tea spigot and latches face the narrow space between the two tables.
+function station(c){
+  const {index,type,center,front,rounded,ring,mat,rod,cyl,dot,contact,bend,steel,darkSteel,surface}=c
+  const y=center?.858:.827,z=-front+(center?.165:.21)
+  const x=center?-.312:-.22+.13*Math.cos(index*1.47)
+  const silver=surface('brushed'),bakelite=mat(0x302319,'plastic')
+  const chrome=surface('seasoned')
+  const cold=type>8
+  const warm=type===1||type===5||type===6
+  contact(x,y,z,.473,.426)
+  if(cold||warm){
+    const h=cold?.488:.245
+    const enamel=mat([0x8f1512,0x495f45,0xc83d1e,0x9b782f][index%4],'coat')
+    cyl(bakelite,x,y+.014,z,.149,.027,.145,20)
+    vessel(c,cold?silver:enamel,x,y,z,[[.149,.021],[.162,.035],[.165,.05],[.165,h-.018],
+      [.169,h-.009],[.169,h],[.16,h+.008],[.149,h+.008]],24)
+    ring(steel,x,y+h-.022,z,.165,.005,24)
+    ring(darkSteel,x,y+.041,z,.166,.003,24)
+    vessel(c,silver,x,y+h,z,[[.171,0],[.176,.008],[.175,.016],[.164,.019],[.146,.04],
+      [.115,.049],[.047,.055],[.005,.055]],28)
+    ring(steel,x,y+h+.044,z,.119,.0035,24)
+    cyl(bakelite,x,y+h+.066,z,.041,.035,.026,15)
+    for(const side of [-1,1]){
+      const xx=x+.17*side
+      bend(bakelite,[[xx,y+h-.064,z-.066],[xx+.043*side,y+h-.042,z-.057],
+        [xx+.043*side,y+h-.042,z+.057],[xx,y+h-.064,z+.066]],.013,7)
+      for(const a of [-1,1])dot(steel,xx,y+h-.063,z+.063*a,.015,.019,.015)
+    }
+    if(cold){
+      rounded(bakelite,x,y+.15,z+.161,.079,.069,.027,.008)
+      rod(silver,[x,y+.146,z+.172],[x,y+.146,z+.236],.018,8)
+      cyl(silver,x,y+.129,z+.23,.018,.066,.014,11)
+      cyl(bakelite,x,y+.173,z+.23,.022,.026,.022,11)
+      rounded(mat(0xba1815,'plastic'),x,y+.21,z+.225,.057,.064,.013,.005).rotation.x=-.22
+      rounded(ink,x+.08,y+.298,z+.144,.026,.291,.023)
+      rod(steel,[x+.08,y+.169,z+.159],[x+.08,y+.426,z+.159],.008)
+      for(let i=0;i<8;i++)rounded(paper,x+.071,y+.195+i*.029,z+.158,.009,.002,.002,.0005)
+    }else{
+      rounded(bakelite,x,y+.104,z+.162,.119,.118,.026,.012)
+      rounded(0xc4a574,x,y+.109,z+.178,.101,.089,.011)
+      rounded(ink,x,y+.096,z+.184,.064,.038,.007)
+      rounded(bakelite,x,y+.087,z+.2,.051,.016,.049)
+      for(const a of [-1,1])dot(a===1?mat(0xff5705,'glow'):0x541511,x+.024*a,y+.135,z+.183,.009,.006,.004)
+    }
+  }else{
+    const stockpot=type===3||type===2||type===4||type===8
+    const h=stockpot?.246:.091*(2+index%3)
+    if(stockpot){
+      vessel(c,chrome,x,y,z,[[.127,0],[.152,.008],[.16,.022],[.166,h],[.17,h+.008],
+        [.166,h+.013],[.159,h+.013],[.155,h-.033]],22)
+      cyl(surface('broth'),x,y+h-.023,z,.16,.006,.159,22)
+      for(let i=0;i<19;i++){
+        const a=i*2.4,d=.033*Math.sqrt(i)
+        dot(mat(i%3?0x9d3e14:0xe1a85e,'glaze'),x+d*Math.cos(a),y+h-.018,z+d*Math.sin(a),.004+(i%4)*.003,.003,.007)
+      }
+      for(const s of [-1,1])bend(steel,[[x+s*.155,y+h-.052,z-.051],[x+s*.199,y+h-.035,z-.044],
+        [x+s*.199,y+h-.035,z+.044],[x+s*.155,y+h-.052,z+.051]],.008,6)
+      ring(steel,x,y+h+.006,z,.169,.006,24)
+    }else{
+      const cane=mat(0xa06a3a,'fabric')
+      for(let i=0;i<2+index%3;i++){
+        cyl(i%2?0xc79051:0xd8a968,x,y+.045+i*.091,z,.161,.089,.16,23)
+        ring(cane,x,y+.015+i*.091,z,.16,.005,24)
+        ring(cane,x,y+.08+i*.091,z,.161,.005,24)
+      }
+      cyl(bamboo,x,y+h+.014,z,.165,.027,.162,22)
+      for(let i=-6;i<=6;i++)c.box(cane,x,y+h+.029,z+i*.023,Math.sqrt(.16**2-(i*.023)**2)*1.91,.003,.008)
+      bend(cane,[[x-.046,y+h+.029,z],[x,y+h+.059,z],[x+.046,y+h+.029,z]],.01)
+    }
+  }
+  if(center)return
+  // Stack of stainless mise en place pans, the top one still in use.
+  const dx=.287
+  const h=.095+.017*(index%4)
+  contact(dx,y,z,.481,.41)
+  rounded(silver,dx,y+h*.5,z,.361,h,.305,.027)
+  for(let i=0;i<=index%4;i++)rounded(silver,dx,y+h-.014*i,z,.387,.009,.328,.004)
+  rounded(darkSteel,dx,y+h+.005,z,.349,.002,.291,.001)
+  for(let i=0;i<13;i++){
+    const a=i*2.4,d=.031*Math.sqrt(i)
+    const px=dx+Math.sin(a)*d,pz=z+Math.cos(a)*d
+    if(cold)c.cut(surface(i%2?'slice':'mango'),px,y+h+.026,pz,.034,.021,.032).rotation.y=a
+    else leaf(c,px,y+h+.028,pz,a,.08+.01*i,.073,.036,surface('greens'),i%3)
   }
 }
 
@@ -424,7 +529,9 @@ export function buildStalls(ctx){
     cook(cart)
     prepArea(cart)
     sideEquipment(cart)
+    station(cart)
     tools(cart)
   }
+  buildDining(ctx,kit)
   kit.animate()
 }

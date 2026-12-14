@@ -1,14 +1,15 @@
 import * as T from 'three'
 import { luminaireGrid, lampsGLSL } from './practicals.js'
+import { reflectionGLSL } from './probe.js'
 
 // Irradiance volume. We splat the lights and their first directional moment
 // into a 37.6 x 17.6 x 97.6 m grid. Opaque market surfaces act as diffuse
 // secondary emitters. This is built once, then sampled per fragment, so the
-// number of practical lamps doesn't affect the cost of drawing the crowd.
-const W=94,H=44,D=244, layer=W*H, count=layer*D, step=.4
+// number of practical lamps doesn't affect the cost of drawing a surface.
 const X0=-18.8,Y0=-.4,Z0=-75.2
 const limit=(x,m)=>Math.min(Math.max(x,0),m-1)
-function volume(rgb,alpha) {
+function volume(W,H,D,rgb,alpha) {
+  const count=W*H*D
   const data=new Uint16Array(count*4), half=T.DataUtils.toHalfFloat
   for(let i=0;i<count;i++){
     data[4*i]=half(rgb[i*3])
@@ -34,6 +35,11 @@ vec3 lightAt(vec3 pos) {
 }
 `
 export function lightField(ctx) {
+  // Keep the physical extents and shader coordinates fixed on phones.
+  // A smaller solve also reduces peak transient memory during the two sweeps.
+  const lean=ctx.mobile||ctx.compact
+  const [W,H,D]=lean?[70,33,183]:[94,44,244]
+  const layer=W*H,count=layer*D,step=lean?17.6/H:.4,stepX=lean?37.6/W:.4
   const cluster=ctx.compact?null:luminaireGrid(ctx,W,H,D)
   const direct=new Float32Array(3*count), moment=new Float32Array(3*count), bounce=new Float32Array(3*count)
   const opacity=new Uint8Array(count), diffuse=new Uint8Array(3*count)
@@ -42,7 +48,7 @@ export function lightField(ctx) {
   const box = new T.Box3(), size=new T.Vector3()
   ctx.world.updateMatrixWorld(true)
   function voxelize(min,max,r,g,b,strength) {
-    const x0=limit(Math.floor((min.x-X0)/step),W),x1=limit(Math.floor((max.x-X0)/step),W)
+    const x0=limit(Math.floor((min.x-X0)/stepX),W),x1=limit(Math.floor((max.x-X0)/stepX),W)
     const y0=limit(Math.floor((min.y-Y0)/step),H),y1=limit(Math.floor((max.y-Y0)/step),H)
     const z0=limit(Math.floor((min.z-Z0)/step),D),z1=limit(Math.floor((max.z-Z0)/step),D)
     for(let z=z0;z<=z1;z++)for(let y=y0;y<=y1;y++)for(let i=z*layer+y*W+x0,end=i+x1-x0;i<=end;i++){
@@ -73,12 +79,12 @@ export function lightField(ctx) {
   }
   for(const [lampIndex,{x,y,z,color,power,radius,fixture}] of ctx.lamps.entries()){
     const r=Math.min(radius,11), rr=r*r, c=new T.Color(color)
-    const u=(x-X0)/step-.5,v=(y-Y0)/step-.5,w=(z-Z0)/step-.5
-    const xa=limit(Math.floor(u-r/step),W),xb=limit(Math.ceil(u+r/step),W)
+    const u=(x-X0)/stepX-.5,v=(y-Y0)/step-.5,w=(z-Z0)/step-.5
+    const xa=limit(Math.floor(u-r/stepX),W),xb=limit(Math.ceil(u+r/stepX),W)
     const ya=limit(Math.floor(v-r/step),H),yb=limit(Math.ceil(v+r/step),H)
     const za=limit(Math.floor(w-r/step),D),zb=limit(Math.ceil(w+r/step),D)
     for(let k=za;k<=zb;k++)for(let j=ya;j<=yb;j++)for(let i=xa;i<=xb;i++){
-      const dx=(u-i)*step,dy=(v-j)*step,dz=(w-k)*step,d2=dx*dx+dy*dy+dz*dz
+      const dx=(u-i)*stepX,dy=(v-j)*step,dz=(w-k)*step,d2=dx*dx+dy*dy+dz*dz
       if(d2>rr) continue
       const index=3*(i+j*W+k*layer)
       let att=power*(1-d2/rr)**2/(d2+.26)
@@ -123,7 +129,10 @@ export function lightField(ctx) {
     const inv=1/(direct[i]*.3+direct[i+1]*.5+direct[i+2]*.2+.001)
     moment[i]*=inv;moment[i+1]*=inv;moment[i+2]*=inv
   }
-  return { uDirect:volume(direct),uBounce:volume(bounce,skyVisibility),uMoment:volume(moment,cluster?.threshold()),...cluster?.uniforms }
+  return {
+    uDirect:volume(W,H,D,direct),uBounce:volume(W,H,D,bounce,skyVisibility),
+    uMoment:volume(W,H,D,moment,cluster?.threshold()),...cluster?.uniforms
+  }
 }
 
 // Reproject short glossy rays into the last complete HDR image. Its alpha
@@ -133,11 +142,14 @@ const glossyGLSL=`
 uniform sampler2D uSceneHistory;
 uniform mat4 uPreviousPV;
 uniform float uHistoryValid;
+uniform float uPassMode, uQuality, uLocalDist, uShadowDist, uSSRMaxRough, uSSRMaxDist, uSSRSteps;
 vec4 glossyRay(vec3 origin,vec3 dir,float spread){
   vec4 start=uPreviousPV*vec4(origin,1.);
   vec4 ray=uPreviousPV*vec4(dir,0.);
   float t=.024,prev=.0;
-  for(int i=0;i<20;i++){
+  int maxSteps=int(uSSRSteps+.5);
+  for(int i=0;i<14;i++){
+    if(i>=maxSteps)break;
     vec4 clip=start+ray*t;
     vec2 uv=.5+.5*clip.xy/max(.045,clip.w);
     vec2 border=min(uv,1.-uv);
@@ -147,7 +159,7 @@ vec4 glossyRay(vec3 origin,vec3 dir,float spread){
     if(diff>.0025){
       if(diff>.075+.39*t || i==0)break;
       float end=t;
-      for(int j=0;j<4;j++){
+      for(int j=0;j<3;j++){
         float mid=(prev+end)*.5;
         vec4 test=start+ray*mid;
         vec2 hit=.5+.5*test.xy/test.w;
@@ -163,7 +175,7 @@ vec4 glossyRay(vec3 origin,vec3 dir,float spread){
       return vec4(textureLod(uSceneHistory,uv,min(lod,6.)).rgb,strength);
     }
     prev=t;
-    t=t*1.229+.014;
+    t=t*1.31+.018;
   }
   return vec4(0.);
 }
@@ -171,7 +183,20 @@ vec4 glossyRay(vec3 origin,vec3 dir,float spread){
 
 export function illuminate(ctx) {
   const done=new Set()
-  ctx.history={uSceneHistory:{value:null},uPreviousPV:{value:new T.Matrix4()},uHistoryValid:{value:0}}
+  const perfU={
+    uPassMode:ctx.perf?.uPassMode??{value:0},
+    uQuality:ctx.perf?.uQuality??{value:0},
+    uLocalDist:ctx.perf?.uLocalDist??{value:19},
+    uShadowDist:ctx.perf?.uShadowDist??{value:13.5},
+    uSSRMaxRough:ctx.perf?.uSSRMaxRough??{value:.54},
+    uSSRMaxDist:ctx.perf?.uSSRMaxDist??{value:6.5},
+    uSSRSteps:ctx.perf?.uSSRSteps??{value:14}
+  }
+  ctx.history={
+    uSceneHistory:{value:null},uPreviousPV:{value:new T.Matrix4()},uHistoryValid:{value:0},
+    uPreviousShop:{value:null},uCurrentShop:{value:null},uShopFade:{value:new T.Vector2()},
+    uCenter:{value:new T.Vector3()},uLastCenter:{value:new T.Vector3()}
+  }
   ctx.scene.traverse(o=>{
     for(const m of Array.isArray(o.material)?o.material:[o.material]){
       if(!m?.isMeshStandardMaterial||done.has(m))continue
@@ -181,7 +206,7 @@ export function illuminate(ctx) {
       m.customProgramCacheKey=()=>key+'-irradiance-'+!!encoded+'-'+!!glow
       m.onBeforeCompile=(s,renderer)=>{
         old.call(m,s,renderer)
-        Object.assign(s.uniforms,ctx.grid,ctx.history)
+        Object.assign(s.uniforms,ctx.grid,ctx.history,perfU)
         if(encoded){
           const varying='varying vec2 vFactors;\n'+(glow?'varying vec3 vGlow;\n':'')
           s.vertexShader=varying+'attribute vec2 factors;\n'+(glow?'attribute vec3 glow;\n':'')+s.vertexShader.replace('#include <begin_vertex>','#include <begin_vertex>\nvFactors=factors;'+(glow?'vGlow=glow;':''))
@@ -190,7 +215,7 @@ export function illuminate(ctx) {
             .replace('#include <metalnessmap_fragment>',T.ShaderChunk.metalnessmap_fragment.replace('= metalness;', '= vFactors.y;'))
           if(glow)s.fragmentShader=s.fragmentShader.replace('totalEmissiveRadiance = emissive;', 'totalEmissiveRadiance = vGlow;')
         }
-        s.fragmentShader=gridGLSL+lampsGLSL+glossyGLSL+s.fragmentShader.replace('#include <lights_fragment_end>',`
+        s.fragmentShader=gridGLSL+lampsGLSL+glossyGLSL+(ctx.mobile?'':reflectionGLSL)+s.fragmentShader.replace('#include <lights_fragment_end>',`
         #include <lights_fragment_end>
         vec3 Nw = inverseTransformDirection(normal, viewMatrix);
         vec3 Vw = inverseTransformDirection(normalize(vViewPosition),viewMatrix);
@@ -207,23 +232,28 @@ export function illuminate(ctx) {
         vec3 localDiffuse=vec3(0.),localSpec=vec3(0.);
         vec3 R=reflect(-Vw,Nw);
         float nv=max(.02,dot(Nw,Vw));
-        float nearWeight=1.-smoothstep(12.,22.,length(vViewPosition));
+        float viewDist=length(vViewPosition);
+        float nearWeight=uPassMode>.5?0.:1.-smoothstep(uLocalDist*.55,uLocalDist,viewDist);
         if(nearWeight>0.){
           vec4 ids=texture(uCluster,p);
-          for(int j=0;j<4;j++){
+          float softShadow=(viewDist<uShadowDist*.62 && uQuality<1.5)?1.:0.;
+          for(int j=0;j<${ctx.mobile?3:4};j++){
             int id=int(ids[j]+.5);
             if(id==0)break;
             vec4 lamp=texelFetch(uLuminaires,ivec2(0,id),0);
             vec3 delta=lamp.xyz-wp;
             float d2=dot(delta,delta);
+            float rr=lamp.w*lamp.w;
+            if(d2>=rr)continue;
             vec3 Li=delta*inversesqrt(d2+.00001);
             float nl=dot(Li,Nw);
             if(nl<.001)continue;
             vec4 tint=texelFetch(uLuminaires,ivec2(1,id),0);
-            float atten=pow2(max(0.,1.-d2/(lamp.w*lamp.w)))/(d2+.26);
+            float atten=pow2(max(0.,1.-d2/rr))/(d2+.26);
             float score=max(tint.r,max(tint.g,tint.b))*atten;
             float confidence=smoothstep(field.w*.75,field.w*1.77+.016,score);
-            float visibility=castShadow(delta,tint.a,nl);
+            if(confidence<=.001)continue;
+            float visibility=viewDist<uShadowDist?castShadow(delta,tint.a,nl,softShadow):1.;
             vec3 energy=tint.rgb*atten*nl*visibility*confidence;
             localDiffuse+=energy;
             vec3 H=normalize(Li+Vw);
@@ -242,12 +272,23 @@ export function illuminate(ctx) {
         }
         reflectedLight.indirectDiffuse*=.092+.067*sky;
         reflectedLight.indirectSpecular*=.84;
-        if(uHistoryValid>.5 && cameraPosition.y>.0 && material.roughness<.61 && length(vViewPosition)<6.8){
+        ${ctx.mobile?'':`
+        if(uPassMode<.5 && uShopFade.x>.5 && material.roughness<.76){
+          vec3 sep=wp-uCenter;
+          float weight=(1.-smoothstep(1.53,6.3,length(sep)))*(1.-smoothstep(.4,.76,material.roughness));
+          if(weight>.01){
+            vec3 fresh=shopLight(wp,R,material.roughness);
+            vec3 fres=F_Schlick(material.specularColor,1.,nv);
+            reflectedLight.indirectSpecular=mix(reflectedLight.indirectSpecular,fresh*fres*.813,weight*.8);
+          }
+        }
+        `}
+        if(uPassMode<.5 && uHistoryValid>.5 && cameraPosition.y>.0 && material.roughness<uSSRMaxRough && viewDist<uSSRMaxDist && dot(R,Vw)<.72){
           vec4 hit=glossyRay(wp+Nw*.009,R,material.roughness);
           vec3 fres=F_Schlick(material.specularColor,1.,nv);
-          float blend=hit.a*(1.-smoothstep(.26,.61,material.roughness))*(1.-smoothstep(4.3,6.8,length(vViewPosition)));
+          float blend=hit.a*(1.-smoothstep(.24,uSSRMaxRough,material.roughness))*(1.-smoothstep(uSSRMaxDist*.63,uSSRMaxDist,viewDist));
           reflectedLight.indirectSpecular=mix(reflectedLight.indirectSpecular,
-            min(hit.rgb,vec3(7.))*fres*.92,blend*.77);
+            min(hit.rgb,vec3(7.))*fres*.92,blend*(.79-.51*material.roughness));
         }
         vec3 broad=E*(.126*(1.-d)+max(.015,dot(L,Nw)));
         vec3 fill=mix(broad*.43+bounced.rgb*.38,indirect*.215+broad*.136+localDiffuse*.318,nearWeight);
@@ -290,10 +331,10 @@ export function turbulence() {
 }
 export function addSky(ctx){
   const sky=new T.Mesh(new T.SphereGeometry(95,36,20),new T.ShaderMaterial({
-    depthWrite:false,side:T.BackSide,uniforms:{time:ctx.time,cloudNoise:ctx.turbulence},
+    depthWrite:false,side:T.BackSide,uniforms:{time:ctx.time,cloudNoise:ctx.turbulence,uPassMode:ctx.perf?.uPassMode??{value:0}},
     vertexShader:`varying vec3 eye;
       void main(){eye=position; gl_Position=projectionMatrix*viewMatrix*vec4(cameraPosition+position,1.);}`,
-    fragmentShader:`varying vec3 eye; uniform float time;
+    fragmentShader:`varying vec3 eye; uniform float time, uPassMode;
     uniform highp sampler3D cloudNoise;
     ${noiseGLSL}
     void main(){
@@ -301,14 +342,25 @@ export function addSky(ctx){
       vec2 uv=d.xz/max(.04,d.y+.15);
       float cloud=0.,tr=1.;
       vec3 origin=vec3(cameraPosition.x*.00014+time*.00071,0.,cameraPosition.z*.00014);
-      for(int i=0;i<7;i++){
-        float h=.05+.004*float(i);
-        vec3 at=origin+h*vec3(uv.x,1.,uv.y);
-        float vapor=texture(cloudNoise,at).r+.47*texture(cloudNoise,at*2.31).r
-           +.24*texture(cloudNoise,at*5.16).r+.13*texture(cloudNoise,at*12.64).r;
-        float density=smoothstep(.55,1.36,vapor)*.29;
-        cloud+=density*tr;
-        tr*=1.-density;
+      if(uPassMode<.5){
+        for(int i=0;i<5;i++){
+          float h=.05+.0056*float(i);
+          vec3 at=origin+h*vec3(uv.x,1.,uv.y);
+          float vapor=texture(cloudNoise,at).r+.52*texture(cloudNoise,at*2.35).r
+             +.28*texture(cloudNoise,at*5.4).r;
+          float density=smoothstep(.52,1.32,vapor)*.37;
+          cloud+=density*tr;
+          tr*=1.-density;
+        }
+      }else{
+        for(int i=0;i<2;i++){
+          float h=.055+.012*float(i);
+          vec3 at=origin+h*vec3(uv.x,1.,uv.y);
+          float vapor=texture(cloudNoise,at).r+.56*texture(cloudNoise,at*2.6).r;
+          float density=smoothstep(.48,1.18,vapor)*.58;
+          cloud+=density*tr;
+          tr*=1.-density;
+        }
       }
       float altitude=smoothstep(.0,.85,d.y);
       vec3 sky=mix(vec3(.018,.034,.074),vec3(.003,.008,.032),altitude);
@@ -320,13 +372,13 @@ export function addSky(ctx){
   ctx.scene.add(sky)
 }
 
-// Radiance probe for the metal carts, wet umbrellas and glass. Convolution
+// Radiance probe for the metal carts, wet signs and glass. Convolution
 // uses the actual HDR stall lighting and signs, before exposure or bloom.
 export function captureMarket(ctx,renderer) {
   const gen=new T.PMREMGenerator(renderer)
   const patch=new T.Mesh(new T.PlaneGeometry(160,160),new T.MeshBasicMaterial({color:0x302727}))
   patch.rotation.x=-Math.PI/2;ctx.scene.add(patch)
-  const reflection=gen.fromScene(ctx.scene,0,.18,56,{size:256,position:new T.Vector3(-2.14,1.42,-5.4)})
+  const reflection=gen.fromScene(ctx.scene,0,.18,56,{size:ctx.mobile?128:256,position:new T.Vector3(-2.14,1.42,-5.4)})
   ctx.scene.remove(patch);patch.material.dispose();patch.geometry.dispose()
   ctx.scene.environment=reflection.texture
   ctx.scene.environmentIntensity=.72

@@ -55,8 +55,11 @@ function wear(c,r,width,height,num,color) {
 }
 
 function signAtlas(ctx, r) {
-  const c=canvas(3072, 256*menus.length)
+  const scale=(ctx.mobile||ctx.compact) ? .5 : 1
+  const c=canvas(3072*scale, 256*menus.length*scale)
+  c.scale(scale,scale)
   const map = texture(c)
+  if(ctx.mobile)map.anisotropy=2
   const unlit = new T.MeshStandardMaterial({ map, roughness:.64 })
   const lit = new T.MeshBasicMaterial({ map, color:new T.Color(1.48,1.48,1.48) })
   const warm = new T.MeshBasicMaterial({ map, color:new T.Color(1.07,.99,.82) })

@@ -5,15 +5,16 @@ export const charcoal=0x1e1916, ink=0x2b2420, paper=0xfdf0d9, bamboo=0xdeaa64
 
 export function createKit(ctx,art,r) {
   const {mat}=art
+  const lean=ctx.mobile||ctx.compact
   const boxGeo=new T.BoxGeometry()
   const shadowGeo=new T.PlaneGeometry(1,1)
-  const sphere=new T.SphereGeometry(1,10,7)
+  const sphere=new T.SphereGeometry(1,lean?8:10,lean?5:7)
   const bead=new T.SphereGeometry(1,6,4)
   const crumb=new T.IcosahedronGeometry(1)
   const speck=new T.OctahedronGeometry(1)
   // A soft-edged, uneven cut with a continuous UV seam. Vary its orientation
   // and aspect ratio along a skewer to avoid a row of identical cubes.
-  const morsel=new T.SphereGeometry(1,13,9)
+  const morsel=new T.SphereGeometry(1,lean?9:13,lean?6:9)
   const p=morsel.attributes.position
   for(let i=0;i<p.count;i++){
     const x=p.getX(i),y=p.getY(i),z=p.getZ(i)
@@ -99,6 +100,7 @@ export function createKit(ctx,art,r) {
     function cyl(m,x,y,z,top,height,bottom=top,n=16,open=false){
       if(top<=.018) n=Math.min(n,5)
       if(top>.018&&top<.095)n=Math.min(n,10)
+      if(lean && n>12)n=Math.max(12,Math.round(.72*n))
       const ratio=Math.round(bottom/top*100)/100
       const key=ratio+'-'+n+'-'+open
       if(!cylinderCache.has(key)) cylinderCache.set(key,new T.CylinderGeometry(1,ratio,1,n,1,open))
@@ -107,6 +109,10 @@ export function createKit(ctx,art,r) {
     function ring(m,x,y,z,radius,gauge,n=20,arcs=5){
       if(gauge<.006 && radius<.134)n=Math.min(n,13)
       if(gauge<.009) arcs=4
+      if(lean){
+        arcs=Math.min(arcs,4)
+        n=Math.max(8,Math.round(n*.75))
+      }
       const ratio=Math.round(gauge/radius*200)/200
       const key=ratio+'-'+n+'-'+arcs
       if(!loopCache.has(key)) loopCache.set(key,new T.TorusGeometry(1,ratio,arcs,n))
@@ -122,12 +128,12 @@ export function createKit(ctx,art,r) {
     }
     function bend(m,points,radius,segments=8,steps=5){
       const curve=new T.CatmullRomCurve3(points.map(p=>new T.Vector3(...p)))
-      return mesh(new T.TubeGeometry(curve,segments,radius,steps,false),m,0,0,0)
+      return mesh(new T.TubeGeometry(curve,lean?Math.max(4,Math.round(.72*segments)):segments,radius,lean?Math.min(4,steps):steps,false),m,0,0,0)
     }
     function coords(a,b,c){return [x-side*c,b,z+side*a]}
     function light(a,b,c,color,power,radius,fixture){ctx.light(...coords(a,b,c),color,power,radius,fixture)}
     function heat(a,b,c,r,strength,kind){ctx.heat(...coords(a,b,c),r,strength,kind)}
-    function shelter(a,c,w,d,height){ctx.shelter(x-side*c,z+side*a,d,w,height)}
+    function shelter(a,c,w,d,height,parasol){ctx.shelter(x-side*c,z+side*a,d,w,height,parasol)}
     function shadow(a,c,w,d,opacity){ctx.shadow(x-side*c,z+side*a,d,w,opacity)}
     function fxPoint(name,a,b,c,extra={}){
       const [px,py,pz]=coords(a,b,c)
@@ -137,6 +143,6 @@ export function createKit(ctx,art,r) {
       return art.sign(group,type,style,a,b,c,w,h,angle,mode,tilt,roll)
     }
     const pick=(values)=>values[Math.floor(r()*values.length)]
-    return {...stall,...art,r,pick,box,rounded,ball,dot,bit,cut,ring,cyl,mesh,rod,bend,sign,heat,light,shelter,shadow,fxPoint,group,contact,front:d*.5,H:.87+(.03*r())}
+    return {...stall,...art,lean,r,pick,box,rounded,ball,dot,bit,cut,ring,cyl,mesh,rod,bend,sign,heat,light,shelter,shadow,fxPoint,group,contact,front:d*.5,H:.87+(.03*r())}
   }}
 }
