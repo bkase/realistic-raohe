@@ -74,3 +74,7 @@ The default renderer adapts detail, shading and finally resolution to frame time
 The walk covers about 66 metres of market street, the entrance forecourt and two cross streets. Its layout, adjacent temple, shops and menus are a compressed artistic interpretation. Prices are illustrative. This version leaves the market unoccupied. Rain, cooking, steam, fans and footsteps continue, with no character models or voice tracks. Some small ingredients repeat, and reflective surfaces can lose detail near the edge of the frame.
 
 The desktop renderer combines a precomputed two-bounce lighting volume with live local shadows, glossy screen-space reflections, a moving local reflection probe and a mirrored street view. It also uses temporal antialiasing, exposure and focus adaptation. The walkthrough was captured in Chromium at 1440 × 900 and encoded at 30 fps. Performance varies with the GPU, driver and resolution. Software rendering can be too slow for walking even in compact mode.
+
+## Credits
+
+Prompt inspired by and adapted from [@norio on X](https://x.com/norio/status/2132064425373016086).
