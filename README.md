@@ -1,8 +1,16 @@
 # Raohe in the rain · 饒河街觀光夜市
 
+**[Play live at raohe.bkase.app](https://raohe.bkase.app)** · [Start at table 06](https://raohe.bkase.app/?view=table) · [Inspect Ciyou Temple lions](https://raohe.bkase.app/?view=lions) · [Live FPS meter](https://raohe.bkase.app/?stats)
+
 A real-time Three.js walk through a rainy evening in Taipei. Start across the street from the east entrance. Pass the pepper bun ovens in the left aisle and turn left at the first crossing. Beneath the red umbrella, table 06 has fried tofu, cabbage pickles and a bowl of braised pork rice. Press **0** for a view across the table.
 
-[Compare 23 matched views of the temple, market and tables](captures/index.html) · [Watch the recorded walk with sound](captures/Walkthrough.mp4) · [Read the rendering notes and references](SCENE.md)
+![Raohe Street Night Market entrance gateway in the rain](captures/gate.jpg)
+
+[![Walkthrough preview of Raohe Street Night Market in the rain — click to watch the full 39-second video with sound](captures/walkthrough-preview.webp)](captures/Walkthrough.mp4)
+
+[Watch the full recorded walkthrough with sound (MP4)](captures/Walkthrough.mp4) · [Compare 23 matched views of the temple, market and tables](captures/index.html) · [Read the rendering notes and references](SCENE.md)
+
+![Inside the rain-soaked market lane](captures/lane.jpg)
 
 At the temple, the lioness shelters a cub and the male holds an embroidered ball. Start beside the male with `?view=lions`, or press **7** to see the whole facade.
 
@@ -50,6 +58,15 @@ npm run preview
 ```
 
 The build produces a static site in `dist/` and the independent `dist/Raohe.html` file. To serve the static site, keep `index.html` alongside its asset directories. To share the offline walk, only `Raohe.html` is needed.
+
+### Deploy to Cloudflare (Alchemy)
+
+The live deployment at [raohe.bkase.app](https://raohe.bkase.app) is defined in [alchemy.run.ts](alchemy.run.ts) as an assets-only Cloudflare Worker served directly from Cloudflare's edge CDN with explicit cache headers in [public/_headers](public/_headers).
+
+```sh
+npm run plan
+npm run deploy
+```
 
 ```sh
 npx playwright install chromium
