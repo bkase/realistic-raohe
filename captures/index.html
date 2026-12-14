@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Raohe in the rain · Browser captures</title>
+<style>
+  :root{color-scheme:light dark}
+  body{margin:0;color:var(--foreground,CanvasText);font:14px/1.35 var(--font-sans,system-ui,sans-serif)}
+  main{max-width:1120px;margin:auto}
+  figure{margin:0}
+  .view{position:relative;overflow:hidden;border-radius:var(--radius,6px);cursor:ew-resize;touch-action:pan-y;--reveal:100%}
+  .view #still{position:absolute;inset:0;clip-path:inset(0 calc(100% - var(--reveal)) 0 0)}
+  .view:after{content:"";position:absolute;inset:0 auto 0 var(--reveal);width:2px;background:white;box-shadow:0 0 4px #0007;pointer-events:none}
+  .view.full:after{display:none}
+  .compare{display:flex;align-items:center;gap:12px;margin:1px 0 14px}
+  .compare button{border-radius:var(--radius,6px);border:1px solid var(--border,GrayText);font-weight:550;font-size:13px;padding:6px 12px}
+  .compare [aria-pressed=true]{color:var(--background,Canvas);background:var(--foreground,CanvasText);border-color:var(--foreground,CanvasText)}
+  input{margin:0;flex:1;min-width:0;cursor:ew-resize;accent-color:var(--foreground,CanvasText)}
+  [hidden]{display:none}
+  img{display:block;width:100%;aspect-ratio:8/5;object-fit:cover;border-radius:var(--radius,6px)}
+  figcaption{display:flex;align-items:center;gap:9px;padding:9px 0 10px}
+  #number{font:12px var(--font-mono,monospace);color:var(--muted-foreground,GrayText);white-space:nowrap}
+  #caption{font-weight:550;flex:1}
+  button{padding:0;cursor:pointer;font:inherit;color:inherit;background:none;border:0}
+  figcaption button{border:1px solid var(--border,GrayText);border-radius:50%;font-size:18px;line-height:1;width:32px;height:32px;flex-shrink:0}
+  figcaption button:hover{background:var(--muted,ButtonFace)}
+  nav{display:grid;grid-template-columns:repeat(5,1fr);gap:8px}
+  nav button{border-radius:var(--radius,6px);opacity:.75}
+  nav button:hover,nav button[aria-current=true]{opacity:1}
+  nav button[aria-current=true]{outline:2px solid var(--foreground,CanvasText);outline-offset:2px}
+  button:focus-visible{outline:2px solid var(--ring,Highlight);outline-offset:2px}
+  @media(max-width:490px){nav{grid-template-columns:repeat(3,1fr)}#caption{font-size:12px}figcaption{gap:7px}}
+</style>
+</head>
+<body>
+<main>
+  <figure>
+    <div class="view full" title="Drag across the scene to compare the two renders">
+      <img id="prior" src="previous/buns.jpg" alt="Earlier render of the same view">
+      <img id="still" src="buns.jpg" alt="Charcoal ovens at the pepper bun stall">
+    </div>
+    <figcaption>
+      <span id="number"></span><span id="caption" aria-live="polite"></span>
+      <button id="prev" aria-label="Previous view">←</button>
+      <button id="next" aria-label="Next view">→</button>
+    </figcaption>
+  </figure>
+  <div class="compare">
+    <button id="earlier">Previous</button>
+    <input type="range" aria-label="Amount of the updated scene visible" min="0" max="100" value="100">
+    <button id="latest">Updated</button>
+  </div>
+  <nav aria-label="Choose a view">
+    <button><img src="buns.jpg" alt="Charcoal ovens · 胡椒餅"><img hidden src="previous/buns.jpg" alt=""></button>
+    <button><img src="lane.jpg" alt="Entering the left aisle"><img hidden src="previous/lane.jpg" alt=""></button>
+    <button><img src="gate.jpg" alt="Raohe Street entrance · 饒河街觀光夜市"><img hidden src="previous/gate.jpg" alt=""></button>
+    <button><img src="noodles.jpg" alt="Beef noodle soup · 紅燒牛肉麵"><img hidden src="previous/noodles.jpg" alt=""></button>
+    <button><img src="water.jpg" alt="Reflections at street level"><img hidden src="previous/water.jpg" alt=""></button>
+    <button><img src="grill.jpg" alt="Grilled squid and skewers · 炭烤魷魚"><img hidden src="previous/grill.jpg" alt=""></button>
+    <button><img src="fruit.jpg" alt="Fruit stand · 現切水果"><img hidden src="previous/fruit.jpg" alt=""></button>
+    <button><img src="fry.jpg" alt="Fried tofu · 酥炸臭豆腐"><img hidden src="previous/fry.jpg" alt=""></button>
+    <button><img src="shelter.jpg" alt="From beneath an awning"><img hidden src="previous/shelter.jpg" alt=""></button>
+    <button><img src="dining.jpg" alt="Umbrella tables at the first crossing"><img hidden src="previous/dining.jpg" alt=""></button>
+    <button><img src="canopy.jpg" alt="Lanterns and rain covers"><img hidden src="previous/canopy.jpg" alt=""></button>
+    <button><img src="signs.jpg" alt="Overhead signs and cables"><img hidden src="previous/signs.jpg" alt=""></button>
+    <button><img src="temple.jpg" alt="Songshan Ciyou Temple · 松山慈祐宮"><img hidden src="previous/temple.jpg" alt=""></button>
+    <button><img src="alley.jpg" alt="Scooters in a side alley"><img hidden src="previous/alley.jpg" alt=""></button>
+    <button><img src="crossing.jpg" alt="Beyond the first crossing"><img hidden src="previous/crossing.jpg" alt=""></button>
+  </nav>
+</main>
+<script>
+const buttons=[...document.querySelectorAll('nav button')]
+const still=document.querySelector('#still')
+const prior=document.querySelector('#prior')
+const view=document.querySelector('.view')
+const slider=document.querySelector('input')
+const left=document.querySelector('#earlier'), right=document.querySelector('#latest')
+function reveal(value){
+  slider.value=String(value)
+  const percent=Number(slider.value)
+  left.setAttribute('aria-pressed',String(percent===0))
+  right.setAttribute('aria-pressed',String(percent===100))
+  view.style.setProperty('--reveal',percent+'%')
+  view.classList.toggle('full',percent===0||percent===100)
+}
+left.onclick=()=>reveal(0)
+right.onclick=()=>reveal(100)
+slider.oninput=()=>reveal(slider.value)
+function drag(e){
+  const box=view.getBoundingClientRect()
+  reveal(100*(e.clientX-box.x)/box.width)
+}
+view.onpointerdown=e=>{view.setPointerCapture(e.pointerId);drag(e)}
+view.onpointermove=e=>{if(view.hasPointerCapture(e.pointerId))drag(e)}
+view.ondragstart=()=>false
+reveal(100)
+let current=0
+function select(index){
+  current=(index+buttons.length)%buttons.length
+  const image=buttons[current].firstElementChild
+  still.src=image.src
+  prior.src=buttons[current].lastElementChild.src
+  still.alt=image.alt
+  document.querySelector('#caption').textContent=image.alt
+  document.querySelector('#number').textContent=String(current+1).padStart(2,'0')+' / '+buttons.length
+  buttons.forEach((b,i)=>b.setAttribute('aria-current',String(i===current)))
+}
+buttons.forEach((b,i)=>{
+  b.title=b.firstElementChild.alt
+  b.onclick=()=>{
+    select(i)
+    if(view.getBoundingClientRect().top < -52)view.scrollIntoView({block:'start'})
+  }
+})
+document.querySelector('#prev').onclick=()=>select(current-1)
+document.querySelector('#next').onclick=()=>select(current+1)
+document.addEventListener('keydown',e=>{
+  if(e.target===slider)return
+  if(e.key==='ArrowRight')select(current+1)
+  if(e.key==='ArrowLeft')select(current-1)
+})
+select(0)
+</script>
+</body>
+</html>
