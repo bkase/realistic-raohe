@@ -7,12 +7,13 @@ pub struct Grid {
     pub width: u64
     pub height: u64
     pub depth: u64
+    pub coarse: bool = false
     pub origin: raohe.core.Vec3 = raohe.core.Vec3 { x: -18.8, y: -0.4, z: -75.2 }
     pub extent: raohe.core.Vec3 = raohe.core.Vec3 { x: 37.6, y: 17.6, z: 97.6 }
 }
 
 pub fn Grid.desktop() -> Grid { Grid { width: 94, height: 44, depth: 244 } }
-pub fn Grid.mobile() -> Grid { Grid { width: 70, height: 33, depth: 183 } }
+pub fn Grid.mobile() -> Grid { Grid { width: 48, height: 24, depth: 124, coarse: true } }
 pub fn Grid.cells(g: Grid) -> u64 { g.width * g.height * g.depth }
 pub fn Grid.index(g: Grid, x: u64, y: u64, z: u64) -> u64 { (z * g.height + y) * g.width + x }
 
@@ -112,7 +113,8 @@ priv fn trace_sky(g: Grid, opacity: [u8]) -> Vec<u8> {
     sky
 }
 
-pub fn voxelize(grid: Grid, occluders: [raohe.core.Aabb], roofs: [raohe.geometry.Roof]) -> Voxels {
+pub fn voxelize(grid: Grid, occluders: [raohe.core.Aabb], roofs: [raohe.geometry.Roof],
+                lamps: [raohe.geometry.Lamp]) -> Voxels {
     assert grid.width > 0 && grid.height > 0 && grid.depth > 0
     assert grid.extent.x > 0.0 && grid.extent.y > 0.0 && grid.extent.z > 0.0
     let field = Voxels {
@@ -128,6 +130,22 @@ pub fn voxelize(grid: Grid, occluders: [raohe.core.Aabb], roofs: [raohe.geometry
     }
     for box in occluders { add_box_voxels(mut field, box, 0.38) }
     for roof in roofs { add_canopy(mut field, roof) }
+    // With ~0.8 m cells, a lamp just outside a wall can share its voxel.
+    // Preserve the light's opening before tracing the sky and both bounces.
+    if grid.coarse {
+        let d = grid.spacing()
+        for l in lamps {
+            let x = (l.x - grid.origin.x) / d.x
+            let y = (l.y - grid.origin.y) / d.y
+            let z = (l.z - grid.origin.z) / d.z
+            if x < 0.0 || y < 0.0 || z < 0.0 || x >= grid.width.to_f32() || y >= grid.height.to_f32() || z >= grid.depth.to_f32() { continue }
+            let i = grid.index(x.to_u64(), y.to_u64(), z.to_u64())
+            if field.opacity[i] == 255 {
+                field.opacity[i] = 0
+                field.albedo[i] = 0.0
+            }
+        }
+    }
     field.sky = trace_sky(grid, field.opacity)
     field
 }

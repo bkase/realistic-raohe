@@ -29,6 +29,8 @@ pub struct WeatherState {
     pub splashes: Vec<f32>
     pub drips: Vec<f32>
     pub plumes: Vec<f32>
+    pub plume_count: u32
+    pub drip_count: u32
     pub motion: Vec<StallMotion>
 }
 
@@ -148,7 +150,9 @@ pub fn WeatherState.new(options: QualityOptions, roofs: [raohe.geometry.Roof],
     let plumes = cooking_plumes(mut rng, heat_sources)
     let motion = Vec.with_capacity<StallMotion>(stall_count)
     for i in 0..stall_count { motion.push(motion_at(i, 0.0)) }
-    WeatherState { rain, rain_layers, splashes, drips, plumes, motion }
+    let plume_count = (plumes.len() / 8).to_u32()
+    let drip_count = (drips.len() / 8).to_u32()
+    WeatherState { rain, rain_layers, splashes, drips, plumes, motion, plume_count, drip_count }
 }
 
 /// Draw this prefix of the static rain and splash buffers for a quality tier.

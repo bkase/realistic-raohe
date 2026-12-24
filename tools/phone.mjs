@@ -5,6 +5,7 @@ import assert from 'node:assert/strict'
 export async function phoneCheck(browser,url,watch){
   const page=await browser.newPage({
     hasTouch:true,isMobile:true,deviceScaleFactor:3,
+    userAgent:'Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/135.0.7049.53 Mobile/15E148 Safari/604.1',
     viewport:{width:440,height:956},screen:{width:440,height:956}
   })
   watch(page)
@@ -15,21 +16,27 @@ export async function phoneCheck(browser,url,watch){
     window.AudioContext=class extends Native {
       constructor(...args){super(...args);window.testAudio=this}
     }
+    const Worklet=window.AudioWorkletNode
+    if (Worklet) window.AudioWorkletNode=class extends Worklet {
+      constructor(...args){super(...args);window.testWorklet=this}
+    }
   })
   await page.goto(url+'?stats')
   await page.waitForFunction(()=>window.market?.frames>=5 && !document.querySelector('#loading'))
   const info=await page.evaluate(()=>{
     const {gl,stats,mobile,compact,samples,tier}=market
+    const wasm=market.wasmBytes()
     return {mobile,compact,samples,profile:tier,size:[gl.drawingBufferWidth,gl.drawingBufferHeight],
-      textureMiB:stats.texture/1048576,geometryMiB:stats.geometry/1048576,
+      wasmMiB:wasm/1048576,textureMiB:stats.texture/1048576,geometryMiB:stats.geometry/1048576,
+      totalMiB:(wasm+stats.texture+stats.geometry)/1048576,
       programs:stats.programs,probe:stats.probe,hasBounce:stats.bounce}
   })
   console.log('Touch viewport',info)
   assert.ok(info.mobile && info.hasBounce && !info.probe && !info.samples)
   assert.equal(info.programs,31)
-  assert.ok(info.size[1]<=1180 && info.size[1]>info.size[0])
+  assert.ok(info.size[1]<=960 && info.size[1]>info.size[0])
   assert.ok(info.compact || info.profile>=2)
-  assert.ok(info.textureMiB<135 && info.geometryMiB<80)
+  assert.ok(info.wasmMiB<65 && info.geometryMiB<38 && info.textureMiB<45 && info.totalMiB<145)
   await page.waitForFunction(()=>document.querySelector('#frame-meter')?.textContent.includes('fps'))
   if(browser.browserType().name()==='chromium'){
     const cdp=await page.context().newCDPSession(page)
@@ -47,6 +54,14 @@ export async function phoneCheck(browser,url,watch){
   }
   await page.waitForFunction(()=>window.testAudio?.state==='running')
   assert.equal(await page.getAttribute('#sound','aria-pressed'),'true')
+  await page.waitForFunction(()=>['worklet','buffer'].includes(market.audio))
+  // Simulate a late worklet failure, after the initial unlock succeeded.
+  await page.evaluate(()=>{
+    if (market.audio==='worklet') testWorklet.dispatchEvent(new Event('processorerror'))
+    market.jump(10)
+  })
+  await page.waitForFunction(()=>market.audio==='buffer' && market.guardians.includes(7500))
+  assert.ok(await page.evaluate(()=>market.guardians.every(n=>n<=7500)))
   for(const key of ['Digit2','Digit3','Digit0','Digit7']){
     await page.keyboard.press(key)
     await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
@@ -60,7 +75,17 @@ export async function phoneCheck(browser,url,watch){
   })
   console.log('Rotated viewport after walking',state)
   assert.ok(!state.lost && !state.error && !state.shaderError && !state.samples)
-  assert.ok(state.size[0]<=1180)
+  assert.ok(state.size[0]<=960)
   assert.ok(state.programs<=info.programs+2)
+  // A browser toolbar or tablet increases the area at the same long side.
+  for (const [width,height] of [[440,788],[1024,768]]) {
+    await page.setViewportSize({width,height})
+    await page.waitForFunction(aspect=>{
+      const gl=market.gl
+      return Math.abs(gl.drawingBufferWidth/gl.drawingBufferHeight-aspect)<.01
+    },width/height)
+    const texture=await page.evaluate(()=>market.stats.texture/1048576)
+    assert.ok(texture<45,`${width} × ${height} used ${texture} MiB of textures`)
+  }
   await page.close()
 }

@@ -154,6 +154,21 @@ test "level of detail switches exactly at 20 and 136 square metres" {
     assert far.lod == 2 && far.record == 2 && far.triangles == 4
 }
 
+test "phone guardian skips the largest records and retains draw counts after upload" {
+    let g = parse_guardians_bin(synthetic_guardians().view_of(), GUARDIAN_TEST_MATS, true)?
+    for i in [0u64, 3] {
+        assert g.levels[i].vertices.len() == 0 && g.levels[i].indices.is_empty()
+    }
+    let plaque = g.plaques[1].indices.len().to_u32()
+    g.release_geometry()
+    assert g.levels[4].vertices.len() == 0 && g.levels[4].indices.is_empty()
+    assert plaque > 0 && g.plaques[1].indices.is_empty() && g.plaques[1].index_count == plaque
+    let near = g.choose(1, raohe.core.v3(17.9, 1.6, 3.0))
+    assert near.lod == 1 && near.record == 4 && near.triangles == 6 && near.show_plaque
+    let middle = g.choose(1, raohe.core.v3(17.9, 1.6, 9.0))
+    assert middle.record == near.record && !middle.show_plaque
+}
+
 // Record sizes of public/architecture/guardians.bin.
 priv const GUARDIAN_SHIPPED_VERTICES: [u32; 6] = [20996, 3747, 635, 20997, 3747, 634]
 priv const GUARDIAN_SHIPPED_TRIANGLES: [u32; 6] = [42000, 7500, 1280, 42000, 7500, 1280]

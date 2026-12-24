@@ -80,7 +80,10 @@ priv fn in_frustum(b: raohe.core.Aabb, p: raohe.geometry.CullParams) -> bool {
 // Upload each stream once. Pack near occluders at the front so the depth
 // pass can draw a short prefix without a second cull or buffer update.
 priv fn stream(mut w: CommandWriter, mut out: [u32], p: raohe.geometry.CullParams, limit: f32, depth: f32,
-               clusters: [raohe.core.Aabb], bounds: [raohe.core.Aabb], bytes: [u8], id: u32, offset: u32) -> InstanceCount {
+               clusters: [raohe.core.Aabb], bounds: [raohe.core.Aabb], bytes: [u8], id: u32, offset: u32, source: u32) -> InstanceCount {
+    // The small packet stores one index per visible instance. Expand each
+    // upload into the same unused tail of the slab during command playback.
+    let words: u64 = if source == 0 { 16 } else { 1 }
     let count = InstanceCount {}
     let at: u32 = 0
     for c in 0..clusters.len() {
@@ -89,13 +92,14 @@ priv fn stream(mut w: CommandWriter, mut out: [u32], p: raohe.geometry.CullParam
         for i in first..std.num.min(first + raohe.geometry.CLUSTER_ROWS, bounds.len()) {
             let d2 = distance2(bounds[i], p.eye)
             if d2 >= limit * limit || !in_frustum(bounds[i], p) { continue }
-            let pos = w.write_bytes(mut out, bytes[i * 64..i * 64 + 64])
+            let pos = if source == 0 { w.write_bytes(mut out, bytes[i * 64..i * 64 + 64]) }
+                      else { w.write_words(mut out, [i.to_u32()]) }
             if count.total == 0 { at = pos }
             if d2 < depth * depth {
                 if count.total != count.depth && pos != 0 {
-                    let a = at.to_u64() / 4 + count.depth.to_u64() * 16
+                    let a = at.to_u64() / 4 + count.depth.to_u64() * words
                     let b = pos.to_u64() / 4
-                    for j in 0..16 {
+                    for j in 0..words {
                         let tmp = out[a + j]
                         out[a + j] = out[b + j]
                         out[b + j] = tmp
@@ -106,12 +110,12 @@ priv fn stream(mut w: CommandWriter, mut out: [u32], p: raohe.geometry.CullParam
             count.total += 1
         }
     }
-    if count.total > 0 { w.cmd(mut out, CMD_UPLOAD_BUFFER, id, at, count.total * 64, offset) }
+    if count.total > 0 { w.cmd(mut out, CMD_UPLOAD_BUFFER, id, at, count.total * 64, offset, source) }
     count
 }
 
 priv fn instance_streams(mut w: CommandWriter, mut out: [u32], p: raohe.geometry.CullParams,
-                         prototypes: [raohe.geometry.Prototype], mut counts: [InstanceCount]) {
+                         prototypes: [raohe.geometry.Prototype], mut counts: [InstanceCount], small: bool) {
     for i in 0..prototypes.len() {
         let k = 2 * i
         counts[k] = InstanceCount {}
@@ -121,15 +125,21 @@ priv fn instance_streams(mut w: CommandWriter, mut out: [u32], p: raohe.geometry
         if billboard && p.pass_mask == raohe.geometry.PASS_SHADOW { continue }
         let tier = prototypes[i].mesh.key.lod_tier
         let limit = p.max_distance[tier.to_u64()]
+        if small { limit *= prototypes[i].mesh.key.range_percent.to_f32() / 100.0 }
         if limit == 0.0 { continue }
         let depth: f32 = if billboard || p.pass_mask != raohe.geometry.PASS_MAIN { 0.0 }
                          else if tier >= 2 { 3.5 } else { 4.5 }
         let id = (PROTOTYPE + k.to_u32()) * 3 + 2
         counts[k] = stream(mut w, mut out, p, limit, depth, prototypes[i].clusters, prototypes[i].instance_bounds,
-                           prototypes[i].instances, id, 0)
+                           prototypes[i].instances, id, 0, if small { k.to_u32() + 1 } else { 0 })
         counts[k + 1] = stream(mut w, mut out, p, limit, depth, prototypes[i].mirrored_clusters, prototypes[i].mirrored_bounds,
-                               prototypes[i].mirrored_instances, id, prototypes[i].instances.len().to_u32())
+                               prototypes[i].mirrored_instances, id, prototypes[i].instances.len().to_u32(),
+                               if small { k.to_u32() + 2 } else { 0 })
     }
+}
+
+priv fn StaticMesh.cull(mut mesh: StaticMesh, params: raohe.geometry.CullParams) {
+    raohe.geometry.cull(mesh.batches, params, mut mesh.ranges)
 }
 
 priv fn prepare(mut s: EngineState, mut w: CommandWriter, mut out: [u32], vp: raohe.core.Mat4,
@@ -143,10 +153,10 @@ priv fn prepare(mut s: EngineState, mut w: CommandWriter, mut out: [u32], vp: ra
     }
     let params = raohe.geometry.CullParams { planes: raohe.core.frustum_planes(vp), eye, pass_mask: mask,
                                            max_distance: distances }
-    instance_streams(mut w, mut out, params, s.scene.prototypes, mut s.visible)
+    instance_streams(mut w, mut out, params, s.scene.prototypes, mut s.visible, s.small)
     if s.lions is .Some(g) {
         for i in 0..2 {
-            let b = raohe.geometry.transformed_bounds(g.transforms[i], g.levels[i * 3].bounds)
+            let b = raohe.geometry.transformed_bounds(g.transforms[i], g.levels[i * 3 + g.first_lod].bounds)
             s.lion_visible[i] = distance2(b, eye) < distances[1] * distances[1] && in_frustum(b, params)
         }
     }
@@ -156,7 +166,7 @@ priv fn prepare(mut s: EngineState, mut w: CommandWriter, mut out: [u32], vp: ra
         // its own depth in forward and never enters the normal buffer.
         depth.max_distance = [distances[0].min(30.0), distances[1].min(11.0), distances[2].min(3.5), distances[3].min(2.5)]
     }
-    raohe.geometry.cull(s.batches, depth, mut s.ranges)
+    for mesh in mut s.geometry { mesh.cull(depth) }
     params
 }
 
@@ -170,9 +180,11 @@ priv fn surface_program(program: u32, bucket: u8) -> u32 {
 }
 
 priv fn ranges(s: EngineState, mut w: CommandWriter, mut out: [u32], flags: u32, program: u32, bucket: u8) {
-    for r in s.ranges {
-        if r.bucket != bucket && !(bucket == 0 && r.bucket == raohe.geometry.BUCKET_CUTOUT) { continue }
-        w.cmd(mut out, CMD_DRAW_INDEXED, flags, surface_program(program, r.bucket), STATIC, r.index_count, r.first_index * 4)
+    for mesh in s.geometry {
+        for r in mesh.ranges {
+            if r.bucket != bucket && !(bucket == 0 && r.bucket == raohe.geometry.BUCKET_CUTOUT) { continue }
+            w.cmd(mut out, CMD_DRAW_INDEXED, flags, surface_program(program, r.bucket), mesh.vao, r.index_count, r.first_index * 4)
+        }
     }
 }
 
@@ -180,7 +192,7 @@ priv fn solids(s: EngineState, mut w: CommandWriter, mut out: [u32], eye: raohe.
     ranges(s, mut w, mut out, flags, program, raohe.geometry.BUCKET_OPAQUE)
     for i in 0..s.scene.prototypes.len() {
         if s.scene.prototypes[i].billboard { continue }
-        let count = s.scene.prototypes[i].mesh.indices.len().to_u32()
+        let count = s.scene.prototypes[i].index_count
         let shader = surface_program(program, s.scene.prototypes[i].mesh.key.render_bucket)
         let vao = PROTOTYPE + i.to_u32() * 2
         for side in 0..2 {
@@ -196,7 +208,7 @@ priv fn solids(s: EngineState, mut w: CommandWriter, mut out: [u32], eye: raohe.
             let draw = g.choose(i, eye)
             w.instances(mut out, flags, program + 1, LION + draw.record.to_u32(), draw.triangles * 3, 1)
             if draw.show_plaque {
-                w.instances(mut out, flags, program + 1, PLAQUE + i.to_u32(), g.plaques[i].indices.len().to_u32(), 1)
+                w.instances(mut out, flags, program + 1, PLAQUE + i.to_u32(), g.plaques[i].index_count, 1)
             }
         }
     }
@@ -234,16 +246,18 @@ priv fn shadow_tiles(mut s: EngineState, mut w: CommandWriter, mut out: [u32], e
     n
 }
 
-priv fn filter_cube(mut w: CommandWriter, mut out: [u32], cube: u32) {
+priv fn filter_cube(mut w: CommandWriter, mut out: [u32], cube: u32, side: u32) {
     w.mips(mut out, CAPTURE)
-    for level in 0..8 {
-        let size = std.num.max(raohe.lighting.PROBE_SIZE >> level.to_u32(), 1)
+    let level: u32 = 0
+    while (side >> level) > 0 {
+        let size = side >> level
         for group in 0..2 {
             let face = group * 3
-            w.cmd(mut out, CMD_CREATE_FBO, FILTER_FBO, cube, 0, face.to_u32(), level.to_u32(), 3)
+            w.cmd(mut out, CMD_CREATE_FBO, FILTER_FBO, cube, 0, face.to_u32(), level, 3)
             w.params(mut out, [face.to_f32(), (level.to_f32() / 5.58).min(1.0), 32.0, 0.0])
             w.single(mut out, FILTER_FBO, size, size, raohe.shaders.PROG_PREFILTER)
         }
+        level += 1
     }
 }
 
@@ -287,7 +301,7 @@ priv fn capture(mut s: EngineState, mut w: CommandWriter, mut out: [u32], eye: r
 }
 
 priv fn capture_cube(mut s: EngineState, mut w: CommandWriter, mut out: [u32], eye: raohe.core.Vec3, dt: f32, busy: bool, startup: bool) {
-    let size = raohe.lighting.PROBE_SIZE
+    let size = raohe.lighting.probe_size(s.small)
     let count: u64 = if startup { 6 } else { 1 }
     let changed = false
     for i in 0..count {
@@ -306,7 +320,7 @@ priv fn capture_cube(mut s: EngineState, mut w: CommandWriter, mut out: [u32], e
         street(mut w, mut out, TEST | WRITE, raohe.shaders.PROG_PAVEMENT)
         sky_and_bulbs(s, mut w, mut out)
         if job.complete {
-            filter_cube(mut w, mut out, if s.small { ENV } else { PROBE + job.cube })
+            filter_cube(mut w, mut out, if s.small { ENV } else { PROBE + job.cube }, size)
             changed = true
         }
     }
@@ -351,19 +365,25 @@ priv fn forward(mut s: EngineState, mut w: CommandWriter, mut out: [u32], eye: r
 
     w.begin(mut out, SCENE, x, y, 1)
     w.bind(mut out, 15, AO)
-    raohe.geometry.cull(s.batches, main, mut s.ranges)
+    for mesh in mut s.geometry { mesh.cull(main) }
     solids(s, mut w, mut out, eye, TEST | WRITE, raohe.shaders.PROG_SURFACE)
     w.bind(mut out, 15, MIRROR)
     street(mut w, mut out, EQUAL, raohe.shaders.PROG_PAVEMENT)
     sky_and_bulbs(s, mut w, mut out)
 
-    w.cmd(mut out, CMD_BLIT, SCENE, OPAQUE, x, y)
-    w.mips(mut out, OPAQUE)
+    if s.small {
+        w.cmd(mut out, CMD_BLIT, SCENE, OPAQUE, x, y, hx, hy)
+    } else {
+        w.cmd(mut out, CMD_BLIT, SCENE, OPAQUE, x, y)
+        w.mips(mut out, OPAQUE)
+    }
     w.begin(mut out, SCENE, x, y)
     w.bind(mut out, 15, OPAQUE)
     ranges(s, mut w, mut out, TEST | OVER, raohe.shaders.PROG_SURFACE_BLEND, raohe.geometry.BUCKET_BLEND)
     ranges(s, mut w, mut out, TEST | REPLACE, raohe.shaders.PROG_PVC, raohe.geometry.BUCKET_REFRACT)
-    w.instances(mut out, OVER, raohe.shaders.PROG_STEAM, PLUME, 6, s.weather.plumes.len().to_u32() / 8)
+    w.bind(mut out, 16, OPAQUE)
+    w.bind(mut out, 15, STEAM_NOISE)
+    w.instances(mut out, OVER, raohe.shaders.PROG_STEAM, PLUME, 6, s.weather.plume_count)
 }
 
 // Short, descending insertion list of the strongest nearby scatterers.
@@ -410,7 +430,7 @@ priv fn resolve(s: EngineState, mut w: CommandWriter, mut out: [u32], parity: u3
     let (drops, splashes) = s.weather.draw_counts(s.quality.rain_scale)
     w.cmd(mut out, CMD_DRAW_ARRAYS, OVER, raohe.shaders.PROG_RAIN, 0, 6 * drops)
     w.cmd(mut out, CMD_DRAW_ARRAYS, OVER, raohe.shaders.PROG_SPLASH, 0, 6 * splashes)
-    w.instances(mut out, OVER, raohe.shaders.PROG_DRIP, BEAD, 6, s.weather.drips.len().to_u32() / 8)
+    w.instances(mut out, OVER, raohe.shaders.PROG_DRIP, BEAD, 6, s.weather.drip_count)
 }
 
 priv fn finish_lens(s: EngineState, mut w: CommandWriter, mut out: [u32], dt: f32, parity: u32) {

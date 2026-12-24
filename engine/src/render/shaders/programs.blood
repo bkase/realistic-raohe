@@ -2,10 +2,8 @@
 // A host links each entry once, then assigns units by walking the program's
 // active uniforms: GLSL ES 3.00 has no layout(binding = n).
 //
-// Units 0 to 15 are the frozen scene bindings and can stay bound all frame.
-// Post passes read units 16 and up, so they never disturb them. WebGL2
-// guarantees 32 combined units and 16 per stage; no program here exceeds
-// either.
+// Units 0..14 stay bound. Unit 15 alternates between screen inputs and
+// steam noise. Unit 31 belongs exclusively to host texture edits.
 namespace raohe.shaders
 
 pub const FRAME_UBO_BINDING: u32 = 0
@@ -29,6 +27,7 @@ pub const SAMPLER_UNITS: [(str, u32); 32] = [
     ("uShadowRaw", 13),
     ("uEnvCube", 14),
     ("uScreenAux", 15),
+    ("uSteamNoise", 15),
     ("uSceneColor", 16),
     ("uSceneDepth", 17),
     ("uSceneNormal", 18),
@@ -43,8 +42,7 @@ pub const SAMPLER_UNITS: [(str, u32); 32] = [
     ("uExposureTex", 27),
     ("uExposurePrev", 28),
     ("uMeterTex", 29),
-    ("uSrcCube", 30),
-    ("uSteamNoise", 31)
+    ("uSrcCube", 30)
 ]
 
 pub const PROGRAM_COUNT: u32 = 31

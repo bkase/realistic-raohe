@@ -336,6 +336,7 @@ pub fn ArchKit.quad(mut k: ArchKit, mat: u16, a: raohe.core.Vec3, b: raohe.core.
                     u0: f32, v0: f32, u1: f32, v1: f32) {
     let middle = a.add(c).scaled(0.5)
     k.grade(mat, 0.5 * raohe.core.len(c.sub(a)), middle.y)
+    if k.s.skip_detail() { return }
     let (i, surface) = k.s.chunk_for(middle, mat)
     let normal = raohe.core.cross(b.sub(a), d.sub(a))
     let first = k.s.chunks[i].vertex(surface, a, normal, raohe.core.v2(u0, v0))
@@ -376,6 +377,7 @@ pub fn ArchKit.slat(mut k: ArchKit, mat: u16, x: f32, y: f32, z: f32, w: f32, h:
     let q = [raohe.core.v3(x - a, y - b, z - c), raohe.core.v3(x + a, y - b, z - c),
              raohe.core.v3(x + a, y + b, z - c), raohe.core.v3(x - a, y + b, z - c)]
     k.quad(mat, p[0], p[1], p[2], p[3], 0.0, 0.0, 1.0, 1.0)
+    if k.s.reduced { return }
     if h > w {
         k.quad(mat, p[1], q[1], q[2], p[2], 0.0, 0.0, 1.0, 1.0)
         k.quad(mat, q[0], p[0], p[3], q[3], 0.0, 0.0, 1.0, 1.0)
@@ -407,6 +409,7 @@ pub fn ArchKit.orb(mut k: ArchKit, mat: u16, x: f32, y: f32, z: f32, rx: f32, ry
 pub fn ArchKit.stud(mut k: ArchKit, mat: u16, x: f32, y: f32, z: f32, r: f32, raise: f32) {
     k.grade(mat, r, y)
     let segments: u64 = if r > 0.03 { 12 } else { 6 }
+    if k.s.skip_detail() { return }
     let (i, surface) = k.s.chunk_for(raohe.core.v3(x, y, z), mat)
     let first = k.s.chunks[i].vertex(surface, raohe.core.v3(x, y, z + raise), raohe.core.v3(0.0, 0.0, 1.0), raohe.core.v2(0.5, 0.5))
     for j in 0..segments {
@@ -421,6 +424,7 @@ pub fn ArchKit.stud(mut k: ArchKit, mat: u16, x: f32, y: f32, z: f32, r: f32, ra
 /// A flat disc or annulus facing +Z.
 pub fn ArchKit.ring(mut k: ArchKit, mat: u16, x: f32, y: f32, z: f32, inner: f32, outer: f32, segments: u64) {
     k.grade(mat, outer, y)
+    if k.s.skip_detail() { return }
     let (i, surface) = k.s.chunk_for(raohe.core.v3(x, y, z), mat)
     let normal = raohe.core.v3(0.0, 0.0, 1.0)
     let first = k.s.chunks[i].vertex_count()
@@ -445,6 +449,7 @@ pub fn ArchKit.beam(mut k: ArchKit, mat: u16, a: raohe.core.Vec3, b: raohe.core.
     let ring = [u.scaled(-1.0).sub(v), u.sub(v), u.add(v), v.sub(u)]
     let middle = a.add(b).scaled(0.5)
     k.grade(mat, 0.5 * raohe.core.len(b.sub(a)), middle.y)
+    if k.s.skip_detail() { return }
     let (i, surface) = k.s.chunk_for(middle, mat)
     for j in 0..4 {
         let p = ring[j]
@@ -498,6 +503,7 @@ pub fn ArchKit.skin(mut k: ArchKit, mat: u16, cols: u64, rows: u64, uv: raohe.co
     let middle = at(0.5, 0.5)
     let radius = 0.5 * raohe.core.len(at(1.0, 1.0).sub(at(0.0, 0.0)))
     k.grade(mat, radius, middle.y)
+    if k.s.skip_detail() { return }
     let (i, surface) = k.s.chunk_for(middle, mat)
     let first = k.s.chunks[i].vertex_count()
     let du = 0.25 / cols.to_f32()
@@ -561,6 +567,7 @@ pub fn ArchKit.petal(mut k: ArchKit, mat: u16, x: f32, y: f32, z: f32, angle: f3
     let right = raohe.core.v3(x + c * mid + s * half, y + s * mid - c * half, z)
     let peak = raohe.core.v3(x + c * mid, y + s * mid, z + half * 0.55)
     k.grade(mat, 0.5 * (r1 - r0), y)
+    if k.s.skip_detail() { return }
     let (i, surface) = k.s.chunk_for(peak, mat)
     let edge = [base, right, tip, left]
     for j in 0..4 {
@@ -857,6 +864,7 @@ pub fn ArchKit.lantern(mut k: ArchKit, x: f32, y: f32, z: f32, size: f32, fine: 
 /// Brushed character on a round of paper that follows the silk's curve.
 priv fn ArchKit.roundel(mut k: ArchKit, mat: u16, x: f32, y: f32, z: f32, size: f32, side: f32) {
     k.grade(mat, 0.6, y)
+    if k.s.skip_detail() { return }
     let (i, surface) = k.s.chunk_for(raohe.core.v3(x, y, z), mat)
     let first = k.s.chunks[i].vertex_count()
     let segments: u32 = 24

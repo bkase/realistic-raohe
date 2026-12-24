@@ -54,7 +54,8 @@ priv const PLUME: u32 = 3
 priv const BEAD: u32 = 4
 priv const LION: u32 = 5
 priv const PLAQUE: u32 = 11
-priv const PROTOTYPE: u32 = 13
+priv const LANDMARKS: u32 = 13
+priv const PROTOTYPE: u32 = 14
 
 pub fn CommandWriter.cmd(mut w: CommandWriter, mut out: [u32], op: u32, a: u32, b: u32 = 0, c: u32 = 0,
                           d: u32 = 0, e: u32 = 0, f: u32 = 0, g: u32 = 0) {
@@ -78,15 +79,15 @@ pub fn CommandWriter.mips(mut w: CommandWriter, mut out: [u32], id: u32) {
     w.cmd(mut out, CMD_GEN_MIPS, id)
 }
 
-pub fn programs(mut w: CommandWriter, mut out: [u32]) {
+pub fn programs(mut w: CommandWriter, mut out: [u32], first: u64, end: u64) {
     let names = std.bytes.Bytes.new()
     for i in 0..raohe.shaders.SAMPLER_UNITS.len() {
-        assert raohe.shaders.SAMPLER_UNITS[i].1 == i.to_u32()
-        names.push_str(raohe.shaders.SAMPLER_UNITS[i].0)
-        names.push_byte(32)
+        // Each name carries its own unit. Different programs can reuse a unit.
+        let (name, unit) = raohe.shaders.SAMPLER_UNITS[i]
+        names.push_str("$name=$unit ")
     }
     let units = w.write_bytes(mut out, names)
-    for i in 0..raohe.shaders.PROGRAM_COUNT.to_u64() {
+    for i in first..end {
         let s = raohe.shaders.program_source(i.to_u32())
         let vs = w.write_bytes(mut out, std.bytes.of_str(s.vertex))
         let fs = w.write_bytes(mut out, std.bytes.of_str(s.fragment))
@@ -98,7 +99,7 @@ pub fn programs(mut w: CommandWriter, mut out: [u32]) {
 pub fn surface_arrays(mut w: CommandWriter, mut out: [u32], size: u32, small: bool) {
     w.tex(mut out, ALBEDO, SRGB, size, size, 7, 1, raohe.art.LAYER_COUNT)
     w.tex(mut out, NORMAL_RM, RGBA, size, size, 7, 1, raohe.art.LAYER_COUNT)
-    let side: u32 = if small { 768 } else { 1536 }
+    let side: u32 = if small { 512 } else { 1536 }
     w.tex(mut out, PHOTO, SRGB, side, side, 3, 1, 5)
     for i in 0..5 { w.cmd(mut out, CMD_REQUEST_IMAGE, PHOTO, i.to_u32()) }
     w.mips(mut out, PHOTO)
@@ -132,7 +133,7 @@ pub fn asphalt(mut s: raohe.art.Synth, bytes: [u8]) {
 }
 
 pub fn materials(mut w: CommandWriter, mut out: [u32], mut scene: raohe.geometry.SceneBuilder, small: bool) {
-    let width: u32 = if small { 2048 } else { 4096 }
+    let width: u32 = if small { 1536 } else { 4096 }
     w.tex(mut out, SIGN, SRGB, width, width / 2, 3)
     pack_signs(mut scene, width, mut w, mut out)
     w.upload(mut out, SIGN, 0)
@@ -150,23 +151,35 @@ priv fn volume(mut w: CommandWriter, mut out: [u32], id: u32, grid: raohe.lighti
     w.upload(mut out, id, at)
 }
 
-pub fn lighting(mut w: CommandWriter, mut out: [u32], scene: raohe.geometry.SceneBuilder, small: bool) -> bool {
-    let grid = if small { raohe.lighting.Grid.mobile() } else { raohe.lighting.Grid.desktop() }
-    let gi = raohe.lighting.solve_irradiance(grid, scene.occluders, scene.roofs, scene.lamps)
-    let r = w.write_u16(mut out, gi.sh_r)
-    let g = w.write_u16(mut out, gi.sh_g)
-    let b = w.write_u16(mut out, gi.sh_b)
-    let sky = w.write_bytes(mut out, gi.sky)
-    let ids = w.write_u16(mut out, gi.light_ids)
-    volume(mut w, mut out, 7, grid, r, HDR)
-    volume(mut w, mut out, 8, grid, g, HDR)
-    volume(mut w, mut out, 9, grid, b, HDR)
-    volume(mut w, mut out, 10, grid, sky, RGBA)
-    volume(mut w, mut out, 11, grid, ids, UINT4)
-    for i in 0..grid.cells() {
+pub fn has_bounce(gi: raohe.lighting.Irradiance) -> bool {
+    for i in 0..gi.grid.cells() {
         if gi.sh_r[4 * i + 3] > 0 && gi.sh_g[4 * i + 3] > 0 && gi.sh_b[4 * i + 3] > 0 { return true }
     }
     false
+}
+
+// A desktop SH plane is 7.7 MiB. Only one plane lives in the packet at
+// a time, and the solver's copy can go as soon as the bytes are written.
+pub fn lighting(mut w: CommandWriter, mut out: [u32], mut gi: raohe.lighting.Irradiance, plane: u32) {
+    let at: u32 = 0
+    if plane == 0 {
+        at = w.write_u16(mut out, gi.sh_r)
+        gi.sh_r = []
+    } else if plane == 1 {
+        at = w.write_u16(mut out, gi.sh_g)
+        gi.sh_g = []
+    } else if plane == 2 {
+        at = w.write_u16(mut out, gi.sh_b)
+        gi.sh_b = []
+    } else if plane == 3 {
+        at = w.write_bytes(mut out, gi.sky)
+        gi.sky = []
+    } else {
+        at = w.write_u16(mut out, gi.light_ids)
+        gi.light_ids = []
+    }
+    let format = if plane == 3 { RGBA } else if plane == 4 { UINT4 } else { HDR }
+    volume(mut w, mut out, 7 + plane, gi.grid, at, format)
 }
 
 priv fn light_table(mut w: CommandWriter, mut out: [u32], atlas: raohe.lighting.ShadowAtlas) {
@@ -210,7 +223,7 @@ pub fn guardians(mut w: CommandWriter, mut out: [u32], lions: raohe.world.Guardi
         let stream = (PLAQUE + i.to_u32()) * 3 + 2
         let at = w.write_bytes(mut out, lions.instances[i])
         buffer(mut w, mut out, stream, 64, at)
-        for j in 0..3 {
+        for j in lions.first_lod..3 {
             let k = 3 * i + j
             mesh(mut w, mut out, LION + k.to_u32(), lions.levels[k].vertices, lions.levels[k].indices, stream, 64)
         }
@@ -261,7 +274,10 @@ priv fn resize(mut w: CommandWriter, mut out: [u32], x: u32, y: u32, mx: u32, my
     target(mut w, mut out, AO, RGBA, hx, hy)
     target(mut w, mut out, SCENE, HDR, x, y, 1, DEPTH)
     w.cmd(mut out, CMD_CREATE_FBO, NO_DEPTH, SCENE)
-    target(mut w, mut out, OPAQUE, HDR, x, y, 3)
+    // PVC and steam read view depth from alpha. A half-size linear copy
+    // supplies the blur on small screens without a second mip chain.
+    if small { target(mut w, mut out, OPAQUE, HDR, hx, hy) }
+    else { target(mut w, mut out, OPAQUE, HDR, x, y, 3) }
     target(mut w, mut out, AIR, HDR, (x + 3) / 4, (y + 3) / 4)
     for i in 0..2 { target(mut w, mut out, HISTORY + i.to_u32(), HDR, x, y) }
     // The bloom chain only ever samples nonnegative RGB.
@@ -287,7 +303,7 @@ pub fn fixed_targets(mut w: CommandWriter, mut out: [u32], small: bool) {
     target(mut w, mut out, EXPOSURE, HALF2, 1, 1)
     target(mut w, mut out, EXPOSURE + 1, HALF2, 1, 1)
     w.bind(mut out, 29, METER)
-    let size = raohe.lighting.PROBE_SIZE
+    let size = raohe.lighting.probe_size(small)
     w.tex(mut out, CUBE_DEPTH, Z16, size, size)
     w.tex(mut out, CAPTURE, HDR, size, size, 3, 3)
     w.tex(mut out, ENV, HDR, size, size, 3, 3)
@@ -303,5 +319,4 @@ pub fn fixed_targets(mut w: CommandWriter, mut out: [u32], small: bool) {
     w.tex(mut out, STEAM_NOISE, R8, 64, 64, 5, 2, 64)
     let at = w.write_bytes(mut out, noise)
     w.upload(mut out, STEAM_NOISE, at)
-    w.bind(mut out, 31, STEAM_NOISE)
 }

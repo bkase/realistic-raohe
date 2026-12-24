@@ -3,8 +3,9 @@ namespace raohe.geometry
 /// Static buffers and parallel arrays, one element per nonempty chunk.
 /// first_index and index_count are u32 element counts, not byte offsets.
 pub struct Batches {
-    pub vbo: std.bytes.Bytes
-    pub ebo: Vec<u32>
+    pub chunks: Vec<MeshChunk> = []
+    pub vertex_bytes: u64 = 0
+    pub index_bytes: u64 = 0
     pub min_x: Vec<f32>
     pub min_y: Vec<f32>
     pub min_z: Vec<f32>
@@ -19,9 +20,8 @@ pub struct Batches {
     pub bucket: Vec<u8>
 }
 
-priv fn allocate_batches(chunks: u64, bytes: u64, indices: u64) -> Batches {
+priv fn allocate_batches(chunks: u64) -> Batches {
     Batches {
-        vbo: std.bytes.Bytes.with_capacity(bytes), ebo: Vec.with_capacity(indices),
         min_x: Vec.with_capacity(chunks), min_y: Vec.with_capacity(chunks), min_z: Vec.with_capacity(chunks),
         max_x: Vec.with_capacity(chunks), max_y: Vec.with_capacity(chunks), max_z: Vec.with_capacity(chunks),
         first_index: Vec.with_capacity(chunks), index_count: Vec.with_capacity(chunks),
@@ -30,7 +30,7 @@ priv fn allocate_batches(chunks: u64, bytes: u64, indices: u64) -> Batches {
     }
 }
 
-pub fn Batches.new() -> Batches { allocate_batches(0, 0, 0) }
+pub fn Batches.new() -> Batches { allocate_batches(0) }
 pub fn Batches.len(b: Batches) -> u64 { b.first_index.len() }
 
 priv fn append_bounds(mut b: Batches, bounds: raohe.core.Aabb, key: BucketKey, first: u32, count: u32) {
@@ -55,22 +55,24 @@ pub fn compile_batches(mut scene: SceneBuilder) -> Batches {
     let chunks = std.mem.take(mut scene.chunks)
     scene.clear_chunks()
     chunks.sort_unstable_by { a, b => a.key.cmp(b.key) }
-    let bytes: u64 = 0
-    let indices: u64 = 0
-    for chunk in chunks {
-        if chunk.indices.is_empty() { continue }
-        bytes += chunk.vertices.len()
-        indices += chunk.indices.len()
-    }
-    assert bytes / raohe.core.VERTEX_BYTES <= std.u32.MAX && indices <= std.u32.MAX
-    let batches = allocate_batches(chunks.len(), bytes, indices)
-    for chunk in move chunks {
-        if chunk.indices.is_empty() { continue }
-        let base = (batches.vbo.len() / raohe.core.VERTEX_BYTES).to_u32()
-        let first = batches.ebo.len().to_u32()
+    // Size the GPU buffers exactly, but never concatenate a second copy
+    // in linear memory. Each sorted chunk can go straight to the packet.
+    let batches = allocate_batches(chunks.len())
+    for chunk in mut chunks {
+        // Custom meshes can bypass the primitive helpers.
+        if chunk.indices.is_empty() || (scene.reduced && chunk.key.lod_tier >= 3) {
+            chunk.vertices = std.bytes.Bytes.new()
+            chunk.indices = []
+            continue
+        }
+        let base = (batches.vertex_bytes / raohe.core.VERTEX_BYTES).to_u32()
+        let first = (batches.index_bytes / 4).to_u32()
         append_bounds(mut batches, chunk.bounds, chunk.key, first, chunk.indices.len().to_u32())
-        batches.vbo.push_bytes(chunk.vertices)
-        for index in chunk.indices { batches.ebo.push(base + index) }
+        for index in mut chunk.indices { index += base }
+        batches.vertex_bytes += chunk.vertices.len()
+        batches.index_bytes += chunk.indices.len() * 4
     }
+    assert batches.vertex_bytes <= std.u32.MAX && batches.index_bytes <= std.u32.MAX
+    batches.chunks = move chunks
     batches
 }

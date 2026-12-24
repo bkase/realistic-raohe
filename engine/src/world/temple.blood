@@ -61,6 +61,7 @@ priv fn temple_patch(mut scene: raohe.geometry.SceneBuilder, columns: u64, row_c
                      shape: (f32, f32) -> TempleVertex) {
     let cols = if scene.reduced && columns >= 10 { (columns + 1) / 2 } else { columns }
     let rows = if scene.reduced && row_count >= 12 { (row_count * 2 + 2) / 3 } else { row_count }
+    if scene.skip_detail() { return }
     let (index, surface) = scene.chunk_for(shape(0.5, 0.5).p, mat)
     let ao = surface.ao.to_f32() / 255.0
     let eu: f32 = 0.2 / cols.to_f32()
@@ -150,14 +151,17 @@ priv fn temple_spine(path: [raohe.core.Vec3], steps: u64, up: raohe.core.Vec3, a
 
 // Wrap a skin of radius(angle, t) round a spine, angle 0 on the dorsal side
 // and t from 0 to 1. The skin is open: taper to nothing or bury both ends.
-priv fn temple_skin(mut scene: raohe.geometry.SceneBuilder, spine: TempleSpine, segments: u64, mat: u16,
+priv fn temple_skin(mut scene: raohe.geometry.SceneBuilder, spine: TempleSpine, sides: u64, mat: u16,
                     radius: (f32, f32) -> f32) {
+    let segments = if scene.reduced { std.num.max(4, (sides + 1) / 2) } else { sides }
     let rings = spine.points.len()
+    if scene.skip_detail() { return }
     let (index, surface) = scene.chunk_for(spine.points[rings / 2], mat)
     let step: f32 = 1.0 / (rings - 1).to_f32()
     let ea: f32 = 0.25 * raohe.core.TAU / segments.to_f32()
     let stride = segments.to_u32() + 1
     for i in 0..rings {
+        if scene.reduced && i % 2 == 1 && i + 1 < rings && rings >= 5 { continue }
         let t = i.to_f32() * step
         let near = spine.points[if i > 0 { i - 1 } else { i }]
         let far = spine.points[if i + 1 < rings { i + 1 } else { i }]
@@ -239,6 +243,7 @@ priv fn temple_tri(mut scene: raohe.geometry.SceneBuilder, index: u64, surface: 
 // A solid fin, tooth or claw: base edge a-b, `half` thick to each side.
 priv fn temple_spike(mut scene: raohe.geometry.SceneBuilder, a: raohe.core.Vec3, b: raohe.core.Vec3,
                      tip: raohe.core.Vec3, half: f32, mat: u16) {
+    if scene.skip_detail() { return }
     let (index, surface) = scene.chunk_for(tip, mat)
     let s = raohe.core.normalize(raohe.core.cross(b.sub(a), tip.sub(a))).scaled(half)
     temple_tri(mut scene, index, surface, a.add(s), b.add(s), tip)
@@ -1389,6 +1394,7 @@ priv fn temple_tiles(mut scene: raohe.geometry.SceneBuilder, roof: TempleRoof, m
     let rows: u64 = 7
     let cols = bays * 6
     let stride = cols.to_u32() + 1
+    if scene.skip_detail() { return }
     let (index, surface) = scene.chunk_for(roof.at(0.0, 0.5), mat)
     let slope: f32 = 0.0
     let e: f32 = 0.004

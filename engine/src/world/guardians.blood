@@ -51,15 +51,18 @@ pub struct GuardianMesh {
     /// 24-byte packed vertices in statue space.
     pub vertices: std.bytes.Bytes
     pub indices: Vec<u32>
+    pub index_count: u32 = 0
     pub bounds: raohe.core.Aabb
 }
 
-pub fn GuardianMesh.triangle_count(m: GuardianMesh) -> u32 { (m.indices.len() / 3).to_u32() }
+pub fn GuardianMesh.triangle_count(m: GuardianMesh) -> u32 { m.index_count / 3 }
 pub fn GuardianMesh.vertex_count(m: GuardianMesh) -> u32 {
     (m.vertices.len() / raohe.core.VERTEX_BYTES).to_u32()
 }
 
 pub struct GuardianMeshes {
+    /// The finest level actually unpacked. Phones start at medium.
+    pub first_lod: u64
     /// Six levels in file order: 3 * statue + lod.
     pub levels: Vec<GuardianMesh>
     /// One dated plaque per statue, wrapped onto its near level.
@@ -89,9 +92,10 @@ pub fn GuardianMeshes.select_lod(dist2: f32) -> u32 {
 pub fn GuardianMeshes.choose(g: GuardianMeshes, statue: u64, eye: raohe.core.Vec3) -> GuardianDraw {
     let m = g.transforms[statue].m
     let d = raohe.core.v3(m[12], m[13], m[14]).sub(eye)
-    let lod = GuardianMeshes.select_lod(raohe.core.dot(d, d))
+    let wanted = GuardianMeshes.select_lod(raohe.core.dot(d, d))
+    let lod = std.num.max(wanted, g.first_lod.to_u32())
     let record = statue * GUARDIAN_LEVELS + lod.to_u64()
-    GuardianDraw { record, lod, triangles: g.levels[record].triangle_count(), show_plaque: lod == 0 }
+    GuardianDraw { record, lod, triangles: g.levels[record].triangle_count(), show_plaque: wanted == 0 }
 }
 
 priv fn guardian_side(statue: u64) -> f32 { if statue == 0 { -1.0 } else { 1.0 } }
@@ -167,14 +171,27 @@ priv fn guardian_inscription(mut scene: raohe.geometry.SceneBuilder) -> u16 {
     })
 }
 
-/// Validate and unpack all six levels, then fit the plaques. Fails without a
+pub fn GuardianMeshes.release_geometry(mut g: GuardianMeshes) {
+    for level in mut g.levels {
+        level.vertices = std.bytes.Bytes.new()
+        level.indices = []
+    }
+    for plaque in mut g.plaques {
+        plaque.vertices = std.bytes.Bytes.new()
+        plaque.indices = []
+    }
+    g.instances = []
+}
+
+/// Validate all six records, unpack the required levels and fit the plaques. Fails without a
 /// partial result when a count overruns the data, a level is empty, an index
 /// points past its vertices, or bytes are left over.
-pub fn parse_guardians_bin(data: [u8], mats: GuardianMaterials) -> GuardianMeshes fails { GuardianError } {
+pub fn parse_guardians_bin(data: [u8], mats: GuardianMaterials, small: bool = false) -> GuardianMeshes fails { GuardianError } {
+    let first_lod: u64 = if small { 1 } else { 0 }
     let levels = Vec.with_capacity<GuardianMesh>(GUARDIAN_RECORDS)
     let cursor: u64 = 0
     for record in 0..GUARDIAN_RECORDS {
-        let (level, next) = guardian_record(data, cursor, record.to_u32(), mats.stone)?
+        let (level, next) = guardian_record(data, cursor, record.to_u32(), mats.stone, record % GUARDIAN_LEVELS < first_lod)?
         levels.push(move level)
         cursor = next
     }
@@ -185,15 +202,15 @@ pub fn parse_guardians_bin(data: [u8], mats: GuardianMaterials) -> GuardianMeshe
     let instances = Vec.with_capacity<std.bytes.Bytes>(GUARDIAN_STATUES)
     let transforms = [guardian_transform(0), guardian_transform(1)]
     for statue in 0..GUARDIAN_STATUES {
-        plaques.push(guardian_plaque(levels[statue * GUARDIAN_LEVELS], guardian_side(statue), mats.plaque))
+        plaques.push(guardian_plaque(levels[statue * GUARDIAN_LEVELS + first_lod], guardian_side(statue), mats.plaque))
         let stream = std.bytes.Bytes.with_capacity(raohe.core.INSTANCE_BYTES)
         raohe.core.pack_instance_64(transforms[statue], std.u16.MAX, 1.0, 1.0, 0, mut stream)
         instances.push(move stream)
     }
-    GuardianMeshes { levels, plaques, transforms, instances }
+    GuardianMeshes { first_lod, levels, plaques, transforms, instances }
 }
 
-priv fn guardian_record(data: [u8], start: u64, record: u32, stone: u16) -> (GuardianMesh, u64) fails { GuardianError } {
+priv fn guardian_record(data: [u8], start: u64, record: u32, stone: u16, skip: bool) -> (GuardianMesh, u64) fails { GuardianError } {
     // Never subtract before knowing the cursor is inside the data.
     if start > data.len() || data.len() - start < 8 {
         fail GuardianError { fault: .Truncated, record, offset: start }
@@ -208,9 +225,23 @@ priv fn guardian_record(data: [u8], start: u64, record: u32, stone: u16) -> (Gua
     let end = faces + triangles * GUARDIAN_TRIANGLE_BYTES
     if end > data.len() { fail GuardianError { fault: .Truncated, record, offset: body } }
 
+    // Even a skipped LOD must have valid triangle references.
+    let indices = Vec.with_capacity<u32>(if skip { 0 } else { triangles * 3 })
+    for i in 0..triangles * 3 {
+        let at = faces + i * 2
+        let index = std.bytes.load_u16_le(data, at)
+        if index >= vertices {
+            fail GuardianError { fault: .IndexOutOfRange, record, offset: at }
+        }
+        if !skip { indices.push(index.to_u32()) }
+    }
+    if skip {
+        return (GuardianMesh { vertices: std.bytes.Bytes.new(), indices, bounds: raohe.core.Aabb.empty() }, end)
+    }
     let mesh = GuardianMesh {
+        index_count: (triangles * 3).to_u32(),
         vertices: std.bytes.Bytes.with_capacity(vertices * raohe.core.VERTEX_BYTES),
-        indices: Vec.with_capacity(triangles * 3), bounds: raohe.core.Aabb.empty()
+        indices, bounds: raohe.core.Aabb.empty()
     }
     for i in 0..vertices {
         let at = body + i * GUARDIAN_VERTEX_BYTES
@@ -224,12 +255,6 @@ priv fn guardian_record(data: [u8], start: u64, record: u32, stone: u16) -> (Gua
         let uv = raohe.core.v2(0.42 + 1.45 * p.x + 0.93 * p.z, 1.48 * p.y - 0.69 * p.z + 0.06 * p.x)
         raohe.core.pack_vertex_24(p, n, uv, stone, data[at + 9], tint, mut mesh.vertices)
         mesh.bounds.include(p)
-    }
-    for i in 0..triangles * 3 {
-        let at = faces + i * 2
-        let index = std.bytes.load_u16_le(data, at)
-        if index >= vertices { fail GuardianError { fault: .IndexOutOfRange, record, offset: at } }
-        mesh.indices.push(index.to_u32())
     }
     (move mesh, end)
 }
@@ -321,6 +346,7 @@ priv fn guardian_plaque(statue: GuardianMesh, side: f32, mat: u16) -> GuardianMe
             for index in [b - 1, b, d, b - 1, d, d - 1] { mesh.indices.push(index) }
         }
     }
+    mesh.index_count = mesh.indices.len().to_u32()
     mesh
 }
 

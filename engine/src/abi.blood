@@ -1,6 +1,7 @@
 namespace raohe
 
-pub const ABI_VERSION: u32 = 1
+// v2 adds explicit sampler units, scaled blits and indexed instance uploads.
+pub const ABI_VERSION: u32 = 2
 pub const PACKET_MAGIC: u32 = 0x52414f48
 pub const HEADER_WORDS: u64 = 16
 pub const HEADER_BYTES: u32 = 64
@@ -18,6 +19,8 @@ pub const STATUS_OVERFLOW: u32 = 4
 pub const STATUS_ERROR: u32 = 5
 
 pub const CMD_CREATE_BUFFER: u32 = 1
+/// Buffer, packet offset, byte count, destination offset, optional instance
+/// source. When nonzero the packet carries u32 row indices for rm_gather.
 pub const CMD_UPLOAD_BUFFER: u32 = 2
 pub const CMD_CREATE_VAO: u32 = 3
 pub const CMD_CREATE_TEXTURE: u32 = 4
@@ -35,6 +38,7 @@ pub const CMD_BIND_TEXTURES: u32 = 13
 pub const CMD_DRAW_INDEXED: u32 = 14
 pub const CMD_DRAW_INSTANCED: u32 = 15
 pub const CMD_DRAW_ARRAYS: u32 = 16
+/// Source and destination FBOs, source size, optional scaled destination size.
 pub const CMD_BLIT: u32 = 17
 pub const CMD_GEN_MIPS: u32 = 18
 pub const CMD_END_PASS: u32 = 19

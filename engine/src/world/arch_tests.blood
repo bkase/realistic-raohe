@@ -155,7 +155,7 @@ test "no lamp is buried in an opaque irradiance voxel" {
     let w = street()
     let grids = [raohe.lighting.Grid.desktop(), raohe.lighting.Grid.mobile()]
     for g in grids {
-        let field = raohe.lighting.voxelize(g, w.s.occluders, [])
+        let field = raohe.lighting.voxelize(g, w.s.occluders, [], w.s.lamps)
         let step = g.spacing()
         let inside: u64 = 0
         for l in w.s.lamps {

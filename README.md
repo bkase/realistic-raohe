@@ -25,6 +25,8 @@ npm ci
 npm run dev
 ```
 
+The build finds Clang and `wasm-ld` in `~/.local/llvm-20/bin`, Homebrew's LLVM and LLD directories or `PATH`. Set `BLOOD_CC` and `BLOOD_WASM_LD` to override them.
+
 WebGL 2 and floating-point render targets are required. Give the scene a few seconds to build the lighting and compile the shaders. The first movement, click or tap enables sound. Headphones help with locating the sources of dripping water, simmering stock and sizzling oil.
 
 | Control | Action |
@@ -49,6 +51,8 @@ The regular link automatically selects the phone renderer on iPhone, iPad and An
 - `?stats` shows the frame rate, the 95th percentile frame interval, the number of intervals longer than 25 ms in the last 120 frames, and the current render size. It runs locally and sends no measurements.
 - `?performance&stats` starts at a lower resolution while keeping the meter visible. Remove `&stats` to hide it.
 - `?mobile` previews the phone graphics settings on a desktop. Touch controls depend on the input hardware.
+
+Automatic phone sizing also limits the render area to about 480,000 pixels so wider screens and browser toolbars stay within the texture budget.
 
 ## Build and verify
 
@@ -80,11 +84,11 @@ npm test -- --webkit
 
 The browser test starts a temporary local Vite instance, visits each viewpoint, checks rendering, shadow allocation, reflections, shelter, keyboard, mouse and multi-touch input, and exercises the offline build if present. Set `CHROMIUM_PATH` to select an installed Chromium executable. The optional capture run writes 23 images at 1680 × 1050 to `captures/`. In the gallery, drag across an image to compare renders. The earlier images in `captures/previous/` show the three guardian views before the sculpting pass. The other twenty show checkpoint `37293fe` with the crowd disabled. Weather and cooking motions vary between takes. The MP4 is a live recording of the canvas and Web Audio mix.
 
-The phone checks exercise a 440 × 956 CSS pixel viewport at a device pixel ratio of 3, audio unlock, movement, shader reuse and rotation. `--phone` runs in Chromium with simultaneous touch input. `--webkit` runs in Playwright WebKit with a tap and keyboard movement. Set `WEBKIT_PATH` to use a local Playwright WebKit launcher. These checks run on the host computer. Use the live meter to check performance on a physical phone.
+The phone checks exercise a 440 × 956 CSS pixel viewport at a device pixel ratio of 3, audio unlock and fallback, movement, shader reuse and rotation. Before audio starts, they check that engine WASM memory stays below 65 MiB, GPU geometry below 38 MiB, textures below 45 MiB and their sum below 145 MiB. `--phone` runs in Chromium with simultaneous touch input. `--webkit` runs in Playwright WebKit with a tap and keyboard movement. Set `WEBKIT_PATH` to use a local Playwright WebKit launcher. These checks run on the host computer. Use the live meter to check performance on a physical phone.
 
 The optional profiler walks five fixed camera paths at 1920 × 1080 with the frame limiter disabled. Use `npm test -- --profile=2880` to stress the renderer at 2880 × 1620. Each route has 38 warmup frames and 148 timed frames. A synchronous readback includes queued GPU work in the timing. Compare runs on the same device and browser. The test also simulates slow and recovered frame rates to exercise the real render targets through all four quality tiers.
 
-The default renderer adapts detail, shading and finally resolution to frame time. For a slower device, try `?performance` to start with less expensive effects and a 1440-pixel limit on the longer side for desktop. Phones start at up to 1180 pixels on the longer side by default and about 1015 pixels with `?performance`. Both settings keep HDR lighting. Use `?compact` to force simpler lighting, smaller reflections, fewer rain particles and shorter detail distances. Use `?scale=1` for one render pixel per CSS pixel and fixed quality, or `?view=table` to start at a named camera. See [the camera list](engine/src/world/layout.blood) for all names.
+The default renderer adapts detail, shading and finally resolution to frame time. For a slower device, try `?performance` to start with less expensive effects and a 1440-pixel limit on the longer side for desktop. Phones start at up to 960 pixels on the longer side by default and 820 pixels with `?performance`. Both settings keep HDR lighting. Use `?compact` to force simpler lighting, smaller reflections, fewer rain particles and shorter detail distances. Use `?scale=1` for one render pixel per CSS pixel and fixed quality, or `?view=table` to start at a named camera. See [the camera list](engine/src/world/layout.blood) for all names.
 
 ## Scope and performance
 

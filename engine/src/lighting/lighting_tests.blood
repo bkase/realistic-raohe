@@ -53,12 +53,12 @@ priv fn test_grid() -> Grid {
 test "world bounds and bent sky above, beneath and beside an awning" {
     let desktop = Grid.desktop()
     let mobile = Grid.mobile()
-    assert desktop.cells() == 1009184 && mobile.cells() == 422730
+    assert desktop.cells() == 1009184 && mobile.cells() == 142848
     assert desktop.origin.z == -75.2 && mobile.extent.x == 37.6
     assert (desktop.spacing().y - 0.4).abs() < 0.00001
     let g = test_grid()
     let roof = raohe.geometry.Roof { x: 2.5, z: 2.5, y: 4.3, w: 5.0, d: 5.0 }
-    let f = voxelize(g, [], [roof])
+    let f = voxelize(g, [], [roof], [])
     assert f.opacity[g.index(4, 4, 2)] == 240 && f.opacity[g.index(5, 4, 2)] == 0
     let above = 4 * g.index(2, 5, 2)
     let below = 4 * g.index(2, 3, 2)
@@ -118,7 +118,7 @@ test "two reflections transport light around a corner, with correct L1 signs" {
     let n = g.cells()
     let a = raohe.core.Aabb { min: raohe.core.v3(1.0, 2.0, 1.0), max: raohe.core.v3(2.0, 3.0, 2.0) }
     let b = raohe.core.Aabb { min: raohe.core.v3(6.0, 2.0, 1.0), max: raohe.core.v3(7.0, 3.0, 2.0) }
-    let f = voxelize(g, [a, b], [])
+    let f = voxelize(g, [a, b], [], [])
     let sh = Vec.filled<f32>(n * 4, 0.0)
     let flux = Vec.filled<f32>(2 * n, 0.0)
     let trans = Vec.filled<f32>(n, 0.8)
@@ -147,7 +147,7 @@ test "SIMD transport matches scalar in all six directions including ragged scanl
         })
     }
     let sim = solve_irradiance(g, boxes, roofs, lamps)
-    let reference = solve_field(move voxelize(g, boxes, roofs), lamps, false)
+    let reference = solve_field(move voxelize(g, boxes, roofs, lamps), lamps, false)
     assert sim.sh_r.len() == 4 * g.cells() && sim.sky.len() == 4 * g.cells()
     for i in 0..4 * g.cells() {
         assert sim.sh_r[i] == reference.sh_r[i]
@@ -324,7 +324,7 @@ test "dilation cannot reintroduce a lamp shaded exactly on the receiving surface
     // canopy itself it is an exact light, so only the bounce may be pulled in.
     let g = test_grid()
     let roofs = [raohe.geometry.Roof { x: 4.5, z: 2.5, w: 9.0, d: 5.0, y: 3.2 }]
-    let f = voxelize(g, [], roofs)
+    let f = voxelize(g, [], roofs, [])
     for i in 0..g.cells() { f.albedo[i] = 0.0 }
     let gi = solve_field(move f, [lamp_at(4.5, 5.5, 2.5, 1.0)], true)
     let surface = 4 * g.index(4, 3, 2)

@@ -26,6 +26,7 @@ priv fn flat_triangle(mut chunk: MeshChunk, surface: Surface, a: raohe.core.Vec3
 /// Counterclockwise from the visible side, UV origin at a.
 pub fn add_quad(mut scene: SceneBuilder, a: raohe.core.Vec3, b: raohe.core.Vec3,
                 c: raohe.core.Vec3, d: raohe.core.Vec3, mat_id: u16) {
+    if scene.skip_detail() { return }
     let (i, surface) = scene.chunk_for(a.add(b).add(c).add(d).scaled(0.25), mat_id)
     flat_quad(mut scene.chunks[i], surface, a, b, c, d)
 }
@@ -42,7 +43,7 @@ pub fn add_bulb_impostor(mut scene: SceneBuilder, center: raohe.core.Vec3, radiu
 /// XZ plane facing +Y. Adjacent cells share all non-seam vertices.
 pub fn add_plane_grid(mut scene: SceneBuilder, center: raohe.core.Vec3, size: raohe.core.Vec2,
                       cols: u32, rows: u32, mat_id: u16) {
-    if cols == 0 || rows == 0 || size.x <= 0.0 || size.y <= 0.0 { return }
+    if scene.skip_detail() || cols == 0 || rows == 0 || size.x <= 0.0 || size.y <= 0.0 { return }
     let (i, surface) = scene.chunk_for(center, mat_id)
     let normal = raohe.core.v3(0.0, 1.0, 0.0)
     for y in 0..=rows.to_u64() {
@@ -62,12 +63,41 @@ pub fn add_box(mut scene: SceneBuilder, center: raohe.core.Vec3, size: raohe.cor
     add_chamfer_box(mut scene, center, size, 0.0, mat_id)
 }
 
+// On small screens reuse unit meshes for repeated opaque solids. Prototype
+// builders have no prototypes of their own, so always bake their geometry.
+// Keep the pass mask and distance tier of the original static batch.
+priv fn share_solid(scene: SceneBuilder) -> bool {
+    scene.reduced && !scene.prototypes.is_empty() && scene.key.render_bucket == BUCKET_OPAQUE && scene.ao == 255
+}
+
+priv fn solid_instance(mut scene: SceneBuilder, kind: str, local: raohe.core.Mat4, mat: u16) {
+    let tier = scene.key.lod_tier
+    let mask = scene.key.pass_mask
+    let range = scene.key.range_percent
+    let id = prototype(mut scene, "solid.$kind.$tier.$mask.$range") { model =>
+        let origin = raohe.core.Vec3 {}
+        if kind == "box" {
+            add_box(mut model, origin, raohe.core.v3(1.0, 1.0, 1.0), 0)
+        } else if kind == "sphere" {
+            add_sphere(mut model, origin, 1.0, 14, 8, 0)
+        } else {
+            add_cylinder(mut model, origin, 0.5, 1.0, 16, 0)
+        }
+    }
+    scene.prototypes[id.to_u64()].mesh.key = scene.key
+    scene.add_instance(id, local, mat, scene.tint.to_f32() / 255.0, 1.0, 0)
+}
+
 /// Cut six inset faces, twelve 45-degree strips and eight triangular corners.
 /// Dimensions and bevel are in meters, typically 0.003–0.006 for a countertop.
 pub fn add_chamfer_box(mut scene: SceneBuilder, center: raohe.core.Vec3, size: raohe.core.Vec3,
                        bevel: f32, mat_id: u16) {
     let smallest = size.x.min(size.y).min(size.z)
-    if smallest <= 0.0 { return }
+    if scene.skip_detail() || smallest <= 0.0 { return }
+    if share_solid(scene) {
+        solid_instance(mut scene, "box", raohe.core.from_trs(center, raohe.core.Vec3 {}, size), mat_id)
+        return
+    }
     let radius = if scene.reduced && bevel < 0.012 { 0.0 } else { bevel.max(0.0).min(smallest * 0.499) }
     let (index, surface) = scene.chunk_for(center, mat_id)
     let axis = [raohe.core.v3(1.0, 0.0, 0.0), raohe.core.v3(0.0, 1.0, 0.0), raohe.core.v3(0.0, 0.0, 1.0)]
@@ -138,12 +168,18 @@ priv fn lathe_ring(mut mesh: MeshChunk, surface: Surface, center: raohe.core.Vec
     }
 }
 
+// Preserve deliberately low-sided outlines (including straight, one-span rods).
+priv fn detail_count(reduced: bool, count: u32, floor: u32) -> u32 {
+    if reduced && count > floor { std.num.max(floor, (count + 1) / 2) } else { count }
+}
+
 /// Revolve (radius, height) about local Y, tracing the outside from bottom
 /// to top. Repeat a point for a sharp crease or return down the inside of
 /// the profile for a hollow vessel. Zero radius closes a cap.
 pub fn add_lathe(mut scene: SceneBuilder, center: raohe.core.Vec3, profile: [raohe.core.Vec2],
-                 segments: u32, mat_id: u16) {
-    if profile.len() < 2 || segments < 3 { return }
+                 sides: u32, mat_id: u16) {
+    let segments = detail_count(scene.reduced, sides, 6)
+    if scene.skip_detail() || profile.len() < 2 || segments < 3 { return }
     let (index, surface) = scene.chunk_for(center, mat_id)
     let last = profile.len() - 1
     for i in 0..profile.len() {
@@ -176,8 +212,14 @@ priv fn disc(mut mesh: MeshChunk, surface: Surface, center: raohe.core.Vec3, rad
 }
 
 priv fn tapered_body(mut scene: SceneBuilder, center: raohe.core.Vec3, radius: f32, upper: f32,
-                     height: f32, segments: u32, mat_id: u16) {
-    if radius <= 0.0 || height <= 0.0 || segments < 3 { return }
+                     height: f32, sides: u32, mat_id: u16) {
+    let segments = detail_count(scene.reduced, sides, 6)
+    if scene.skip_detail() || radius <= 0.0 || height <= 0.0 || segments < 3 { return }
+    if upper == radius && share_solid(scene) && segments <= 12 {
+        let size = raohe.core.v3(2.0 * radius, height, 2.0 * radius)
+        solid_instance(mut scene, "post", raohe.core.from_trs(center, raohe.core.Vec3 {}, size), mat_id)
+        return
+    }
     let (index, surface) = scene.chunk_for(center, mat_id)
     let base = raohe.core.v2(radius, -0.5 * height)
     let top = raohe.core.v2(upper, 0.5 * height)
@@ -201,8 +243,15 @@ pub fn add_cone(mut scene: SceneBuilder, center: raohe.core.Vec3, radius: f32, h
 }
 
 pub fn add_sphere(mut scene: SceneBuilder, center: raohe.core.Vec3, radius: f32,
-                  segments: u32, rings: u32, mat_id: u16) {
-    if radius <= 0.0 || segments < 3 || rings < 2 { return }
+                  sides: u32, rows: u32, mat_id: u16) {
+    let segments = detail_count(scene.reduced, sides, 6)
+    let rings = detail_count(scene.reduced, rows, 4)
+    if scene.skip_detail() || radius <= 0.0 || segments < 3 || rings < 2 { return }
+    if share_solid(scene) && segments <= 10 {
+        let size = raohe.core.v3(radius, radius, radius)
+        solid_instance(mut scene, "sphere", raohe.core.from_trs(center, raohe.core.Vec3 {}, size), mat_id)
+        return
+    }
     let (index, surface) = scene.chunk_for(center, mat_id)
     let previous_radius: f32 = 0.0
     for i in 0..=rings.to_u64() {
@@ -250,15 +299,26 @@ priv fn transport(axis: raohe.core.Vec3, prev: raohe.core.Vec3, next: raohe.core
 
 /// Open tube. Use one step per span for a polyline, more for Catmull-Rom.
 /// Only the current frame is retained. Coincident samples produce no rings.
-pub fn add_tube(mut scene: SceneBuilder, path: [raohe.core.Vec3], radius: f32, segments: u32,
+pub fn add_tube(mut scene: SceneBuilder, path: [raohe.core.Vec3], radius: f32, sides: u32,
                 steps_per_span: u32, mat_id: u16) {
-    if path.len() < 2 || segments < 3 || radius <= 0.0 { return }
-    let steps = std.num.max(steps_per_span, 1).to_u64()
+    let segments = detail_count(scene.reduced, sides, 6)
+    if scene.skip_detail() || path.len() < 2 || segments < 3 || radius <= 0.0 { return }
+    let steps = std.num.max(detail_count(scene.reduced, steps_per_span, 2), 1).to_u64()
     let last = (path.len() - 1) * steps
     let bounds = raohe.core.Aabb.empty()
     for p in path { bounds.include(p) }
     let center = bounds.max.add(bounds.min).scaled(0.5)
     if raohe.core.len(bounds.max.sub(bounds.min)) == 0.0 { return }
+    if share_solid(scene) && last == 1 {
+        let y = path[1].sub(path[0])
+        let direction = raohe.core.normalize(y)
+        let x = initial_axis(direction).scaled(radius * 2.0)
+        let z = raohe.core.cross(x, direction)
+        solid_instance(mut scene, "post", raohe.core.Mat4 { m: [
+            x.x, x.y, x.z, 0.0, y.x, y.y, y.z, 0.0, z.x, z.y, z.z, 0.0, center.x, center.y, center.z, 1.0
+        ] }, mat_id)
+        return
+    }
     let (index, surface) = scene.chunk_for(center, mat_id)
     let prev = path[0]
     let tangent = raohe.core.Vec3 {}
@@ -313,6 +373,7 @@ pub fn rounded(p: raohe.core.Vec3, power: f32) -> raohe.core.Vec3 {
 /// uses `top`.
 pub fn add_solid(mut scene: SceneBuilder, center: raohe.core.Vec3, top: u16, side: u16, cuts: u64, zoom: f32, seed: f32,
                  shape: (raohe.core.Vec3) -> raohe.core.Vec3) {
+    if scene.skip_detail() { return }
     let n = if scene.reduced { std.num.max(cuts / 2, 2) } else { cuts }
     let e: f32 = 0.5 / n.to_f32()
     for f in 0..6 {

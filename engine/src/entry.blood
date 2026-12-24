@@ -40,6 +40,31 @@ pub fn rm_tick(handle: u64, now_ms: f64, input: [u32], mut out: [u32]) -> u32 {
     status
 }
 
+priv fn gather_rows(bytes: [u8], rows: [u32], mut dst: [u32]) -> bool {
+    if dst.len() != 16 * rows.len() { return false }
+    for i in 0..rows.len() {
+        let start = rows[i].to_u64() * 64
+        if start + 64 > bytes.len() { return false }
+        for j in 0..16 { dst[i * 16 + j] = std.bytes.load_u32_le(bytes, start + j * 4) }
+    }
+    true
+}
+
+/// Sources are one-based, two per prototype (normal and mirrored).
+/// The host consumes the packed rows before reusing the output span.
+@budget(max_heap_allocs: 0)
+@export("rm_gather")
+pub fn rm_gather(handle: u64, source: u32, rows: [u32], mut dst: [u32]) -> bool {
+    if source == 0 { return false }
+    let .Some(state) = std.hot.try_box_take<EngineState>(handle) else { return false }
+    let i = (source - 1).to_u64() / 2
+    let ok = if i >= state.scene.prototypes.len() { false }
+        else if source % 2 == 1 { gather_rows(state.scene.prototypes[i].instances, rows, mut dst) }
+        else { gather_rows(state.scene.prototypes[i].mirrored_instances, rows, mut dst) }
+    std.hot.box_put<EngineState>(handle, move state)
+    ok
+}
+
 @export("rm_query")
 pub fn rm_query(handle: u64, kind: u32, mut out: [u32]) -> u32 {
     let .Some(state) = std.hot.try_box_take<EngineState>(handle) else { return invalid_handle(mut out) }

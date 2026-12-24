@@ -24,7 +24,7 @@ pub const LAYER_COUNT: u32 = 24
 
 /// Desktop and phone sizes. Any power of two from 32 up works.
 pub const SIZE_DESKTOP: u64 = 512
-pub const SIZE_MOBILE: u64 = 256
+pub const SIZE_MOBILE: u64 = 128
 
 pub const MAT_ASPHALT_MICRO: u32 = 0
 pub const MAT_GRANITE_LION: u32 = 1

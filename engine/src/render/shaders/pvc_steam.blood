@@ -1,5 +1,5 @@
 // Clear PVC rain curtains and cooking steam. Both read the opaque scene from
-// uScreenAux (unit 15): rgb radiance with a mip chain, alpha = view depth.
+// units 15 and 16 respectively: RGB radiance, alpha = view depth.
 //
 // Curtain    replaces what is behind it: blend (ONE, ZERO, ZERO, ONE), which
 //            keeps the depth stored in alpha. UVs are metres, u across and
@@ -86,7 +86,7 @@ priv const STEAM_FS: str = r#"
 in vec3 vP;
 flat in vec4 vBase;
 flat in vec4 vKind;
-uniform sampler2D uScreenAux;
+uniform sampler2D uSceneColor;
 uniform usampler3D uLightIds;
 uniform sampler3D uSteamNoise;
 // Trilinear filtering supplies all eight lattice samples at once. Warp
@@ -104,7 +104,7 @@ void main(){
   float r=vBase.w*(1.+2.4*sat(y)),od=0.;
   // Reject the portion hidden behind the stall before the sixteen 3D
   // noise samples. The same soft intersection still feathers the rim.
-  float zs=dot(vP-eye,-vec3(uView[0].z,uView[1].z,uView[2].z))*sc/max(length(vP-eye),1e-3),scene=textureLod(uScreenAux,gl_FragCoord.xy*uViewport.zw,0.).a;
+  float zs=dot(vP-eye,-vec3(uView[0].z,uView[1].z,uView[2].z))*sc/max(length(vP-eye),1e-3),scene=textureLod(uSceneColor,gl_FragCoord.xy*uViewport.zw,0.).a;
   if(zs<=.25||scene-zs<=-r*.8)discard;
   vec2 lean=vec2(.16*sin(t*.9+seed)-.10,.13*cos(t*1.1+seed))*y*y*H;
   int n=uParams.z>1.5?2:4;float jit=ignT(gl_FragCoord.xy);

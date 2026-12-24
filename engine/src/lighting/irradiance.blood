@@ -461,5 +461,5 @@ priv fn solve_field(move field: Voxels, lamps: [raohe.geometry.Lamp], vectorized
 
 pub fn solve_irradiance(grid: Grid, occluders: [raohe.core.Aabb], roofs: [raohe.geometry.Roof],
                         lamps: [raohe.geometry.Lamp]) -> Irradiance {
-    solve_field(move voxelize(grid, occluders, roofs), lamps, true)
+    solve_field(move voxelize(grid, occluders, roofs, lamps), lamps, true)
 }

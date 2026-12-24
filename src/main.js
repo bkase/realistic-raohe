@@ -13,24 +13,46 @@ const market={frames:0,pose:new Float32Array(6),foot:new Float32Array(3),guardia
   slots:new Uint32Array(16),views:{},audio:'off'}
 
 function audio(module) {
-  let ctx,gain,muted,send,close
+  let ctx,gain,muted,send,close,closed=false
   async function connect() {
     if (ctx.audioWorklet) {
       const url=processorURL()
       try {
         await ctx.audioWorklet.addModule(url)
+        if (closed) return
         const node=new AudioWorkletNode(ctx,'market',{numberOfInputs:0,outputChannelCount:[2],processorOptions:module})
-        node.onprocessorerror=()=>{throw Error('Market DSP stopped')}
+        close=()=>{
+          node.onprocessorerror=node.port.onmessage=null
+          node.disconnect()
+          node.port.postMessage(null)
+          node.port.close()
+        }
+        node.onprocessorerror=node.port.onmessage=event=>{
+          if (closed || market.audio!=='worklet') return
+          console.warn('Market worklet stopped, using scheduled audio buffers',event.data??event)
+          close()
+          send=close=undefined
+          buffered().catch(audioError)
+        }
         node.connect(gain)
         send=()=>node.port.postMessage(controlsPCM)
-        close=()=>node.port.postMessage(null)
         market.audio='worklet'
         return
-      } catch {
-        // Some file origins cannot load a blob worklet or clone a module.
+      } catch (err) {
+        // File origins and some WebKit versions cannot clone a module.
+        console.warn('Market worklet unavailable, using scheduled audio buffers',err)
       } finally { URL.revokeObjectURL(url) }
     }
-    const n=4096, dsp=mixer(module,ctx.sampleRate,n)
+    await buffered()
+  }
+  function audioError(err) {
+    console.warn('Market audio unavailable',err)
+    market.audio='off'
+  }
+  async function buffered() {
+    market.audio='loading'
+    const n=4096, dsp=await mixer(module,ctx.sampleRate,n)
+    if (closed) return dsp.close()
     let time=0
     function queue() {
       time=Math.max(ctx.currentTime,time)
@@ -56,9 +78,9 @@ function audio(module) {
       ctx=new AudioContext()
       gain=ctx.createGain()
       gain.connect(ctx.destination)
-      connect()
+      connect().catch(audioError)
     }
-    if (ctx.state!=='running') ctx.resume()
+    if (ctx.state!=='running') ctx.resume().catch(audioError)
     muted=!on
     controls.dataset.sound=on?'on':'off'
     sound.setAttribute('aria-pressed',String(on))
@@ -66,7 +88,7 @@ function audio(module) {
   }
   sound.onclick=()=>enable(muted!==false)
   addEventListener('pagehide',event=>{
-    if (!event.persisted && ctx) {close?.();ctx.close()}
+    if (!event.persisted && ctx) {closed=true;close?.();ctx.close()}
   })
   return {
     unlock(){if (!ctx || ctx.state!=='running') enable(!muted)},
@@ -153,17 +175,31 @@ async function start() {
     (navigator.maxTouchPoints>1 && navigator.platform==='MacIntel') || (coarse && Math.min(screen.width,screen.height)<600)
   const compact=params.has('compact') || /swiftshader|llvmpipe/i.test(gpu)
   const progress=loading.querySelector('progress')
-  const assets=await loadAssets(mobile||compact)
+  const small=mobile||compact
+  const assets=await loadAssets(small)
   const {module}=assets
-  const e=new WebAssembly.Instance(module).exports
+  const {exports:e}=await WebAssembly.instantiate(module)
   e.__wasm_call_ctors()
-  if (e.rm_version()!==1) throw Error('Engine ABI mismatch')
-  const gpuHost=device(gl,e.memory,assets.photos,params.has('debug'))
+  if (e.rm_version()!==2) throw Error('Engine ABI mismatch')
   const h=e.rm_open(+mobile+2*params.has('performance')+4*compact,71461)
-  const capacity=40*1024*1024
-  const ptr=e.blood_alloc(2*1024*1024,16)>>>0, out=e.blood_alloc(capacity,16)>>>0
-  if (!ptr || !out || !h) throw Error('Insufficient memory')
-  let u,f,buffer,slab
+  const gpuHost=device(gl,e.memory,assets.photos,params.has('debug'),e.rm_gather.bind(null,h))
+  assets.photos=null
+  const MiB=1024*1024
+  let ptr,out,capacity,inputBytes,u,f,buffer,slab
+  function allocate(size,bytes) {
+    inputBytes=size
+    capacity=bytes
+    ptr=e.blood_alloc(inputBytes,16)>>>0
+    out=e.blood_alloc(capacity,16)>>>0
+    if (!ptr || !out || !h) throw Error('Insufficient memory')
+    // Reallocation can reuse the same memory.buffer at different offsets.
+    buffer=null
+  }
+  function free() {
+    e.blood_free(ptr,inputBytes)
+    e.blood_free(out,capacity)
+  }
+  allocate(Math.max(assets.data[1].length,assets.data[2].length),(small?8:20)*MiB)
   function packet(status) {
     if (buffer!==e.memory.buffer) {
       buffer=e.memory.buffer
@@ -178,17 +214,20 @@ async function start() {
   let status=0
   while (status!==3) {
     if (status===2) {
-      const a=assets.data[u[14]]
+      const id=u[14], a=assets.data[id]
       new Uint8Array(e.memory.buffer,ptr,a.length).set(a)
-      status=e.rm_asset(h,u[14],ptr,a.length,out,capacity/4)
+      status=e.rm_asset(h,id,ptr,a.length,out,capacity/4)
+      assets.data[id]=null
     } else status=e.rm_build(h,ptr,1,out,capacity/4)
     const p=packet(status)
-    gpuHost.run(out)
+    gpuHost.run(out,capacity)
+    await gpuHost.ready()
     if (p) progress.value=14+82*u[p]/u[p+1]
     if (status!==2) await next()
   }
-  await gpuHost.ready()
-  assets.data=assets.photos=null
+  assets.data=null
+  free()
+  allocate(4096,(small?1:4)*MiB)
   const query=kind=>packet(e.rm_query(h,kind,out,capacity/4))
   const p=query(1)
   const stats=gpuHost.stats
@@ -212,6 +251,7 @@ async function start() {
   if (import.meta.env.DEV) {
     window.market=market
     market.inspect=gpuHost.inspect
+    market.wasmBytes=()=>e.memory.buffer.byteLength
     market.replay=(ms,n)=>{input[20]=ms;words[21]=n}
   }
   const selected=params.get('view')
@@ -226,8 +266,7 @@ async function start() {
     if (!event.persisted) {
       cancelAnimationFrame(animation)
       e.rm_close(h)
-      e.blood_free(ptr,2*1024*1024)
-      e.blood_free(out,capacity)
+      free()
     }
   })
   function frame(now) {
@@ -238,7 +277,7 @@ async function start() {
     words[19]=0
     input[1]=input[2]=input[3]=input[6]=input[7]=0
     if (view.width!==u[i] || view.height!==u[i+1]) {view.width=u[i];view.height=u[i+1]}
-    gpuHost.run(out)
+    gpuHost.run(out,capacity)
     for(let j=0;j<6;j++) market.pose[j]=f[i+2+j]
     market.sheltered=!!u[i+8];market.parasol=!!u[i+9];market.steps=u[i+10]
     market.history=!!u[i+11];market.probeReady=!!u[i+12];market.fade=f[i+13]

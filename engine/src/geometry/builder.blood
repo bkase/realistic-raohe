@@ -186,6 +186,7 @@ pub const CLUSTER_ROWS: u64 = 32
 pub struct Prototype {
     pub name: str
     pub mesh: MeshChunk
+    pub index_count: u32
     pub billboard: bool = false
     pub instances: std.bytes.Bytes
     pub instance_bounds: Vec<raohe.core.Aabb>
@@ -229,6 +230,9 @@ pub fn SceneBuilder.new() -> SceneBuilder {
         pose: Transform { world, normal: raohe.core.normal_mat3(world) }, stack: [], lookup: []
     }
 }
+
+/// On small screens the finest static detail is below a pixel at typical viewing distances.
+pub fn SceneBuilder.skip_detail(scene: SceneBuilder) -> bool { scene.reduced && scene.key.lod_tier >= 3 }
 
 pub fn SceneBuilder.current_mat(scene: SceneBuilder) -> raohe.core.Mat4 { scene.pose.world }
 
@@ -287,8 +291,9 @@ pub fn SceneBuilder.find_prototype(scene: SceneBuilder, name: str) -> Option<u32
 pub fn SceneBuilder.register_prototype(mut scene: SceneBuilder, move name: str, move mesh: MeshChunk) -> u32 {
     assert !mesh.indices.is_empty() && scene.find_prototype(name).is_none()
     let id = scene.prototypes.len().to_u32()
+    let index_count = mesh.indices.len().to_u32()
     scene.prototypes.push(Prototype {
-        name, mesh, instances: std.bytes.Bytes.new(), instance_bounds: [],
+        name, mesh, index_count, instances: std.bytes.Bytes.new(), instance_bounds: [],
         mirrored_instances: std.bytes.Bytes.new(), mirrored_bounds: []
     })
     id

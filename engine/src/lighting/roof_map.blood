@@ -135,7 +135,7 @@ priv fn add_contact(mut map: RoofMap, s: raohe.geometry.ContactShadow, dx: f32, 
 }
 
 pub fn RoofMap.new(mobile: bool, roofs: [raohe.geometry.Roof], contacts: [raohe.geometry.ContactShadow]) -> RoofMap {
-    let w: u64 = if mobile { 768 } else { 1024 }
+    let w: u64 = if mobile { 384 } else { 1024 }
     RoofMap.sized(w, w * 2, roofs, contacts)
 }
 

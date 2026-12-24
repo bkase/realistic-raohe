@@ -191,17 +191,20 @@ test "compiler partitions key fields, sorts by state and rebases into one VBO an
     add_box(mut scene, raohe.core.v3(0.0, 0.0, -5.0), one, id)
     add_box(mut scene, raohe.core.v3(1.0, 0.0, -5.0), one, id)
     let b = compile_batches(mut scene)
-    assert b.len() == 5 && b.vbo.len() == 6 * 24 * 24 && b.ebo.len() == 6 * 36
+    assert b.len() == 5 && b.vertex_bytes == 6 * 24 * 24 && b.index_bytes == 6 * 36 * 4
     assert scene.chunks.is_empty() && scene.materials.rows.len() == 1
     assert b.min_z[0] == -4.5 && b.lod_tier[0] == 1 && b.pass_mask[0] == PASS_MAIN
     assert b.first_index[1] == 36 && b.index_count[1] == 72 && b.max_x[1] == 1.5
     assert b.bucket[4] == BUCKET_BLEND && b.first_index[4] == 5 * 36
-    for i in 0..6 {
-        for j in 0..36 {
-            let index = b.ebo[i * 36 + j].to_u64()
-            assert index >= i * 24 && index < (i + 1) * 24
+    let n: u64 = 0
+    for chunk in b.chunks {
+        for index in chunk.indices {
+            let base = (n / 36) * 24
+            assert index >= base && index < base + 24
+            n += 1
         }
     }
+    assert n == 6 * 36
     add_box(mut scene, raohe.core.Vec3 {}, one, 0)
     assert scene.chunks.len() == 1
 }

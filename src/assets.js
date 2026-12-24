@@ -21,7 +21,13 @@ export function canvas(w,h=w,read=false) {
   return c.getContext('2d',{willReadFrequently:read})
 }
 
-// The photographs are four times the layer's size. The browser's default
+// Release the backing IOSurface without waiting for the JS wrapper to be collected.
+export function release(ctx) {
+  ctx.canvas.width=0
+  ctx.canvas.height=0
+}
+
+// The photographs are larger than the layer. The browser's default
 // two-tap reduction aliases the stones and tilts the normals by up to 6.4
 // degrees, so ask for a proper filter.
 async function ground(size) {
@@ -31,18 +37,20 @@ async function ground(size) {
   ctx.translate(0,size)
   ctx.scale(1,-1)
   const data = new Uint8Array(size*size*8)
-  for (const [i,img] of images.entries()) {
-    ctx.drawImage(img,0,0,size,size)
-    data.set(ctx.getImageData(0,0,size,size).data,i*size*size*4)
-  }
-  return data
+  try {
+    for (const [i,img] of images.entries()) {
+      ctx.drawImage(img,0,0,size,size)
+      data.set(ctx.getImageData(0,0,size,size).data,i*size*size*4)
+    }
+    return data
+  } finally { release(ctx) }
 }
 
 export async function loadAssets(small) {
   const [module,photos,road,lions] = await Promise.all([
-    bytes('raohe.wasm').then(data=>WebAssembly.compile(data)),
+    bytes('raohe.wasm').then(WebAssembly.compile),
     Promise.all(['food','cooking','cooking-produce','dining','architecture/shops'].map(name=>image(name+'.webp'))),
-    ground(small?256:512),
+    ground(small?128:512),
     bytes('architecture/guardians.bin'),
     document.fonts.load('700 36px Market'),
     document.fonts.load('700 36px Brush')

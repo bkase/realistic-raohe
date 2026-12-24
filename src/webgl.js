@@ -1,9 +1,12 @@
-import {canvas} from './assets.js'
+import {canvas,release} from './assets.js'
 import {paint} from './glyphs.js'
 
 // The wire format is defined by abi.blood. All payload offsets are bytes
 // relative to the packet base. Keep full-memory views for offset uploads.
-export function device(gl,memory,photos,debug) {
+export function device(gl,memory,photos,debug,gather) {
+  gl.getExtension('EXT_color_buffer_half_float')
+  gl.getExtension('OES_texture_float_linear')
+  gl.getExtension('OES_texture_half_float_linear')
   if (!gl.getExtension('EXT_color_buffer_float')) throw Error('HDR render targets are required')
   const parallel=gl.getExtension('KHR_parallel_shader_compile')
   const multi=gl.getExtension('WEBGL_multi_draw')
@@ -45,7 +48,7 @@ export function device(gl,memory,photos,debug) {
     return shader
   }
   function program(id,v,vl,h,hl,p,n) {
-    names??=text(base+p,n).trim().split(' ')
+    names??=text(base+p,n).trim().split(' ').map(pair=>pair.split('='))
     const vs=compile(gl.VERTEX_SHADER,v,vl), fs=compile(gl.FRAGMENT_SHADER,h,hl)
     const obj=gl.createProgram()
     gl.attachShader(obj,vs)
@@ -64,20 +67,21 @@ export function device(gl,memory,photos,debug) {
         throw Error('Program '+id+' '+gl.getProgramInfoLog(obj)+gl.getShaderInfoLog(vs)+gl.getShaderInfoLog(fs))
       }
       gl.useProgram(obj)
-      names.forEach((name,unit)=>{
+      names.forEach(([name,unit])=>{
         const loc=gl.getUniformLocation(obj,name)
-        if (loc!==null) gl.uniform1i(loc,unit)
+        if (loc!==null) gl.uniform1i(loc,Number(unit))
       })
       for (const [binding,name] of ['FrameUBO','PassUBO'].entries()) {
         const block=gl.getUniformBlockIndex(obj,name)
         if (block!==gl.INVALID_INDEX) gl.uniformBlockBinding(obj,block,binding)
       }
+      gl.detachShader(obj,vs)
+      gl.detachShader(obj,fs)
       gl.deleteShader(vs)
       gl.deleteShader(fs)
       stats.programs++
     }
     pending.length=0
-    atlas=photos=page=null
   }
 
   function vao(id,vbo,ebo,stream,stride,offset) {
@@ -101,6 +105,7 @@ export function device(gl,memory,photos,debug) {
     gl.bindVertexArray(null)
   }
   function edit(t) {
+    // No program samples the edit unit.
     gl.activeTexture(gl.TEXTURE0+31)
     gl.bindTexture(t.target,t.obj)
   }
@@ -131,8 +136,13 @@ export function device(gl,memory,photos,debug) {
     edit(t)
     if (!p) {
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,true)
-      gl.texSubImage2D(target,0,0,0,gl.RGBA,gl.UNSIGNED_BYTE,atlas.canvas)
-      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false)
+      try {
+        gl.texSubImage2D(target,0,0,0,gl.RGBA,gl.UNSIGNED_BYTE,atlas.canvas)
+      } finally {
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false)
+        release(atlas)
+        atlas=photos=null
+      }
       return
     }
     p+=base
@@ -179,7 +189,7 @@ export function device(gl,memory,photos,debug) {
     } else gl.disable(gl.BLEND)
   }
 
-  function run(ptr) {
+  function run(ptr,capacity) {
     views()
     base=ptr
     const start=base/4
@@ -198,7 +208,18 @@ export function device(gl,memory,photos,debug) {
         case 2: {
           const t=a%3===1?gl.ELEMENT_ARRAY_BUFFER:gl.ARRAY_BUFFER
           gl.bindBuffer(t,buffers[a])
-          gl.bufferSubData(t,d,bytes,base+b,c)
+          if (!e) gl.bufferSubData(t,d,bytes,base+b,c)
+          else {
+            // A small frame carries visible row indices. Reuse the packet
+            // tail for each transfer, including the six startup cube faces.
+            const used=u[start+4], available=Math.floor((capacity-used)/64)
+            if (available<1) throw Error('No instance upload space')
+            for (let row=0;row<c/64;row+=available) {
+              const n=Math.min(available,c/64-row)
+              if (!gather(e,base+b+row*4,n,base+used,n*16)) throw Error('Invalid instance rows')
+              gl.bufferSubData(t,d+row*64,bytes,base+used,n*64)
+            }
+          }
           break
         }
         case 3: vao(a,b,c,d,e,g); break
@@ -256,7 +277,7 @@ export function device(gl,memory,photos,debug) {
         case 17:
           gl.bindFramebuffer(gl.READ_FRAMEBUFFER,fbos[a])
           gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,fbos[b])
-          gl.blitFramebuffer(0,0,c,d,0,0,c,d,gl.COLOR_BUFFER_BIT,gl.NEAREST)
+          gl.blitFramebuffer(0,0,c,d,0,0,e||c,g||d,gl.COLOR_BUFFER_BIT,e?gl.LINEAR:gl.NEAREST)
           break
         case 18: edit(textures[a]); gl.generateMipmap(textures[a].target); break
         case 21: {
@@ -269,6 +290,10 @@ export function device(gl,memory,photos,debug) {
           page.drawImage(photos[b],0,0,t.x,t.y)
           edit(t)
           gl.texSubImage3D(t.target,0,0,0,b,t.x,t.y,1,gl.RGBA,gl.UNSIGNED_BYTE,page.canvas)
+          if (b+1===t.layers) {
+            release(page)
+            page=null
+          }
           break
         }
         case 22:

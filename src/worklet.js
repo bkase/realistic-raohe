@@ -1,7 +1,7 @@
 // Shared with the scheduled AudioBuffer fallback. All three spans are
 // allocated after opening the DSP and remain fixed for the mixer's lifetime.
-export function mixer(module,rate,n) {
-  const e = new WebAssembly.Instance(module).exports
+export async function mixer(module,rate,n) {
+  const {exports:e} = await WebAssembly.instantiate(module)
   e.__wasm_call_ctors()
   const h = e.rm_audio_open(rate,71461)
   const bytes = 64+n*8
@@ -29,14 +29,21 @@ function register(make) {
   class Market extends AudioWorkletProcessor {
     constructor({processorOptions}) {
       super()
-      this.dsp=make(processorOptions,sampleRate,128)
+      this.closed=false
       this.port.onmessage=({data})=>{
-        if (data) this.dsp.set(data)
-        else { this.dsp.close(); this.dsp=null }
+        if (!data) { this.closed=true;this.dsp?.close() }
+        else if (this.dsp) this.dsp.set(data)
+        else this.controls=data
       }
+      make(processorOptions,sampleRate,128).then(dsp=>{
+        if (this.closed) return dsp.close()
+        this.dsp=dsp
+        if (this.controls) dsp.set(this.controls)
+      }).catch(err=>this.port.postMessage(String(err)))
     }
     process(_,outputs) {
-      if (!this.dsp) return false
+      if (this.closed) return false
+      if (!this.dsp) return true
       this.dsp.mix(outputs[0][0],outputs[0][1])
       return true
     }

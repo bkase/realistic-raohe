@@ -1,6 +1,7 @@
 namespace raohe.lighting
 
 pub const PROBE_SIZE: u32 = 192
+pub fn probe_size(small: bool) -> u32 { if small { PROBE_SIZE / 2 } else { PROBE_SIZE } }
 priv const PROBE_DISTANCE: [f32; 4] = [0.8, 1.05, 1.4, 1.85]
 
 /// A single render job. Render into cube even on face 5, when the scheduler

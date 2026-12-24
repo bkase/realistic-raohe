@@ -207,7 +207,10 @@ test "device floors, caps, profiling override, compact lock and HUD statistics" 
     let fixed = QualityState.new(QualityOptions { scale: 0.1 })
     assert desktop.max_size == 1850 && close(desktop.pixel_ratio(2000, 1000, 2.0), 0.925)
     assert perf.max_size == 1440 && perf.level == 2 && perf.minimum == 2
-    assert mobile.max_size == 1180 && mobile.level == 2 && mobile.mirror_skip == 2
+    assert mobile.max_size == 960 && mobile.level == 2 && mobile.mirror_skip == 2
+    assert close(mobile.pixel_ratio(440, 956, 3.0) * 956.0, 960.0)
+    assert close(mobile.pixel_ratio(1024, 768, 2.0), 0.78125)
+    assert fast.max_size == 820 && close(fast.pixel_ratio(440, 956, 3.0) * 956.0, 820.0)
     assert fast.minimum == 3 && fast.scale == 0.86 && fast.mirror_scale == 0.405
     assert compact.max_size == 700 && compact.locked && compact.level == 0 && compact.samples == 0
     assert fixed.locked && fixed.pixel_ratio(1920, 1080, 2.0) == 0.25
