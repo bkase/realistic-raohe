@@ -1,0 +1,306 @@
+// Tileable scalar fields: the raw material for every procedural surface.
+//
+// A field is an n x n row-major [f32]. Frequencies are whole cells per tile,
+// so everything wraps, and the same seed gives the same surface at any size.
+namespace raohe.art
+
+/// How a noise value folds before it is added.
+@derive(Copy, Eq)
+pub enum Fold {
+    /// Signed, roughly -1 to 1.
+    Plain
+    /// Bright creases: 1 at the zero crossings.
+    Ridge
+    /// Soft pillows: 0 at the zero crossings.
+    Billow
+}
+
+@inline
+@overflow(wrap)
+priv fn mix_bits(x: u32) -> u32 {
+    let h = x ^ (x >> 16)
+    h *= 0x7FEB352D
+    h ^= h >> 15
+    h *= 0x846CA68B
+    h ^ (h >> 16)
+}
+
+/// Uniform in [0, 1) from two coordinates and a seed.
+@inline
+@overflow(wrap)
+priv fn hash01(x: u32, y: u32, seed: u32) -> f32 {
+    let h = mix_bits(x * 0x9E3779B1 + y * 0x85EBCA77 + seed * 0xC2B2AE3D + 0x27D4EB2F)
+    (h >> 8).to_f32() * 5.9604645e-8
+}
+
+@inline
+priv fn lerp(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+@inline
+priv fn unit(x: f32) -> f32 {
+    if x > 0.0 {
+        if x < 1.0 { x } else { 1.0 }
+    } else {
+        0.0
+    }
+}
+
+/// Hermite step. `lo > hi` gives a falling edge.
+@inline
+priv fn step_between(lo: f32, hi: f32, x: f32) -> f32 {
+    let t = unit((x - lo) / (hi - lo))
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn fill(mut out: [f32], x: f32) {
+    for t in mut out {
+        t = x
+    }
+}
+
+/// Adds `amp` times gradient noise with `fx` by `fy` cells per tile.
+///
+/// Along a row the noise is linear in x between lattice columns, so each row
+/// folds its two lattice rows into one slope and one offset per column. That
+/// leaves three multiplies per texel per octave.
+priv fn add_noise(mut out: [f32], n: u64, fx: u64, fy: u64, seed: u32, amp: f32, fold: Fold) {
+    let cell: Vec<u32> = Vec.filled(n, 0)
+    let frac: Vec<f32> = Vec.filled(n, 0.0)
+    let ease: Vec<f32> = Vec.filled(n, 0.0)
+    for x in 0..n {
+        let t = (x.to_f32() + 0.5) * fx.to_f32() / n.to_f32()
+        let f = t - t.floor()
+        cell[x] = t.floor().to_u32()
+        frac[x] = f
+        ease[x] = f * f * f * (f * (f * 6.0 - 15.0) + 10.0)
+    }
+    let slope: Vec<f32> = Vec.filled(fx + 1, 0.0)
+    let offset: Vec<f32> = Vec.filled(fx + 1, 0.0)
+    let gain = amp * 1.55
+    for y in 0..n {
+        let t = (y.to_f32() + 0.5) * fy.to_f32() / n.to_f32()
+        let j0 = t.floor().to_u64()
+        let j1 = (j0 + 1) % fy
+        let f = t - t.floor()
+        let e = f * f * f * (f * (f * 6.0 - 15.0) + 10.0)
+        for i in 0..=fx {
+            let c = (i % fx).to_u32()
+            let gx0 = hash01(c, j0.to_u32(), seed) * 2.0 - 1.0
+            let gy0 = hash01(c, j0.to_u32(), seed + 1) * 2.0 - 1.0
+            let gx1 = hash01(c, j1.to_u32(), seed) * 2.0 - 1.0
+            let gy1 = hash01(c, j1.to_u32(), seed + 1) * 2.0 - 1.0
+            slope[i] = lerp(gx0, gx1, e)
+            offset[i] = lerp(gy0 * f, gy1 * (f - 1.0), e)
+        }
+        let row = y * n
+        for x in 0..n {
+            let c = cell[x].to_u64()
+            let v = lerp(slope[c] * frac[x] + offset[c], slope[c + 1] * (frac[x] - 1.0) + offset[c + 1], ease[x])
+            out[row + x] += gain * match fold {
+                .Plain => v
+                .Ridge => 0.6451613 - 2.0 * v.abs()
+                .Billow => 2.0 * v.abs()
+            }
+        }
+    }
+}
+
+/// Octaves of `add_noise`, stopping before a cell shrinks under two texels.
+priv fn add_fbm(mut out: [f32], n: u64, fx: u64, fy: u64, octaves: u64, gain: f32, seed: u32, amp: f32, fold: Fold) {
+    let a = amp
+    for o in 0..octaves {
+        let kx = fx << o
+        let ky = fy << o
+        if kx * 2 > n || ky * 2 > n {
+            return
+        }
+        add_noise(mut out, n, kx, ky, seed + o.to_u32() * 101, a, fold)
+        a *= gain
+    }
+}
+
+/// Rescales a field so its mean sits at .5 and two and a half standard
+/// deviations reach 0 and 1. Thresholds then mean the same thing in every
+/// generator, whatever the octaves added up to.
+priv fn to_unit(mut f: [f32]) {
+    let n = f.len().to_f64()
+    let sum: f64 = 0.0
+    let sq: f64 = 0.0
+    for i in 0..f.len() {
+        let x = f[i].to_f64()
+        sum += x
+        sq += x * x
+    }
+    let mean = sum / n
+    let dev = (sq / n - mean * mean).max(1e-12).sqrt()
+    let k = (0.2 / dev).to_f32()
+    let m = mean.to_f32()
+    for t in mut f {
+        t = unit((t - m) * k + 0.5)
+    }
+}
+
+/// Cellular noise, `cx` by `cy` cells per tile. Distances are in cells.
+/// `near` = distance to the closest point, `gap` = extra distance to the
+/// second closest (0 on a border), `id` = a random value per cell.
+///
+/// On entry `near` and `gap` hold a displacement in cells, so `bend` can turn
+/// the straight borders ragged. Clear both for plain polygons.
+priv fn cells(mut near: [f32], mut gap: [f32], mut id: [f32], n: u64, cx: u64, cy: u64, jitter: f32, seed: u32) {
+    let px: Vec<f32> = Vec.filled(cx * cy, 0.0)
+    let py: Vec<f32> = Vec.filled(cx * cy, 0.0)
+    let tag: Vec<f32> = Vec.filled(cx * cy, 0.0)
+    for j in 0..cy {
+        for i in 0..cx {
+            let c = j * cx + i
+            px[c] = 0.5 + (hash01(i.to_u32(), j.to_u32(), seed) - 0.5) * jitter
+            py[c] = 0.5 + (hash01(i.to_u32(), j.to_u32(), seed + 1) - 0.5) * jitter
+            tag[c] = hash01(i.to_u32(), j.to_u32(), seed + 2)
+        }
+    }
+    let sx = cx.to_f32() / n.to_f32()
+    let sy = cy.to_f32() / n.to_f32()
+    for y in 0..n {
+        for x in 0..n {
+            let at = y * n + x
+            let v = (y.to_f32() + 0.5) * sy + gap[at] + cy.to_f32()
+            let j = v.floor().to_u64() % cy
+            let fv = v - v.floor()
+            let rows: [u64; 3] = [if j == 0 { (cy - 1) * cx } else { (j - 1) * cx }, j * cx, if j + 1 == cy { 0 } else { (j + 1) * cx }]
+            let u = (x.to_f32() + 0.5) * sx + near[at] + cx.to_f32()
+            let i = u.floor().to_u64() % cx
+            let fu = u - u.floor()
+            let cols: [u64; 3] = [if i == 0 { cx - 1 } else { i - 1 }, i, if i + 1 == cx { 0 } else { i + 1 }]
+            let d1: f32 = 9.0
+            let d2: f32 = 9.0
+            let who: u64 = 0
+            for b in 0..3u64 {
+                let oy = b.to_f32() - 1.0 - fv
+                for a in 0..3u64 {
+                    let c = rows[b] + cols[a]
+                    let dx = a.to_f32() - 1.0 - fu + px[c]
+                    let dy = oy + py[c]
+                    let d = dx * dx + dy * dy
+                    if d < d1 {
+                        d2 = d1
+                        d1 = d
+                        who = c
+                    } else {
+                        if d < d2 {
+                            d2 = d
+                        }
+                    }
+                }
+            }
+            near[at] = d1.sqrt()
+            gap[at] = d2.sqrt() - d1.sqrt()
+            id[at] = tag[who]
+        }
+    }
+}
+
+/// Sets up the displacement `cells` reads: `amount` cells, `freq` per tile.
+priv fn bend(mut near: [f32], mut gap: [f32], n: u64, freq: u64, amount: f32, seed: u32) {
+    fill(mut near, 0.0)
+    fill(mut gap, 0.0)
+    add_fbm(mut near, n, freq, freq, 2, 0.6, seed, amount, .Plain)
+    add_fbm(mut gap, n, freq, freq, 2, 0.6, seed + 7, amount, .Plain)
+}
+
+/// Adds `count` soft discs. Radii are fractions of the tile, skewed small.
+priv fn add_discs(mut out: [f32], n: u64, count: u64, r_min: f32, r_max: f32, amp: f32, seed: u32) {
+    let size = n.to_f32()
+    for k in 0..count {
+        let i = k.to_u32()
+        let t = hash01(i, 2, seed)
+        let r = (r_min + (r_max - r_min) * t * t * t) * size
+        let a = amp * (0.55 + 0.45 * hash01(i, 3, seed))
+        splat(mut out, n, hash01(i, 0, seed) * size, hash01(i, 1, seed) * size, r.max(0.75), a)
+    }
+}
+
+/// One smooth bump of radius `r` texels, wrapped around the tile's edges.
+priv fn splat(mut out: [f32], n: u64, cx: f32, cy: f32, r: f32, amp: f32) {
+    let m = n.to_i64()
+    let reach = r.ceil().to_i64()
+    let x0 = cx.floor().to_i64()
+    let y0 = cy.floor().to_i64()
+    let inv = 1.0 / (r * r)
+    for dy in (0 - reach)..=reach {
+        let y = ((y0 + dy) % m + m) % m
+        let ey = (y0 + dy).to_f32() + 0.5 - cy
+        for dx in (0 - reach)..=reach {
+            let ex = (x0 + dx).to_f32() + 0.5 - cx
+            let k = 1.0 - (ex * ex + ey * ey) * inv
+            if k > 0.0 {
+                let x = ((x0 + dx) % m + m) % m
+                out[(y * m + x).to_u64()] += amp * k * k
+            }
+        }
+    }
+}
+
+/// Adds `count` straight strokes about `width` texels wide. `angle` is in
+/// radians from the U axis and `spread` randomises it either way.
+priv fn add_strokes(mut out: [f32], n: u64, count: u64, len_min: f32, len_max: f32, width: f32, angle: f32, spread: f32, amp: f32, seed: u32) {
+    let size = n.to_f32()
+    for k in 0..count {
+        let i = k.to_u32()
+        let a = angle + (hash01(i, 0, seed) * 2.0 - 1.0) * spread
+        let long = (len_min + (len_max - len_min) * hash01(i, 1, seed)) * size
+        let dx = a.cos()
+        let dy = a.sin()
+        let x = hash01(i, 2, seed) * size
+        let y = hash01(i, 3, seed) * size
+        let steps = long.max(1.0).ceil().to_u64()
+        let gain = amp * (0.4 + 0.6 * hash01(i, 4, seed)) * 0.6
+        for s in 0..steps {
+            let t = s.to_f32() / steps.to_f32()
+            // Pressure tapers at both ends, like a real scratch.
+            splat(mut out, n, x + dx * s.to_f32(), y + dy * s.to_f32(), width, gain * 4.0 * t * (1.0 - t))
+        }
+    }
+}
+
+/// Bilinear, wrapping read. `u` and `v` are in tiles.
+priv fn sample(f: [f32], n: u64, u: f32, v: f32) -> f32 {
+    let size = n.to_f32()
+    let x = (u - u.floor()) * size - 0.5 + size
+    let y = (v - v.floor()) * size - 0.5 + size
+    let x0 = x.floor().to_u64() % n
+    let y0 = y.floor().to_u64() % n
+    let x1 = (x0 + 1) % n
+    let y1 = (y0 + 1) % n
+    let fx = x - x.floor()
+    let fy = y - y.floor()
+    lerp(lerp(f[y0 * n + x0], f[y0 * n + x1], fx), lerp(f[y1 * n + x0], f[y1 * n + x1], fx), fy)
+}
+
+/// Separable wrapped gaussian of radius `r`, using `tmp` as working memory.
+priv fn blur(mut f: [f32], mut tmp: [f32], n: u64, sigma: f32) {
+    let r = (sigma * 2.6).ceil().to_u64()
+    let w: Vec<f32> = Vec.filled(r + 1, 0.0)
+    let sum: f32 = 0.0
+    for i in 0..=r {
+        w[i] = (0.0 - i.to_f32() * i.to_f32() / (2.0 * sigma * sigma)).exp()
+        sum += if i == 0 { w[i] } else { 2.0 * w[i] }
+    }
+    for y in 0..n {
+        for x in 0..n {
+            let a = f[y * n + x] * w[0]
+            for i in 1..=r {
+                a += (f[y * n + (x + i) % n] + f[y * n + (x + n - i) % n]) * w[i]
+            }
+            tmp[y * n + x] = a / sum
+        }
+    }
+    for y in 0..n {
+        for x in 0..n {
+            let a = tmp[y * n + x] * w[0]
+            for i in 1..=r {
+                a += (tmp[(y + i) % n * n + x] + tmp[(y + n - i) % n * n + x]) * w[i]
+            }
+            f[y * n + x] = a / sum
+        }
+    }
+}

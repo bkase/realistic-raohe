@@ -1,0 +1,310 @@
+namespace raohe.audio
+
+@derive(Copy)
+priv struct Stereo {
+    l: f32 = 0.0
+    r: f32 = 0.0
+}
+
+priv fn stereo(pan: f32, gain: f32) -> Stereo {
+    let p = pan.clamp(-1.0, 1.0)
+    Stereo { l: gain * (0.5 - 0.5 * p).sqrt(), r: gain * (0.5 + 0.5 * p).sqrt() }
+}
+
+@inline
+priv fn approach(mut pair: Stereo, to: Stereo, k: f32) {
+    pair.l += (to.l - pair.l) * k
+    pair.r += (to.r - pair.r) * k
+}
+
+// Normalized Butterworth biquad, b1 = 2*b0 and b2 = b0. Interpolating
+// the three coefficients together keeps unity DC gain through a doorway.
+@derive(Copy)
+priv struct LowPass {
+    b0: f32
+    a1: f32
+    a2: f32
+}
+
+priv fn low_pass(rate: f32, hz: f32) -> LowPass {
+    let (s, c) = (raohe.core.TAU * (hz / rate).min(0.44)).sin_cos()
+    let alpha = s * 0.70710678
+    let inv = 1.0 / (1.0 + alpha)
+    LowPass { b0: (1.0 - c) * 0.5 * inv, a1: -2.0 * c * inv, a2: (1.0 - alpha) * inv }
+}
+
+@derive(Copy)
+priv struct Memory {
+    d1: f32 = 0.0
+    d2: f32 = 0.0
+}
+
+@inline
+priv fn filter(mut m: Memory, b: LowPass, x: f32) -> f32 {
+    let t = b.b0 * x
+    let y = t + m.d1
+    m.d1 = 2.0 * t - b.a1 * y + m.d2
+    m.d2 = t - b.a2 * y
+    y
+}
+
+priv struct MixParams {
+    rain: f32 = 0.0
+    canvas: f32 = 0.0
+    near: f32 = 0.0
+    traffic: f32 = 0.0
+    drops: f32 = 0.0
+    sizzle: Stereo = Stereo {}
+    boil: Stereo = Stereo {}
+    fan: Stereo = Stereo {}
+    scooter: Stereo = Stereo {}
+    motor_hz: f32 = 68.0
+    lp: LowPass
+}
+
+@inline
+priv fn smooth(mut p: MixParams, to: MixParams, k: f32) {
+    p.rain += (to.rain - p.rain) * k
+    p.canvas += (to.canvas - p.canvas) * k
+    p.near += (to.near - p.near) * k
+    p.traffic += (to.traffic - p.traffic) * k
+    p.drops += (to.drops - p.drops) * k
+    approach(mut p.sizzle, to.sizzle, k)
+    approach(mut p.boil, to.boil, k)
+    approach(mut p.fan, to.fan, k)
+    approach(mut p.scooter, to.scooter, k)
+    p.motor_hz += (to.motor_hz - p.motor_hz) * k
+    p.lp.b0 += (to.lp.b0 - p.lp.b0) * k
+    p.lp.a1 += (to.lp.a1 - p.lp.a1) * k
+    p.lp.a2 += (to.lp.a2 - p.lp.a2) * k
+}
+
+priv fn controls_to_params(c: [f32; 16], lp: LowPass) -> MixParams {
+    let intensity = c[6].clamp(0.0, 1.0)
+    let parasol = c[5] >= 0.5
+    let sheltered = c[4] >= 0.5 || parasol
+    let pass = c[15].clamp(0.0, 1.0)
+    let motor = source(listener(c[0], c[1], c[2], c[3]), -18.0 + 39.0 * pass, 1.0, 11.7)
+    let envelope = (1.0 - (pass * 2.0 - 1.0).abs()).max(0.0)
+    let rpm = if pass < 0.31 { 68.0 + pass * 135.5 } else { 110.0 - ((pass - 0.31) * 127.0).min(23.0) }
+    MixParams {
+        rain: intensity * (if sheltered { 0.046 } else { 0.104 }),
+        canvas: intensity * (if parasol { 0.34 } else if sheltered { 0.25 } else { 0.063 }),
+        near: intensity * (if sheltered { 0.035 } else { 0.126 }),
+        traffic: 0.055 + 0.31 * (-(11.0 - c[2]).abs() / 10.0).exp(),
+        drops: intensity * (if sheltered { 1.25 } else { 0.85 }),
+        sizzle: stereo(c[9], c[10].clamp(0.0, 1.0)),
+        boil: stereo(c[11], c[12].clamp(0.0, 1.0)),
+        fan: stereo(c[13], c[14].clamp(0.0, 1.0)),
+        scooter: stereo(motor.pan, envelope * motor.gain * 0.22),
+        motor_hz: rpm, lp
+    }
+}
+
+@inline
+priv fn advance(mut phase: f32, delta: f32) {
+    phase += delta
+    if phase >= 1.0 { phase -= 1.0 }
+}
+
+// A cycle in [0,1) with a parabolic sine approximation for the continuously
+// running motor and fan. Only the transient water and heel voices need sin.
+@inline
+priv fn hum(phase: f32) -> f32 {
+    let x = if phase > 0.5 { phase * 2.0 - 2.0 } else { phase * 2.0 }
+    let y = 4.0 * x * (1.0 - x.abs())
+    y * (0.775 + 0.225 * y.abs())
+}
+
+@inline
+priv fn limited(x: f32) -> f32 {
+    if !x.is_finite() { return 0.0 }
+    // Odd cubic with unit slope at zero and a flat knee at +/-0.98.
+    let a = (x / 1.47).clamp(-1.0, 1.0)
+    0.98 * (a * (1.5 - 0.5 * a * a)).clamp(-1.0, 1.0)
+}
+
+@derive(Copy)
+priv struct Foot {
+    triggered: bool = false
+    age: f32 = 1.0
+    wet: f32 = 1.0
+    phase: f32 = 0.0
+}
+
+@inline
+priv fn envelope(age: f32, duration: f32, attack: f32) -> f32 {
+    let a = (1.0 - age / duration).max(0.0)
+    (age / attack).clamp(0.0, 1.0) * a * a * a
+}
+
+priv fn footfall(mut foot: Foot, noise: Noise, dt: f32) -> f32 {
+    if foot.age >= 0.281 { return 0.0 }
+    foot.age += dt
+    let t = foot.age
+    advance(mut foot.phase, dt * (105.0 - (t * 289.0).min(52.0)))
+    let thump = 0.135 * (foot.phase * raohe.core.TAU).sin() * envelope(t, 0.18, 0.003)
+    let sole = 0.39 * noise.heel * envelope(t, 0.26, 0.006)
+    let splash = 0.32 * foot.wet * noise.spray * envelope(t - 0.036, 0.245, 0.012)
+    thump + sole + splash
+}
+
+@derive(Copy)
+priv struct Droplet {
+    due: u64 = 0
+    age: f32 = 1.0
+    phase: f32 = 0.0
+    pitch: f32 = 0.0
+    pan: Stereo = Stereo {}
+}
+
+priv fn water_drop(mut d: Droplet, mut rng: raohe.core.Rng, noise: Noise, dt: f32) -> Stereo {
+    if d.due == 0 {
+        d.due = (rng.range(0.06, 0.48) / dt).to_u64()
+        d.age = 0.0
+        d.phase = 0.0
+        d.pitch = rng.range(340.0, 1080.0)
+        d.pan = stereo(rng.range(-0.95, 0.95), rng.range(0.45, 1.0))
+    }
+    d.due -= 1
+    if d.age >= 0.11 { return Stereo {} }
+    d.age += dt
+    let sweep = 1.0 + (d.age * (1.6 / 0.085)).min(1.6)
+    advance(mut d.phase, dt * d.pitch * sweep)
+    let ping = 0.042 * (raohe.core.TAU * d.phase).sin() * envelope(d.age, 0.085, 0.003)
+    let spray = 0.072 * noise.spray * envelope(d.age - 0.02, 0.09, 0.012)
+    Stereo { l: (ping + spray) * d.pan.l, r: (ping + spray) * d.pan.r }
+}
+
+priv struct Playback {
+    rng: raohe.core.Rng
+    dt: f32
+    slew: f32
+    fan_step: f32
+    crack_decay: f32
+    params: MixParams
+    initialized: bool = false
+    noise_index: u64 = 0
+    texture_index: u64 = 0
+    near_index: u64
+    low_l: Memory = Memory {}
+    low_r: Memory = Memory {}
+    fan_phase: f32 = 0.0
+    motor_phase: f32 = 0.0
+    storm_phase: f32 = 0.0
+    crack_due: u64 = 0
+    crack: f32 = 0.0
+    foot: Foot = Foot {}
+    drip: Droplet = Droplet {}
+}
+
+pub struct AudioEngine {
+    pub sample_rate: u32
+    priv banks: Banks
+    priv play: Playback
+    priv open: LowPass
+    priv awning: LowPass
+    priv parasol: LowPass
+}
+
+/// Precompute independent, device-rate noise (4.7 s) and impact (5.51 s)
+/// loops. Keep every cursor, envelope and delay in the audio instance.
+/// Rates outside 8..192 kHz fall back to 48 kHz before sizing the banks.
+pub fn AudioEngine.new(sample_rate: u32, seed: u32) -> AudioEngine {
+    let hz: u32 = if sample_rate < 8000 || sample_rate > 192000 { 48000 } else { sample_rate }
+    let rate = hz.to_f32()
+    let rng = raohe.core.Rng.new(seed)
+    let banks = make_banks(rate, mut rng)
+    let open = low_pass(rate, 11500.0)
+    let fan_step = rng.range(84.0, 118.0) / rate
+    let play = Playback {
+        rng, dt: 1.0 / rate, slew: 1.0 - (-1.0 / (0.042 * rate)).exp(),
+        fan_step, crack_decay: (-1.0 / (rate * 0.0035)).exp(),
+        params: MixParams { lp: open }, near_index: banks.griddle.len() / 3
+    }
+    AudioEngine {
+        sample_rate: hz, banks, play, open,
+        awning: low_pass(rate, 1680.0), parasol: low_pass(rate, 2450.0)
+    }
+}
+
+@inline
+priv fn next_index(i: u64, length: u64) -> u64 {
+    if i + 1 == length { 0 } else { i + 1 }
+}
+
+priv fn render(mut p: Playback, banks: Banks, target: MixParams, mut left: [f32], mut right: [f32]) {
+    let texture_length = banks.griddle.len()
+    for i in 0..left.len() {
+        smooth(mut p.params, target, p.slew)
+        let n = banks.noise[p.noise_index]
+        let t = p.texture_index
+        let near = p.near_index
+        let step = footfall(mut p.foot, n, p.dt)
+        let drop = water_drop(mut p.drip, mut p.rng, n, p.dt)
+        if p.crack_due == 0 {
+            p.crack_due = (p.rng.range(0.018, 0.17) / p.dt).to_u64()
+            p.crack = p.rng.range(0.024, 0.20)
+        }
+        p.crack_due -= 1
+        p.crack *= p.crack_decay
+        let sizzle = 0.31 * banks.griddle[t] + n.spray * p.crack
+        let boil = 0.45 * banks.boil[t]
+        let fan = 0.021 * hum(p.fan_phase) + 0.081 * n.heel
+        let harmonic = p.motor_phase * 2.0
+        let motor = hum(p.motor_phase) * 0.76 + 0.28 * hum(harmonic - harmonic.floor()) + n.heel * 0.6
+        let thunder = (1.0 - ((p.storm_phase - 0.36) * 8.0).abs()).max(0.0)
+        let common = step + n.rumble * (p.params.traffic * 0.36 + p.params.rain * 2.1 * thunder * thunder)
+        let bed_l = n.left * p.params.rain + banks.tarp_l[t] * p.params.canvas + banks.tarp_r[near] * p.params.near
+        let bed_r = n.right * p.params.rain + banks.tarp_r[t] * p.params.canvas + banks.tarp_l[near] * p.params.near
+        let l = common + bed_l + drop.l * p.params.drops + sizzle * p.params.sizzle.l + boil * p.params.boil.l
+            + fan * p.params.fan.l + motor * p.params.scooter.l
+        let r = common + bed_r + drop.r * p.params.drops + sizzle * p.params.sizzle.r + boil * p.params.boil.r
+            + fan * p.params.fan.r + motor * p.params.scooter.r
+        left[i] = limited(filter(mut p.low_l, p.params.lp, l))
+        right[i] = limited(filter(mut p.low_r, p.params.lp, r))
+        advance(mut p.fan_phase, p.fan_step)
+        advance(mut p.motor_phase, p.params.motor_hz * p.dt)
+        advance(mut p.storm_phase, p.dt / 23.7)
+        p.noise_index = next_index(p.noise_index, banks.noise.len())
+        p.texture_index = next_index(t, texture_length)
+        p.near_index = next_index(near, texture_length)
+    }
+}
+
+/// Planar PCM. Missing controls are silent during worklet startup. Unequal
+/// channels fail before consuming time or touching either output slab.
+pub fn AudioEngine.mix(mut a: AudioEngine, controls: [f32], mut left: [f32], mut right: [f32]) -> u32 {
+    if left.len() != right.len() { return raohe.STATUS_ERROR }
+    if left.is_empty() { return raohe.STATUS_OK }
+    let c: [f32; 16] = [0.0; 16]
+    if controls.len() >= CONTROL_COUNT {
+        for i in 0..CONTROL_COUNT {
+            if controls[i].is_finite() { c[i] = controls[i] }
+        }
+    }
+    let trigger = c[8] > 0.0
+    let hit = trigger && !a.play.foot.triggered
+    a.play.foot.triggered = trigger
+    if controls.len() < CONTROL_COUNT || c[7] >= 0.5 {
+        for i in 0..left.len() {
+            left[i] = 0.0
+            right[i] = 0.0
+        }
+        a.play.foot.age = 1.0
+        return raohe.STATUS_OK
+    }
+    let parasol = c[5] >= 0.5
+    let sheltered = c[4] >= 0.5 || parasol
+    if hit {
+        a.play.foot = Foot { triggered: true, age: 0.0, wet: if sheltered { 0.52 } else { 1.0 } }
+    }
+    let lp = if parasol { a.parasol } else if sheltered { a.awning } else { a.open }
+    let target = controls_to_params(c, lp)
+    if !a.play.initialized {
+        smooth(mut a.play.params, target, 1.0)
+        a.play.initialized = true
+    }
+    render(mut a.play, a.banks, target, mut left, mut right)
+    raohe.STATUS_OK
+}

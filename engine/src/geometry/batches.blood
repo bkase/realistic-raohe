@@ -1,0 +1,76 @@
+namespace raohe.geometry
+
+/// Static buffers and parallel arrays, one element per nonempty chunk.
+/// first_index and index_count are u32 element counts, not byte offsets.
+pub struct Batches {
+    pub vbo: std.bytes.Bytes
+    pub ebo: Vec<u32>
+    pub min_x: Vec<f32>
+    pub min_y: Vec<f32>
+    pub min_z: Vec<f32>
+    pub max_x: Vec<f32>
+    pub max_y: Vec<f32>
+    pub max_z: Vec<f32>
+    pub first_index: Vec<u32>
+    pub index_count: Vec<u32>
+    pub pass_mask: Vec<u32>
+    pub lod_tier: Vec<u8>
+    pub range_scale: Vec<f32>
+    pub bucket: Vec<u8>
+}
+
+priv fn allocate_batches(chunks: u64, bytes: u64, indices: u64) -> Batches {
+    Batches {
+        vbo: std.bytes.Bytes.with_capacity(bytes), ebo: Vec.with_capacity(indices),
+        min_x: Vec.with_capacity(chunks), min_y: Vec.with_capacity(chunks), min_z: Vec.with_capacity(chunks),
+        max_x: Vec.with_capacity(chunks), max_y: Vec.with_capacity(chunks), max_z: Vec.with_capacity(chunks),
+        first_index: Vec.with_capacity(chunks), index_count: Vec.with_capacity(chunks),
+        pass_mask: Vec.with_capacity(chunks), lod_tier: Vec.with_capacity(chunks),
+        range_scale: Vec.with_capacity(chunks), bucket: Vec.with_capacity(chunks)
+    }
+}
+
+pub fn Batches.new() -> Batches { allocate_batches(0, 0, 0) }
+pub fn Batches.len(b: Batches) -> u64 { b.first_index.len() }
+
+priv fn append_bounds(mut b: Batches, bounds: raohe.core.Aabb, key: BucketKey, first: u32, count: u32) {
+    b.min_x.push(bounds.min.x)
+    b.min_y.push(bounds.min.y)
+    b.min_z.push(bounds.min.z)
+    b.max_x.push(bounds.max.x)
+    b.max_y.push(bounds.max.y)
+    b.max_z.push(bounds.max.z)
+    b.first_index.push(first)
+    b.index_count.push(count)
+    b.pass_mask.push(key.pass_mask)
+    b.lod_tier.push(key.lod_tier)
+    b.range_scale.push(key.range_percent.to_f32() / 100.0)
+    b.bucket.push(key.render_bucket)
+}
+
+/// Consume just the static chunks. Materials, prototypes, the transform
+/// stack and world records stay on the builder. Rebase indices here because
+/// WebGL2 drawElements has no base-vertex argument.
+pub fn compile_batches(mut scene: SceneBuilder) -> Batches {
+    let chunks = std.mem.take(mut scene.chunks)
+    scene.clear_chunks()
+    chunks.sort_unstable_by { a, b => a.key.cmp(b.key) }
+    let bytes: u64 = 0
+    let indices: u64 = 0
+    for chunk in chunks {
+        if chunk.indices.is_empty() { continue }
+        bytes += chunk.vertices.len()
+        indices += chunk.indices.len()
+    }
+    assert bytes / raohe.core.VERTEX_BYTES <= std.u32.MAX && indices <= std.u32.MAX
+    let batches = allocate_batches(chunks.len(), bytes, indices)
+    for chunk in move chunks {
+        if chunk.indices.is_empty() { continue }
+        let base = (batches.vbo.len() / raohe.core.VERTEX_BYTES).to_u32()
+        let first = batches.ebo.len().to_u32()
+        append_bounds(mut batches, chunk.bounds, chunk.key, first, chunk.indices.len().to_u32())
+        batches.vbo.push_bytes(chunk.vertices)
+        for index in chunk.indices { batches.ebo.push(base + index) }
+    }
+    batches
+}

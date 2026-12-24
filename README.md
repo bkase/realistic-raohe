@@ -2,7 +2,7 @@
 
 **[Play live at raohe.bkase.app](https://raohe.bkase.app)** · [Start at table 06](https://raohe.bkase.app/?view=table) · [Inspect Ciyou Temple lions](https://raohe.bkase.app/?view=lions) · [Live FPS meter](https://raohe.bkase.app/?stats)
 
-A real-time Three.js walk through a rainy evening in Taipei. Start across the street from the east entrance. Pass the pepper bun ovens in the left aisle and turn left at the first crossing. Beneath the red umbrella, table 06 has fried tofu, cabbage pickles and a bowl of braised pork rice. Press **0** for a view across the table.
+A real-time Pure Blood (WASM32 SIMD128) + WebGL 2 walk through a rainy evening in Taipei — zero Three.js. Start across the street from the east entrance. Pass the pepper bun ovens in the left aisle and turn left at the first crossing. Beneath the red umbrella, table 06 has fried tofu, cabbage pickles and a bowl of braised pork rice. Press **0** for a view across the table.
 
 ![Raohe Street Night Market entrance gateway in the rain](captures/gate.jpg)
 
@@ -18,7 +18,7 @@ At the temple, the lioness shelters a cub and the male holds an embroidered ball
 
 ## Play
 
-After building, open [Raohe.html](dist/Raohe.html) in a desktop browser with GPU acceleration. The standalone build embeds the modules, textures and fonts and works offline. If you have the source checkout, run the following commands with Node.js 22.12 or newer and open the local address printed by Vite.
+After building, open [Raohe.html](dist/Raohe.html) in a desktop browser with GPU acceleration. The standalone build embeds the compiled Pure Blood WebAssembly module (`raohe.wasm`), textures and fonts and works offline. If you have the source checkout, install [Blood](https://github.com/anomalyco/blood) (`v0.0.21`) + Clang/`wasm-ld` and Node.js 22.12 or newer, then run:
 
 ```sh
 npm ci
@@ -84,13 +84,13 @@ The phone checks exercise a 440 × 956 CSS pixel viewport at a device pixel rati
 
 The optional profiler walks five fixed camera paths at 1920 × 1080 with the frame limiter disabled. Use `npm test -- --profile=2880` to stress the renderer at 2880 × 1620. Each route has 38 warmup frames and 148 timed frames. A synchronous readback includes queued GPU work in the timing. Compare runs on the same device and browser. The test also simulates slow and recovered frame rates to exercise the real render targets through all four quality tiers.
 
-The default renderer adapts detail, shading and finally resolution to frame time. For a slower device, try `?performance` to start with less expensive effects and a 1440-pixel limit on the longer side for desktop. Phones start at up to 1180 pixels on the longer side by default and about 1015 pixels with `?performance`. Both settings keep HDR lighting. Use `?compact` to force simpler lighting, smaller reflections, fewer rain particles and shorter detail distances. Use `?scale=1` for one render pixel per CSS pixel and fixed quality, or `?view=table` to start at a named camera. See [the camera list](src/walk.js) for all names.
+The default renderer adapts detail, shading and finally resolution to frame time. For a slower device, try `?performance` to start with less expensive effects and a 1440-pixel limit on the longer side for desktop. Phones start at up to 1180 pixels on the longer side by default and about 1015 pixels with `?performance`. Both settings keep HDR lighting. Use `?compact` to force simpler lighting, smaller reflections, fewer rain particles and shorter detail distances. Use `?scale=1` for one render pixel per CSS pixel and fixed quality, or `?view=table` to start at a named camera. See [the camera list](engine/src/world/layout.blood) for all names.
 
 ## Scope and performance
 
 The walk covers about 66 metres of market street, the entrance forecourt and two cross streets. Its layout, adjacent temple, shops and menus are a compressed artistic interpretation. Prices are illustrative. This version leaves the market unoccupied. Rain, cooking, steam, fans and footsteps continue, with no character models or voice tracks. Some small ingredients repeat, and reflective surfaces can lose detail near the edge of the frame.
 
-The desktop renderer combines a precomputed two-bounce lighting volume with live local shadows, glossy screen-space reflections, a moving local reflection probe and a mirrored street view. It also uses temporal antialiasing, exposure and focus adaptation. The walkthrough was captured in Chromium at 1440 × 900 and encoded at 30 fps. Performance varies with the GPU, driver and resolution. Software rendering can be too slow for walking even in compact mode.
+The entire engine—procedural world generation, 24-layer PBR material synthesis, SIMD128 two-bounce SH-L1 global illumination, frustum and clustered instance culling, 11-pass WebGL 2 render graph scheduling, walking/collision/shelter physics, adaptive quality, and stereo `AudioWorklet` DSP synthesis—is written in Pure Blood (`engine/`) and compiled to a zero-import `wasm32-unknown-unknown` binary paired with an ~8 KiB gzip WebGL 2 command interpreter. The desktop pipeline combines 2048² 16-slot PCSS local shadows, texel-centered GTAO + 9 cm contact shadows, universal dual-lobe wet PBR clearcoat, continuous feathered VNDF wet pavement reflections, a moving local cubemap probe with smooth crossfading, volumetric air scattering and cooking steam, Halton TAA, 6-mip Karis bloom with warm halation, and AgX Rec.2020 tone mapping. Performance varies with the GPU, driver and resolution. Software rendering can be too slow for walking even in compact mode.
 
 ## Credits
 

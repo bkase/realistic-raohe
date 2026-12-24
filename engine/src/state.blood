@@ -1,0 +1,299 @@
+namespace raohe
+
+pub const QUERY_SUMMARY: u32 = 0
+pub const QUERY_SCENE: u32 = 1
+pub const QUERY_VIEWS: u32 = 2
+priv const GROUND_IMAGES: u32 = 1
+priv const GUARDIAN_DATA: u32 = 2
+priv const BUILD_WORDS: u64 = 10 * 1024 * 1024
+priv const TICK_WORDS: u64 = 5 * 1024 * 1024
+
+// The host owns the packet slab. Reuse the draw and pass scratch across
+// eyes, shadow tiles and frames. No views into a host slab survive a call.
+pub struct EngineState {
+    pub flags: u32
+    pub seed: u32
+    pub sequence: u32 = 0
+    pub ready: bool = false
+    pub now_ms: f64 = 0.0
+    pub stalls: Vec<raohe.world.Stall>
+    pub stage: u32 = 0
+    pub cursor: u64 = 0
+    pub options: raohe.sim.QualityOptions
+    pub small: bool
+    pub synth: Option<raohe.art.Synth> = .None
+    pub scene: raohe.geometry.SceneBuilder
+    pub ids: raohe.geometry.PrototypeIds
+    pub lions: Option<raohe.world.GuardianMeshes> = .None
+    pub batches: raohe.geometry.Batches
+    pub ranges: Vec<raohe.geometry.DrawRange>
+    pub visible: Vec<InstanceCount>
+    pub lion_visible: [bool; 2] = [false; 2]
+    pub fans: Vec<raohe.stalls.AnimPart>
+    pub weather: raohe.sim.WeatherState
+    pub shadows: raohe.lighting.ShadowAtlas
+    pub mirror: raohe.lighting.PlanarMirror
+    pub probe: raohe.lighting.CubeProbe
+    pub walk: raohe.sim.WalkState
+    pub quality: raohe.sim.QualityState
+    pub meter: raohe.sim.FrameMeter
+    pub frame: FrameUbo
+    pub pass: [f32; 64] = [0.0; 64]
+    pub frame_id: u32 = 0
+    pub time: f32 = 0.0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub history: bool = false
+    pub bounce: bool = false
+    pub budget_clock: f64 = 0.0
+}
+
+pub fn EngineState.new(flags: u32, seed: u32) -> EngineState {
+    let options = raohe.sim.QualityOptions { mobile: flags & 1 != 0, performance: flags & 2 != 0, compact: flags & 4 != 0 }
+    let small = options.mobile || options.compact
+    let scene = raohe.geometry.SceneBuilder.new()
+    scene.reduced = small
+    let ids = raohe.geometry.register_prototypes(mut scene)
+    EngineState {
+        flags, seed, stalls: [], options, small, scene, ids,
+        batches: raohe.geometry.Batches.new(), ranges: [], visible: [], fans: [],
+        weather: raohe.sim.WeatherState.new(options, [], [], 0),
+        shadows: raohe.lighting.ShadowAtlas.new(small, [], []),
+        mirror: raohe.lighting.PlanarMirror.new(), probe: raohe.lighting.CubeProbe.new(),
+        walk: raohe.sim.WalkState.new(), quality: raohe.sim.QualityState.new(options), meter: raohe.sim.FrameMeter.new(), frame: FrameUbo.new()
+    }
+}
+
+priv fn next_packet(state: EngineState, slots: u32 = 0) -> CommandWriter {
+    CommandWriter.new(state.sequence.wrapping_add(1), state.flags, slots)
+}
+
+priv fn publish(mut state: EngineState, writer: CommandWriter, mut out: [u32], status: u32) -> u32 {
+    let result = writer.finish(mut out, status)
+    if result != STATUS_OVERFLOW { state.sequence = state.sequence.wrapping_add(1) }
+    result
+}
+
+priv fn overflow(state: EngineState, mut out: [u32], words: u64) -> u32 {
+    let _ = PacketHeader { sequence: state.sequence + 1, flags: state.flags, status: STATUS_OVERFLOW,
+                           required_capacity: (words * 4).to_u32() }.write(mut out)
+    STATUS_OVERFLOW
+}
+
+// Static geometry can exceed the packet slab. Stream both buffers in
+// contiguous chunks and release their CPU storage before baking GI.
+priv fn static_upload(mut state: EngineState, mut w: CommandWriter, mut out: [u32]) -> bool {
+    let start = state.cursor
+    let vertex = state.stage == 33
+    let total = if vertex { state.batches.vbo.len() } else { state.batches.ebo.len() * 4 }
+    let end = std.num.min(start + 16 * 1024 * 1024, total)
+    let at = if vertex {
+        w.write_bytes(mut out, state.batches.vbo.view_of()[start..end])
+    } else {
+        w.write_words(mut out, state.batches.ebo[start / 4..end / 4])
+    }
+    w.cmd(mut out, CMD_UPLOAD_BUFFER, STATIC * 3 + (if vertex { 0u32 } else { 1u32 }), at,
+          (end - start).to_u32(), start.to_u32())
+    if end < total {
+        state.cursor = end
+        return false
+    }
+    state.cursor = 0
+    if vertex { state.batches.vbo = std.bytes.Bytes.new() } else { state.batches.ebo = [] }
+    true
+}
+
+priv fn build_stage(mut s: EngineState, input: [u32], mut w: CommandWriter, mut out: [u32]) -> u32 {
+    let stage = s.stage
+    if stage == 0 {
+        s.stalls = raohe.world.layout()
+        s.options.scale = std.f32.from_bits(input[0])
+        s.quality = raohe.sim.QualityState.new(s.options)
+        programs(mut w, mut out)
+        let size = if s.small { raohe.art.SIZE_MOBILE } else { raohe.art.SIZE_DESKTOP }
+        s.synth = .Some(raohe.art.Synth.new(size))
+        surface_arrays(mut w, mut out, size.to_u32(), s.small)
+    } else if stage == 1 || stage == 30 {
+        w.request(if stage == 1 { GROUND_IMAGES } else { GUARDIAN_DATA })
+        return STATUS_NEED_ASSET
+    } else if stage <= 24 {
+        let .Some(synth) = std.mem.take(mut s.synth) else { return STATUS_ERROR }
+        synth.render(stage - 1)
+        upload_layer(mut w, mut out, synth, stage - 1)
+        if stage < 24 { s.synth = .Some(move synth) }
+    } else if stage == 25 {
+        raohe.world.build_architecture(mut s.scene, s.ids, s.seed)
+    } else if stage == 26 {
+        raohe.world.build_temple(mut s.scene, s.ids, s.seed)
+    } else if stage == 27 {
+        raohe.stalls.build_stalls(mut s.scene, s.ids, s.stalls)
+    } else if stage == 28 {
+        raohe.world.build_street_furniture(mut s.scene, s.ids, s.seed)
+    } else if stage == 29 {
+        raohe.stalls.build_rain_sheets(mut s.scene, s.ids, s.stalls)
+        raohe.stalls.build_dining(mut s.scene, s.ids, raohe.world.dining())
+    } else if stage == 31 {
+        materials(mut w, mut out, mut s.scene, s.small)
+    } else if stage == 32 {
+        s.batches = raohe.geometry.compile_batches(mut s.scene)
+        s.ranges = Vec.with_capacity(s.batches.len())
+        buffer(mut w, mut out, STATIC * 3, s.batches.vbo.len().to_u32(), 0)
+        buffer(mut w, mut out, STATIC * 3 + 1, s.batches.ebo.len().to_u32() * 4, 0)
+        w.cmd(mut out, CMD_CREATE_VAO, STATIC, STATIC * 3, STATIC * 3 + 1)
+    } else if stage <= 34 {
+        if !static_upload(mut s, mut w, mut out) { return STATUS_MORE }
+    } else if stage == 35 {
+        s.visible = Vec.filled(s.scene.prototypes.len() * 2, InstanceCount {})
+        s.fans = raohe.stalls.fan_parts(s.scene)
+        s.weather = raohe.sim.WeatherState.new(s.options, s.scene.roofs, s.scene.heat_sources, s.stalls.len())
+        props(mut w, mut out, s.scene, s.weather, s.ids)
+    } else if stage == 36 {
+        s.bounce = lighting(mut w, mut out, s.scene, s.small)
+    } else {
+        s.shadows = raohe.lighting.ShadowAtlas.new(s.small, s.scene.lamps, s.scene.fixtures)
+        light_maps(mut w, mut out, s.scene, s.shadows, s.small)
+        fixed_targets(mut w, mut out, s.small)
+        s.ready = true
+        return STATUS_READY
+    }
+    s.stage += 1
+    STATUS_MORE
+}
+
+/// Empty build input requests the original headless layout / summary ABI.
+/// Browser builds pass the scale override (float, zero for automatic).
+pub fn EngineState.build(mut state: EngineState, input: [u32], mut out: [u32]) -> u32 {
+    if out.len() < HEADER_WORDS { return STATUS_OVERFLOW }
+    let writer = next_packet(state, 1024)
+    if !state.ready && state.stage == 0 && input.is_empty() {
+        state.stalls = raohe.world.layout()
+        state.ready = true
+    }
+    if state.ready { return publish(mut state, writer, mut out, STATUS_READY) }
+    if out.len() < BUILD_WORDS { return overflow(state, mut out, BUILD_WORDS) }
+    let status = build_stage(mut state, input, mut writer, mut out)
+    writer.metrics(mut out, [state.stage, 38])
+    publish(mut state, writer, mut out, status)
+}
+
+pub fn EngineState.asset(mut state: EngineState, id: u32, bytes: [u8], mut out: [u32]) -> u32 {
+    let w = next_packet(state, 128)
+    if !((id == GROUND_IMAGES && state.stage == 1) || (id == GUARDIAN_DATA && state.stage == 30)) {
+        return publish(mut state, w, mut out, STATUS_ERROR)
+    }
+    if out.len() < BUILD_WORDS { return overflow(state, mut out, BUILD_WORDS) }
+    if id == GROUND_IMAGES {
+        let .Some(synth) = std.mem.take(mut state.synth) else { return publish(mut state, w, mut out, STATUS_ERROR) }
+        if bytes.len() != synth.size * synth.size * 8 {
+            state.synth = .Some(move synth)
+            return publish(mut state, w, mut out, STATUS_ERROR)
+        }
+        asphalt(mut synth, bytes)
+        upload_layer(mut w, mut out, synth, 0)
+        state.synth = .Some(move synth)
+    } else {
+        let mats = raohe.world.GuardianMaterials.register(mut state.scene)
+        let result = try raohe.world.parse_guardians_bin(bytes, mats)
+        let .Some(g) = result.ok() else { return publish(mut state, w, mut out, STATUS_ERROR) }
+        guardians(mut w, mut out, g)
+        state.lions = .Some(move g)
+    }
+    state.stage += 1
+    publish(mut state, w, mut out, STATUS_MORE)
+}
+
+priv fn simulate(mut s: EngineState, now: f64, input: [u32]) -> f32 {
+    let raw = if s.frame_id == 0 { 0.0 } else { now - s.now_ms }
+    s.now_ms = now
+    if input.len() > 19 && input[19] != 0 { s.meter = raohe.sim.FrameMeter.new() }
+    let _ = s.meter.record_sample(now, raw)
+    // A profiler may replay measured frame intervals through the same
+    // controller, leaving the camera and weather clock on real RAF time.
+    if input.len() > 21 && input[21] != 0 {
+        let ms = std.f32.from_bits(input[20]).to_f64()
+        for i in 0..std.num.min(input[21], 1000).to_u64() {
+            s.budget_clock += ms
+            if s.quality.record_sample(s.budget_clock, ms) { break }
+        }
+    } else {
+        s.budget_clock += raw.max(0.0)
+        let _ = s.quality.record_sample(s.budget_clock, raw)
+    }
+    let dt = (raw * 0.001).to_f32().clamp(0.0, if s.options.compact { 0.23 } else { 0.09 })
+    s.time += dt
+    s.walk.update(raohe.sim.InputSnapshot.decode(input), s.time, dt, s.scene.blocks, s.scene.roofs)
+    s.weather.animate(s.time)
+    raohe.stalls.animate_fans(mut s.scene, s.fans, s.time)
+    dt
+}
+
+pub fn EngineState.tick(mut state: EngineState, now_ms: f64, input: [u32], mut out: [u32]) -> u32 {
+    if out.len() < HEADER_WORDS { return STATUS_OVERFLOW }
+    let writer = next_packet(state, 2048)
+    if !state.ready { return publish(mut state, writer, mut out, STATUS_MORE) }
+    if !now_ms.is_finite() { return publish(mut state, writer, mut out, STATUS_ERROR) }
+    if state.stage != 0 && out.len() < TICK_WORDS { return overflow(state, mut out, TICK_WORDS) }
+    let dt = simulate(mut state, now_ms, input)
+    if state.stage != 0 {
+        render_frame(mut state, dt, mut writer, mut out)
+        let controls = [0.0f32; 16]
+        raohe.audio.compute_audio_controls(state.walk, state.stalls, state.scene.heat_sources, state.time, false, mut controls)
+        writer.audio(mut out, controls)
+        frame_metrics(state, mut writer, mut out)
+    }
+    state.frame_id = state.frame_id.wrapping_add(1)
+    publish(mut state, writer, mut out, STATUS_OK)
+}
+
+priv fn bit(value: bool) -> u32 { if value { 1 } else { 0 } }
+
+priv fn frame_metrics(s: EngineState, mut w: CommandWriter, mut out: [u32]) {
+    let values = [0u32; 45]
+    let eye = raohe.core.v3(s.walk.x, s.walk.y, s.walk.z)
+    let data = [s.width, s.height, s.walk.x.to_bits(), s.walk.y.to_bits(), s.walk.z.to_bits(),
+                s.walk.yaw.to_bits(), s.walk.pitch.to_bits(), s.walk.fov.to_bits(), bit(s.walk.sheltered),
+                bit(s.walk.under_parasol), s.walk.step_count.to_u32(), bit(s.history), bit(s.probe.ready),
+                s.probe.shop_fade.to_bits(), s.quality.tier, s.quality.scale.to_bits(), s.quality.samples,
+                s.meter.fps, s.meter.p95.to_bits(), s.meter.slow, s.frame_id, s.time.to_bits()]
+    for i in 0..data.len() { values[i] = data[i] }
+    if s.lions is .Some(g) {
+        for i in 0..2 { values[22 + i] = g.choose(i, eye).triangles }
+    }
+    for i in 0..16 { values[24 + i] = s.shadows.slots[i].lamp_id }
+    if s.walk.step_count > 0 {
+        let foot = s.walk.footsteps[(s.walk.step_count - 1) % 5]
+        values[40] = foot.x.to_bits()
+        values[41] = foot.y.to_bits()
+        values[42] = foot.z.to_bits()
+    }
+    values[43] = s.probe.center.x.to_bits()
+    values[44] = s.probe.center.z.to_bits()
+    w.metrics(mut out, values)
+}
+
+pub fn EngineState.query(mut state: EngineState, kind: u32, mut out: [u32]) -> u32 {
+    let w = next_packet(state)
+    if kind == QUERY_SUMMARY {
+        w.metrics(mut out, [bit(state.ready), state.stalls.len().to_u32(), state.seed, state.now_ms.to_f32().to_bits()])
+    } else if kind == QUERY_SCENE {
+        let menus: u32 = 0
+        for st in state.stalls { menus |= 1u32 << st.menu }
+        let count: u32 = 0
+        for n in state.batches.index_count { count += n / 3 }
+        w.metrics(mut out, [state.stalls.len().to_u32(), menus, state.scene.lamps.len().to_u32(),
+            state.scene.fixtures.len().to_u32(), bit(state.bounce), state.batches.len().to_u32(),
+            count, state.shadows.tile_size * 4, state.scene.sign_jobs.len().to_u32(), state.fans.len().to_u32(),
+            state.scene.heat_sources.len().to_u32(), bit(!state.small)])
+    } else if kind == QUERY_VIEWS {
+        let views = raohe.world.views()
+        let data = [0u32; 88]
+        for i in 0..11 {
+            let at = w.write_bytes(mut out, std.bytes.of_str(views[i].name))
+            let row = [at, views[i].name.len().to_u32(), views[i].x.to_bits(), views[i].y.to_bits(), views[i].z.to_bits(),
+                       views[i].yaw.to_bits(), views[i].pitch.to_bits(), views[i].fov.to_bits()]
+            for j in 0..8 { data[i * 8 + j] = row[j] }
+        }
+        w.metrics(mut out, data)
+    } else { return publish(mut state, w, mut out, STATUS_ERROR) }
+    publish(mut state, w, mut out, STATUS_OK)
+}

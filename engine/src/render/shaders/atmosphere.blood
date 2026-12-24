@@ -1,0 +1,180 @@
+// Humid air, night sky and the probe's GGX prefilter.
+//
+// Air        half-res RGBA16F (quarter on phones, any size works):
+//            rgb = in-scattered light, a = transmittance.
+//            uPass[0] = (lamp count, scattering, extinction, mist gain); zeros
+//            pick the defaults. uPass[1..6] hold up to 24 light-table rows.
+// Air apply  full-res over the scene with (ONE, SRC_ALPHA, ZERO, ONE), right
+//            after Air: it reads the same uPass[0].
+// Sky        fullscreen triangle at depth 1, LEQUAL, after the opaque pass.
+// Prefilter  three consecutive cube faces per draw, two draws per mip.
+//            uPass[0] = (face, roughness = mip / (levels - 3), samples, 0).
+// Crossfade  the same program with uPass[0].w = 1 + the mip to read. It draws
+//            one prefiltered cube over another, (ONE, ONE_MINUS_SRC_ALPHA),
+//            with weight uPass[0].z. uPass[1].xyz is the centre of the source
+//            and uPass[2].xyz that of the target: each texel looks for what
+//            the target's own centre would see in the source's room.
+namespace raohe.shaders
+
+priv const AIR_FS: str = r#"
+in vec2 vUv;
+uniform sampler2D uHalfZ;
+uniform sampler2D uLightTable;
+layout(location=0) out vec4 oAir;
+// Closed-form single scatter of a point lamp over the segment [0,T]:
+// the integral of 1/(h^2+(s-b)^2). No marching, no banding.
+vec3 airlight(vec3 ro,vec3 rd,float T,vec4 lamp,vec3 I,float cone,float srcR,float ext){
+  vec3 q=lamp.xyz-ro;float b=dot(q,rd),h=sqrt(max(dot(q,q)-b*b,max(srcR*srcR,3e-3)));if(h>lamp.w)return vec3(0.);
+  float a=(atan((T-b)/h)+atan(b/h))/h,sc=clamp(b,0.,T);vec3 c=ro+rd*sc-lamp.xyz;
+  // The closest point decides whether the ray crosses the lit cone below a shade.
+  float k=mix(1.,smoothstep(.30,.72,-c.y/max(length(c),.02)),cone);
+  // Mist: a broad forward lobe. Falling drops: a tight aureole on top.
+  float mu=dot(normalize(q),rd),g=.72,mist=(1.-g*g)/pow(1.+g*g-2.*g*mu,1.5)*.22+.38,g2=.93,drops=(1.-g2*g2)/pow(1.+g2*g2-2.*g2*mu,1.5)*.030;
+  // A lamp behind a roof or a cart cannot flare into the lens.
+  float visible=1.-smoothstep(.06,.5,b-T);
+  return I*a*k*(mist*.55+visible*(mist*.45+drops*uParams.w))*smoothstep(lamp.w,lamp.w*.15,h)*exp(-ext*max(sc,0.));}
+void main(){
+  float z=texelFetch(uHalfZ,ivec2(vUv*vec2(textureSize(uHalfZ,0))),0).r;vec3 v=viewFromUv(vUv,1.);float l=length(v);
+  vec3 ro=eyePos(),rd=worldDir(v/l);float T=min(z*l,60.);
+  vec4 k=uPass[0];float sig=k.y>0.?k.y:.0015,ext=k.z>0.?k.z:.015,mist=k.w>0.?k.w:1.;int n=int(k.x+.5);
+  vec3 s=vec3(0.);
+  for(int i=0;i<24;i++){if(i>=n)break;int id=int(uPass[1+(i>>2)][i&3]+.5);if(id==0)continue;
+    vec4 a=texelFetch(uLightTable,ivec2(0,id),0),b=texelFetch(uLightTable,ivec2(1,id),0),c=texelFetch(uLightTable,ivec2(2,id),0);float cone=texelFetch(uLightTable,ivec2(3,id),0).x;
+    s+=airlight(ro,rd,T,a,b.rgb,cone,c.w+.4*length(c.xyz),ext);}
+  // Everything further off, and the bounce, from the volume.
+  float j=ignT(gl_FragCoord.xy);vec3 amb=vec3(0.);
+  for(int i=0;i<3;i++){float d=(float(i)+j)/3.*min(T,34.);vec3 u=gridUvw(ro+rd*d);if(any(greaterThan(abs(u-.5),vec3(.5))))continue;
+    amb+=shBacklight(textureLod(uGiShR,u,0.),textureLod(uGiShG,u,0.),textureLod(uGiShB,u,0.),-rd)*exp(-ext*d)*(min(T,34.)/3.);}
+  float drift=.72+.56*vn3((ro+rd*min(T,7.))*vec3(.35,.5,.35)+vec3(uTime*.12,-uTime*.05,0.));
+  float tr=exp(-ext*T);
+  oAir=vec4((s*sig*drift+amb*sig*.55)*mist+vec3(.026,.023,.033)*(1.-tr),tr);
+}
+"#
+
+priv const AIR_APPLY_FS: str = r#"
+in vec2 vUv;
+uniform sampler2D uSceneDepth;
+uniform sampler2D uHalfZ;
+uniform sampler2D uAirTex;
+layout(location=0) out vec4 oColor;
+void main(){
+  float z=linearZ(texelFetch(uSceneDepth,ivec2(gl_FragCoord.xy),0).r);ivec2 m=textureSize(uAirTex,0);vec2 hs=vec2(textureSize(uHalfZ,0))/vec2(m);
+  vec2 q=vUv*vec2(m)-.5;ivec2 b=ivec2(floor(q))-1;vec3 s=vec3(0.);float W=0.;
+  // A pole thinner than an air texel has no sample of its own. The wide
+  // footprint finds one a little further along it.
+  for(int i=0;i<16;i++){ivec2 o=b+ivec2(i&3,i>>2),p=clamp(o,ivec2(0),m-1);vec2 e=vec2(o)-q;vec4 a=texelFetch(uAirTex,p,0);
+    float d=texelFetch(uHalfZ,ivec2((vec2(p)+.5)*hs),0).r,w=exp(-dot(e,e)*1.1-abs(d-z)/(.04+.05*z));s+=a.rgb*w;W+=w;}
+  // Nothing at this depth at all: fall back to the plain blur.
+  if(W<1e-3){s=vec3(0.);W=0.;for(int i=0;i<4;i++){s+=texelFetch(uAirTex,clamp(b+1+ivec2(i&1,i>>1),ivec2(0),m-1),0).rgb;W+=1.;}}
+  // How much the air dims the scene only needs this pixel's own depth.
+  vec4 k=uPass[0];float T=min(length(viewFromUv(vUv,z)),60.);
+  oColor=vec4(s/W,exp(-(k.z>0.?k.z:.015)*T));
+}
+"#
+
+priv const SKY_VS: str = r#"
+out vec2 vUv;
+void main(){vUv=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(vUv*2.-1.,1.,1.);}
+"#
+
+priv const SKY_FS: str = r#"
+in vec2 vUv;
+layout(location=0) out vec4 oColor;
+float fbm(vec2 p){float s=0.,a=.5;for(int i=0;i<5;i++){s+=a*vn(p).x;p=mat2(.8,.6,-.6,.8)*p*2.03+7.1;a*=.5;}return s;}
+// One row of apartment blocks. x = coverage, yzw = lit windows.
+vec4 blocks(float az,float el,float n,float top,float seed){
+  float c=az*n,id=floor(c),r=h11(id+seed),x=fract(c),h=top*(.32+.68*r*r),w=.5-.10*h11(id*2.3+seed);
+  float roof=h+step(abs(x-.5-.2*(r-.5)),.12)*top*.07;float body=step(abs(x-.5),w)*step(el,roof);if(body<.5)return vec4(0.);
+  vec2 g=vec2(x*floor(5.+6.*r),el*(420.+160.*r)),e=fract(g);float k=h21(floor(g)+id*7.+seed),on=step(.80,k)*step(.22,e.x)*step(e.x,.78)*step(.3,e.y)*step(el,h*.95);
+  vec3 tint=mix(vec3(1.,.66,.32),vec3(.72,.86,1.),step(.93,k));return vec4(1.,tint*on*(.35+.65*fract(k*71.)));}
+// Taipei 101: eight flared tiers and a spire, half lost in cloud.
+vec2 tower(float x,float el){float y=el/.150;if(y<0.||y>1.28)return vec2(0.);
+  float w=y<.24?mix(.019,.0135,y/.24):y<.86?.0128+.0042*fract((y-.24)/.0775):y<1.?.0062:.0012;float a=smoothstep(w+.0009,w-.0009,abs(x));
+  float seam=y>.24&&y<.86?smoothstep(.86,1.,fract((y-.24)/.0775)):0.;return vec2(a,a*(seam*.9+.10+step(.86,y)*.8));}
+void main(){
+  vec3 d=normalize(worldDir(viewFromUv(vUv,1.)));float el=asin(clamp(d.y,-1.,1.)),az=atan(d.x,-d.z)/(2.*PI)+.5,t=uTime;
+  // City light pools near the horizon, strongest towards Xinyi in the south.
+  float south=.5+.5*dot(normalize(d.xz+1e-5),normalize(vec2(-.55,.84))),haze=exp(-max(el,0.)*5.5);
+  vec3 glow=mix(vec3(.040,.030,.034),vec3(.088,.052,.031),south)*(.35+.65*south)*haze;
+  vec3 c=mix(vec3(.018,.031,.078),vec3(.0035,.008,.036),smoothstep(0.,.85,d.y))*.42+glow;
+  if(d.y>.015){vec2 q=d.xz/(d.y+.13)*.62+vec2(t*.0071,-t*.0032);float f=fbm(q),b=MAIN_PASS?fbm(q*2.1+f*1.3+t*.004):f,m=smoothstep(.36,.74,f*.72+b*.34);
+    vec3 under=mix(vec3(.020,.023,.050),vec3(.088,.054,.044),haze*.7+south*.20)*(.45+.75*b);c=mix(c,under,m*.86*smoothstep(.0,.16,d.y));}
+  if(el<.24&&d.y>-.02){
+    vec3 fog=glow*1.05+vec3(.010,.012,.020);
+    vec4 far=blocks(az,el,150.,.052,3.),near=blocks(az+.003,el,84.,.074,19.);
+    c=mix(c,fog*.72+far.yzw*.028,far.x*.86);
+    float ta=(az-.5-.375)*2.*PI;ta-=2.*PI*floor(ta/(2.*PI)+.5);vec2 tw=tower(ta,el-.004);float lost=smoothstep(.17,.09,el);
+    c=mix(c,fog*.62+mix(vec3(.10,.17,.09),vec3(.20,.14,.05),smoothstep(.1,.15,el))*tw.y*lost,tw.x*mix(.25,.85,lost));
+    c=mix(c,fog*.40+near.yzw*.060,near.x*.94);
+    float blink=step(.5,fract(t*.55))*smoothstep(.0022,.0004,length(vec2(ta,el-.196)));c+=vec3(.9,.05,.03)*blink;}
+  oColor=vec4(max(c,0.)*(MAIN_PASS?1.:1.25),400.);
+}
+"#
+
+priv const PREFILTER_FS: str = r#"
+in vec2 vUv;
+uniform samplerCube uSrcCube;
+layout(location=0) out vec4 oFirst;
+layout(location=1) out vec4 oSecond;
+layout(location=2) out vec4 oThird;
+vec4 filterFace(int face){
+  vec2 q=vUv*2.-1.;float rough=uPass[0].y,a=max(rough*rough,1e-4);
+  vec3 N=normalize(face==0?vec3(1.,-q.y,-q.x):face==1?vec3(-1.,-q.y,q.x):face==2?vec3(q.x,1.,q.y):face==3?vec3(q.x,-1.,-q.y):face==4?vec3(q.x,-q.y,1.):vec3(-q.x,-q.y,-1.));
+  if(uPass[0].w>.5)return vec4(min(textureLod(uSrcCube,probeRay(uPass[1].xyz,uPass[2].xyz,N),uPass[0].w-1.).rgb,vec3(64.)),1.)*uPass[0].z;
+  if(rough<.01)return vec4(min(textureLod(uSrcCube,N,0.).rgb,vec3(64.)),1.);
+  vec3 T=normalize(cross(abs(N.y)<.99?vec3(0,1,0):vec3(1,0,0),N)),B=cross(N,T),s=vec3(0.);float W=0.,size=float(textureSize(uSrcCube,0).x),texel=4.*PI/(6.*size*size);
+  int n=uPass[0].z>0.?int(uPass[0].z+.5):48;float rot=ign(gl_FragCoord.xy);
+  for(int i=0;i<n;i++){vec2 u=vec2((float(i)+.5)/float(n),fract(float(i)*.61803399+rot));
+    float ct=sqrt((1.-u.x)/(1.+(a*a-1.)*u.x)),st=sqrt(max(1.-ct*ct,0.)),f=2.*PI*u.y;vec3 H=T*st*cos(f)+B*st*sin(f)+N*ct,L=2.*ct*H-N;float nl=dot(N,L);
+    if(nl<=0.)continue;
+    // Read a mip as wide as this sample's share of the lobe.
+    float D=D_ggx(ct,a*a),pdf=D*.25,lod=max(.5*log2(1./(float(n)*pdf+1e-4)/texel)+.75,0.);vec3 c=min(textureLod(uSrcCube,L,lod).rgb,vec3(64.));
+    float w=nl/(1.+.04*peak(c));s+=c*w;W+=w;}
+  return vec4(s/max(W,1e-4),1.);
+}
+void main(){
+  int face=int(uPass[0].x+.5);
+  oFirst=filterFace(face);oSecond=filterFace(face+1);oThird=filterFace(face+2);
+}
+"#
+
+/// Humid air at reduced size: closed-form scattering from up to 24 lamps.
+pub fn air_fs() -> str {
+    let s = begin()
+    s.push(GLSL_PASS_UBO)
+    s.push(GLSL_GI)
+    s.push(AIR_FS)
+    s
+}
+
+/// Depth-aware upsample of the air onto the scene.
+pub fn air_apply_fs() -> str {
+    let s = begin()
+    s.push(GLSL_PASS_UBO)
+    s.push(AIR_APPLY_FS)
+    s
+}
+
+/// Sky triangle on the far plane.
+pub fn sky_vs() -> str {
+    let s: str = GLSL_HEADER.clone()
+    s.push(SKY_VS)
+    s
+}
+
+/// Rain clouds lit from below, with the Taipei skyline on the horizon.
+pub fn sky_fs() -> str {
+    let s = begin()
+    s.push(SKY_FS)
+    s
+}
+
+/// GGX prefilter for three faces at one mip of the environment probe.
+pub fn prefilter_fs() -> str {
+    let s = begin()
+    s.push(GLSL_PASS_UBO)
+    s.push(GLSL_BRDF)
+    s.push(GLSL_PROBE_BOX)
+    s.push(PREFILTER_FS)
+    s
+}

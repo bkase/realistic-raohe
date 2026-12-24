@@ -1,145 +1,269 @@
-import * as T from 'three'
-import { layout } from './layout.js'
-import { rainSheets } from './sheets.js'
-import { streetFurniture } from './service.js'
-import { buildArchitecture } from './architecture.js'
-import { buildStalls } from './stalls.js'
-import { frameBudget, frameMeter } from './performance.js'
-import { batch } from './batch.js'
-import { lightField, illuminate, addSky, captureMarket, compactMaterials, turbulence } from './light.js'
-import { protections, loadPavement, pavement } from './pavement.js'
-import { weather } from './weather.js'
-import { optics } from './optics.js'
-import { shadowCache } from './practicals.js'
-import { streetProbe } from './probe.js'
-import { walking, views } from './walk.js'
-import { soundscape } from './audio.js'
+import {loadAssets} from './assets.js'
+import {device} from './webgl.js'
+import {mixer,processorURL} from './worklet.js'
 
-const loading=document.getElementById('loading'), progress=loading.querySelector('progress')
-const report=msg=>{(window.diagnostics??=[]).push(String(msg));console.log(msg)}
-const advance=async value=>{progress.value=value;await new Promise(resolve=>setTimeout(resolve,12))}
+const $=id=>document.getElementById(id)
+const view=$('view'), loading=$('loading'), controls=$('controls'), sound=$('sound')
+const params=new URLSearchParams(location.search)
+const coarse=matchMedia('(pointer:coarse)').matches
+const next=()=>new Promise(requestAnimationFrame)
+const words=new Uint32Array(22), input=new Float32Array(words.buffer)
+const controlsPCM=new Float32Array(16)
+const market={frames:0,pose:new Float32Array(6),foot:new Float32Array(3),guardians:new Uint32Array(2),
+  slots:new Uint32Array(16),views:{},audio:'off'}
+
+function audio(module) {
+  let ctx,gain,muted,send,close
+  async function connect() {
+    if (ctx.audioWorklet) {
+      const url=processorURL()
+      try {
+        await ctx.audioWorklet.addModule(url)
+        const node=new AudioWorkletNode(ctx,'market',{numberOfInputs:0,outputChannelCount:[2],processorOptions:module})
+        node.onprocessorerror=()=>{throw Error('Market DSP stopped')}
+        node.connect(gain)
+        send=()=>node.port.postMessage(controlsPCM)
+        close=()=>node.port.postMessage(null)
+        market.audio='worklet'
+        return
+      } catch {
+        // Some file origins cannot load a blob worklet or clone a module.
+      } finally { URL.revokeObjectURL(url) }
+    }
+    const n=4096, dsp=mixer(module,ctx.sampleRate,n)
+    let time=0
+    function queue() {
+      time=Math.max(ctx.currentTime,time)
+      while (time<ctx.currentTime+.18) {
+        const buffer=ctx.createBuffer(2,n,ctx.sampleRate)
+        dsp.mix(buffer.getChannelData(0),buffer.getChannelData(1))
+        const source=ctx.createBufferSource()
+        source.buffer=buffer
+        source.connect(gain)
+        source.start(time)
+        time+=buffer.duration
+      }
+    }
+    send=()=>dsp.set(controlsPCM)
+    send()
+    queue()
+    const timer=setInterval(queue,50)
+    close=()=>{clearInterval(timer);dsp.close()}
+    market.audio='buffer'
+  }
+  function enable(on) {
+    if (!ctx) {
+      ctx=new AudioContext()
+      gain=ctx.createGain()
+      gain.connect(ctx.destination)
+      connect()
+    }
+    if (ctx.state!=='running') ctx.resume()
+    muted=!on
+    controls.dataset.sound=on?'on':'off'
+    sound.setAttribute('aria-pressed',String(on))
+    gain.gain.setTargetAtTime(+on,ctx.currentTime,.012)
+  }
+  sound.onclick=()=>enable(muted!==false)
+  addEventListener('pagehide',event=>{
+    if (!event.persisted && ctx) {close?.();ctx.close()}
+  })
+  return {
+    unlock(){if (!ctx || ctx.state!=='running') enable(!muted)},
+    update(){controlsPCM[7]=+!!muted;send?.()}
+  }
+}
+
+function listen(speaker) {
+  let move,look,sx,sy,lx,ly,help=false,timer
+  const stick=$('stick')
+  function hud() {
+    clearTimeout(timer)
+    $('hint').textContent=help?
+      'WASD or arrows to walk · Drag or Q/E to turn · Wheel to zoom · Shift to hurry · C to crouch · 1–0 views · M sound · F fullscreen':
+      coarse?'Slide left to walk · Drag right to look':'WASD to walk · Drag to look · 1–0 views · H for controls'
+    controls.classList.remove('quiet')
+    if (!help) timer=setTimeout(()=>controls.classList.add('quiet'),5500)
+  }
+  hud()
+  $('help').onclick=()=>{help=!help;hud()}
+  $('full').onclick=()=>document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen?.()
+  const keys=['KeyW','KeyA','KeyS','KeyD','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','KeyQ','KeyE','ShiftLeft','KeyC']
+  const bit=e=>e.code==='ShiftRight'?1024:keys.includes(e.code)?1<<keys.indexOf(e.code):0
+  addEventListener('keydown',e=>{
+    if (e.repeat || e.altKey || e.ctrlKey || e.metaKey) return
+    if (e.code==='KeyM') return sound.click()
+    if (e.code==='KeyH') return $('help').click()
+    if (e.code==='KeyF') return $('full').click()
+    if (e.code==='Escape') {help=false;controls.classList.add('quiet');return}
+    if (/^Digit[0-9]$/.test(e.code)) market.jump((Number(e.code[5])+9)%10)
+    else if (!bit(e)) return
+    e.preventDefault()
+    words[0]|=bit(e)
+    speaker.unlock()
+  })
+  addEventListener('keyup',e=>words[0]&=~bit(e))
+  function release(e) {
+    if (move===e.pointerId) {
+      move=undefined
+      words[12]&=~1
+      input[4]=input[5]=0
+      stick.style.display='none'
+    }
+    if (look===e.pointerId) {look=undefined;words[12]&=~2}
+  }
+  addEventListener('blur',()=>{words[0]=0;release({pointerId:move});release({pointerId:look})})
+  document.addEventListener('visibilitychange',()=>words[19]=1)
+  view.onpointerdown=e=>{
+    speaker.unlock()
+    view.setPointerCapture(e.pointerId)
+    if (e.pointerType==='touch' && e.clientX<innerWidth*.4) {
+      move=e.pointerId
+      words[12]|=1
+      sx=e.clientX;sy=e.clientY
+      stick.style.cssText='display:block;left:'+sx+'px;top:'+sy+'px'
+      stick.firstElementChild.style.transform=''
+    } else {
+      look=e.pointerId
+      if (e.pointerType==='touch') words[12]|=2
+      lx=e.clientX;ly=e.clientY
+    }
+  }
+  view.onpointermove=e=>{
+    if (move===e.pointerId) {
+      const x=e.clientX-sx,y=e.clientY-sy,k=Math.max(1,Math.hypot(x,y)/44)
+      input[4]=x/44;input[5]=y/44
+      stick.firstElementChild.style.transform='translate('+x/k+'px,'+y/k+'px)'
+    } else if (look===e.pointerId) {
+      const i=e.pointerType==='touch'?6:1
+      input[i]+=e.clientX-lx;input[i+1]+=e.clientY-ly
+      lx=e.clientX;ly=e.clientY
+    } else if (!help && e.clientY>innerHeight-90) hud()
+  }
+  view.onpointerup=e=>{speaker.unlock();release(e)}
+  view.onpointercancel=view.onlostpointercapture=release
+  view.onwheel=e=>{input[3]+=e.deltaY*(e.deltaMode===1?16:1)}
+}
 
 async function start() {
-  const params=new URLSearchParams(location.search)
-  const renderer=new T.WebGLRenderer({canvas:document.getElementById('view'),powerPreference:'high-performance',antialias:false})
-  renderer.info.autoReset=false
-  const gl=renderer.getContext()
-  report(gl.getParameter(gl.getExtension('WEBGL_debug_renderer_info')?.UNMASKED_RENDERER_WEBGL??gl.RENDERER))
-  if(!renderer.extensions.has('EXT_color_buffer_float')) throw Error('WebGL 2 with HDR render targets is required')
-  renderer.debug.onShaderError=(gl,program,vs,fs)=>{
-    const error=gl.getProgramInfoLog(program)+'\n'+gl.getShaderInfoLog(vs)+'\n'+gl.getShaderInfoLog(fs)
-    report(error)
-    window.badShader={vertex:gl.getShaderSource(vs),fragment:gl.getShaderSource(fs)}
-    console.error(error)
+  const gl=view.getContext('webgl2',{alpha:false,depth:false,antialias:false,powerPreference:'high-performance'})
+  if (!gl) throw Error('WebGL 2 is required')
+  const gpu=gl.getParameter(gl.getExtension('WEBGL_debug_renderer_info')?.UNMASKED_RENDERER_WEBGL??gl.RENDERER)
+  const mobile=params.has('mobile') || /iPhone|iPad|iPod|Android/.test(navigator.userAgent) ||
+    (navigator.maxTouchPoints>1 && navigator.platform==='MacIntel') || (coarse && Math.min(screen.width,screen.height)<600)
+  const compact=params.has('compact') || /swiftshader|llvmpipe/i.test(gpu)
+  const progress=loading.querySelector('progress')
+  const assets=await loadAssets(mobile||compact)
+  const {module}=assets
+  const e=new WebAssembly.Instance(module).exports
+  e.__wasm_call_ctors()
+  if (e.rm_version()!==1) throw Error('Engine ABI mismatch')
+  const gpuHost=device(gl,e.memory,assets.photos,params.has('debug'))
+  const h=e.rm_open(+mobile+2*params.has('performance')+4*compact,71461)
+  const capacity=40*1024*1024
+  const ptr=e.blood_alloc(2*1024*1024,16)>>>0, out=e.blood_alloc(capacity,16)>>>0
+  if (!ptr || !out || !h) throw Error('Insufficient memory')
+  let u,f,buffer,slab
+  function packet(status) {
+    if (buffer!==e.memory.buffer) {
+      buffer=e.memory.buffer
+      slab=new Uint32Array(buffer,ptr,words.length)
+      u=new Uint32Array(buffer,out,capacity/4)
+      f=new Float32Array(buffer,out,capacity/4)
+    }
+    if (status>=4 || u[0]!==0x52414f48) throw Error('Engine packet '+u[2]+' failed ('+status+', '+u[15]+')')
+    return u[10]/4
   }
-  const scene=new T.Scene(),world=new T.Group(),camera=new T.PerspectiveCamera(64,innerWidth/innerHeight,.045,120)
-  scene.fog=new T.FogExp2(0x1c2838,.027)
-  scene.background=new T.Color(0x1a2235)
-  scene.add(world)
-  camera.layers.enable(1); camera.layers.enable(5)
-  const blocks=[],lamps=[],roofs=[],shadows=[],heatSources=[],ticks=[]
-  const ctx={
-    scene,world,lamps,blocks,roofs,shadows,heatSources,time:{value:0},stalls:layout(),
-    models:[],turbulence:turbulence(),
-    tick:f=>ticks.push(f),block:(x,z,w,d)=>blocks.push({x,z,w,d}),
-    light:(x,y,z,color,power,radius=5,fixture=false)=>lamps.push({x,y,z,color,power,radius,fixture}),
-    shadow:(x,z,w,d,a=.65)=>shadows.push([x,z,w,d,a]),
-    shelter:(x,z,w,d,y,parasol=false)=>roofs.push({x,z,w,d,y,parasol}),
-    heat:(x,y,z,radius=.25,strength=1,kind='steam')=>heatSources.push({x,y,z,radius,strength,kind})
+  new Float32Array(e.memory.buffer,ptr,1)[0]=Number(params.get('scale'))
+  let status=0
+  while (status!==3) {
+    if (status===2) {
+      const a=assets.data[u[14]]
+      new Uint8Array(e.memory.buffer,ptr,a.length).set(a)
+      status=e.rm_asset(h,u[14],ptr,a.length,out,capacity/4)
+    } else status=e.rm_build(h,ptr,1,out,capacity/4)
+    const p=packet(status)
+    gpuHost.run(out)
+    if (p) progress.value=14+82*u[p]/u[p+1]
+    if (status!==2) await next()
   }
-  const software=params.has('compact')||/swiftshader|llvmpipe/i.test(window.diagnostics[0])
-  ctx.compact=software
-  ctx.mobile=params.has('mobile') || /iPhone|iPad|iPod|Android/.test(navigator.userAgent) ||
-    (navigator.maxTouchPoints>1 && navigator.platform==='MacIntel') ||
-    (matchMedia('(pointer:coarse)').matches && Math.min(screen.width,screen.height)<600)
-  const perf=frameBudget(params,software,ctx.mobile)
-  ctx.perf=perf
-  const meter=params.has('stats')?frameMeter(renderer.domElement,ctx):null
-  function resize(){
-    const limit=4096/Math.max(1,innerWidth,innerHeight)
-    const override=Number(params.get('scale'))
-    const ratio=override>0?Math.min(limit,Math.max(.25,override)):Math.min(devicePixelRatio,1.5,perf.maxSize/Math.max(innerWidth,innerHeight))*perf.scale
-    camera.aspect=innerWidth/innerHeight
-    camera.updateProjectionMatrix()
-    lens.resize(innerWidth,innerHeight,ratio)
+  await gpuHost.ready()
+  assets.data=assets.photos=null
+  const query=kind=>packet(e.rm_query(h,kind,out,capacity/4))
+  const p=query(1)
+  const stats=gpuHost.stats
+  Object.assign(stats,{stalls:u[p],menus:u[p+1].toString(2).replaceAll('0','').length,lights:u[p+2],
+    fixtures:u[p+3],bounce:!!u[p+4],batches:u[p+5],count:u[p+6],shadowSize:u[p+7],jobs:u[p+8],
+    fans:u[p+9],heat:u[p+10],probe:!!u[p+11]})
+  const v=query(2), decoder=new TextDecoder()
+  for(let i=v;i<v+88;i+=8) {
+    const name=decoder.decode(new Uint8Array(buffer,out+u[i],u[i+1]))
+    const pose=Array.from(f.subarray(i+2,i+8))
+    if (name==='lions') market.lions=pose
+    else market.views[name]=pose
   }
-  loadPavement(ctx)
-  await Promise.all(['Market','Brush'].map(name=>document.fonts.load('bold 36px '+name)))
-  await advance(18)
-  buildArchitecture(ctx)
-  await advance(34)
-  buildStalls(ctx)
-  streetFurniture(ctx)
-  rainSheets(ctx)
-  for(const s of ctx.stalls)ctx.block(s.x,s.z,s.d,s.w-.09)
-  await advance(51)
-  await Promise.all(ctx.models)
-  ctx.models.length=0
-  ctx.grid=lightField(ctx)
-  await advance(67)
-  const stats=batch(ctx)
-  report(JSON.stringify({...stats,lights:lamps.length,heat:heatSources.length}))
-  addSky(ctx)
-  protections(ctx)
-  if(software)compactMaterials(ctx)
-  else {
-    ctx.updateShadows=shadowCache(ctx,renderer)
-    ctx.updateShadows({position:{x:-2,z:-5.4}})
-    illuminate(ctx)
-    captureMarket(ctx,renderer)
-    if(!ctx.mobile)ctx.updateProbe=streetProbe(ctx,renderer)
-  }
-  const lens=optics(ctx,renderer,camera)
-  resize()
-  // Safari sends several resize events as its toolbars move. Keep the
-  // existing targets during the transition, then size them just once.
-  let resizeTimer
-  addEventListener('resize',()=>{
-    clearTimeout(resizeTimer)
-    resizeTimer=setTimeout(resize,ctx.mobile?130:55)
+  Object.assign(market,{gl,gpu,mobile,compact,stats,
+    jump(pose) {
+      words[12]&=3
+      if (typeof pose==='number') {words[12]|=4;words[8]=pose}
+      else {words[12]|=8;input.set(pose,13)}
+    }
   })
-  const ground=pavement(ctx,lens.mirror.texture)
-  const rain=weather(ctx)
-  const audio=soundscape(ctx)
-  const walk=walking(ctx,camera,audio)
-  if(Object.hasOwn(views,params.get('view')))walk.jump(views[params.get('view')])
-  await advance(82)
-  lens.warmup(ground,rain)
-  await advance(93)
-  const time=ctx.time
-  let clock=performance.now(),frames=0,last=clock
-  const debug={ctx,renderer,camera,views,walk,ground,rain,stats,fps:0,frames:0,perf}
-  function render(now){
-    const rawMs=now-last
-    const elapsed=rawMs/1000
-    const dt=T.MathUtils.clamp(elapsed,.0001,software?.23:.09)
-    last=now
-    time.value+=dt
-    walk.walk(time.value,dt)
-    for(const tick of ticks)tick(time.value,dt,camera)
-    lens.render(dt,ground,rain)
-    debug.frames++
-    frames++
-    const previousScale=perf.scale,previousSamples=perf.samples
-    if(debug.frames>1 && perf.record(now,rawMs)){
-      if(perf.samples!==previousSamples)lens.setSamples(perf.samples)
-      if(perf.scale!==previousScale)resize()
-    }
-    if(meter && debug.frames>1)meter(now,rawMs)
-    if(now-clock>=500){
-      debug.fps=frames*1000/(now-clock)
-      clock=now;frames=0
-    }
-    requestAnimationFrame(render)
+  if (import.meta.env.DEV) {
+    window.market=market
+    market.inspect=gpuHost.inspect
+    market.replay=(ms,n)=>{input[20]=ms;words[21]=n}
   }
-  render(performance.now())
-  if(import.meta.env.DEV) window.market=debug
-  progress.value=100;loading.style.opacity=0
-  setTimeout(()=>loading.remove(),700)
-  walk.hud()
+  const selected=params.get('view')
+  const index=[...Object.keys(market.views),'lions'].indexOf(selected)
+  if (index>=0) market.jump(index)
+  const meter=params.has('stats') && document.body.appendChild(document.createElement('div'))
+  if (meter) meter.id='frame-meter'
+  const speaker=audio(module)
+  listen(speaker)
+  let animation
+  addEventListener('pagehide',event=>{
+    if (!event.persisted) {
+      cancelAnimationFrame(animation)
+      e.rm_close(h)
+      e.blood_free(ptr,2*1024*1024)
+      e.blood_free(out,capacity)
+    }
+  })
+  function frame(now) {
+    words[9]=innerWidth;words[10]=innerHeight;input[11]=devicePixelRatio
+    slab.set(words)
+    const i=packet(e.rm_tick(h,now,ptr,words.length,out,capacity/4))
+    words[12]&=3
+    words[19]=0
+    input[1]=input[2]=input[3]=input[6]=input[7]=0
+    if (view.width!==u[i] || view.height!==u[i+1]) {view.width=u[i];view.height=u[i+1]}
+    gpuHost.run(out)
+    for(let j=0;j<6;j++) market.pose[j]=f[i+2+j]
+    market.sheltered=!!u[i+8];market.parasol=!!u[i+9];market.steps=u[i+10]
+    market.history=!!u[i+11];market.probeReady=!!u[i+12];market.fade=f[i+13]
+    market.tier=u[i+14];market.scale=f[i+15];market.samples=u[i+16]
+    market.fps=u[i+17];market.p95=f[i+18];market.frames=u[i+20]+1;market.time=f[i+21]
+    for(let j=0;j<2;j++) market.guardians[j]=u[i+22+j]
+    for(let j=0;j<16;j++) market.slots[j]=u[i+24+j]
+    for(let j=0;j<3;j++) market.foot[j]=f[i+40+j]
+    market.probeX=f[i+43];market.probeZ=f[i+44]
+    const pcm=u[12]/4
+    for(let j=0;j<16;j++) controlsPCM[j]=f[pcm+j]
+    speaker.update()
+    if (meter && (market.frames%8===1)) meter.textContent=market.fps+' fps  '+market.p95.toFixed(1)+' ms p95\n'+
+      view.width+' × '+view.height+'  '+stats.draws+' draws'
+    if (market.frames===2) {
+      progress.value=100
+      loading.style.opacity=0
+      setTimeout(()=>loading.remove(),490)
+    }
+    animation=requestAnimationFrame(frame)
+  }
+  animation=requestAnimationFrame(frame)
 }
-start().catch(e=>{
-  report(e.stack||e)
-  loading.querySelector('span').textContent=e.message
-  console.error(e)
+
+start().catch(err=>{
+  loading.querySelector('span').textContent=err.message
+  console.error(err)
 })

@@ -1,0 +1,306 @@
+namespace raohe.geometry
+
+test "scene stack, typed buckets and records" {
+    let scene = SceneBuilder.new()
+    scene.push_mat(raohe.core.translate(raohe.core.v3(0.0, 0.0, -21.5)))
+    scene.push_trs(raohe.core.v3(7.0, 0.0, 0.0), raohe.core.Vec3 {}, raohe.core.v3(-1.0, 1.0, 1.0))
+    let (index, surface) = scene.chunk_for(raohe.core.Vec3 {}, 0)
+    assert scene.chunks[index].key.zone_z_bucket == 40000 && surface.normal.mirrored
+    scene.pop_mat()
+    let (next, next_surface) = scene.chunk_for(raohe.core.Vec3 {}, 1)
+    assert next == 1 && !next_surface.normal.mirrored
+    let (same, _) = scene.chunk_for(raohe.core.Vec3 {}, 2)
+    assert same == next
+    scene.pop_mat()
+    assert scene.current_mat().m[14] == 0.0
+    scene.add_lamp(Lamp { x: 0.0, y: 1.0, z: -3.0, color: 0xff8012, power: 2.0, fixture: true })
+    assert scene.fixtures.len() == 1 && scene.fixtures[0].lamp_index == 0
+    scene.sign_jobs.push(SignJob { id: 3, width: 512, height: 128, background: 0 })
+    assert scene.sign_jobs[0].glyphs.is_empty()
+}
+
+priv fn position(chunk: MeshChunk, index: u32) -> raohe.core.Vec3 {
+    let i = index.to_u64() * raohe.core.VERTEX_BYTES
+    raohe.core.v3(std.f32.from_bits(std.bytes.load_u32_le(chunk.vertices, i)),
+                  std.f32.from_bits(std.bytes.load_u32_le(chunk.vertices, i + 4)),
+                  std.f32.from_bits(std.bytes.load_u32_le(chunk.vertices, i + 8)))
+}
+
+priv fn normal_at(chunk: MeshChunk, index: u32) -> raohe.core.Vec3 {
+    let i = index.to_u64() * raohe.core.VERTEX_BYTES + 12
+    let x = std.bytes.load_u16_le(chunk.vertices, i).to_i16().to_f32() / 32767.0
+    let y = std.bytes.load_u16_le(chunk.vertices, i + 2).to_i16().to_f32() / 32767.0
+    let z = 1.0 - x.abs() - y.abs()
+    let t = (-z).max(0.0)
+    raohe.core.normalize(raohe.core.v3(x + (if x >= 0.0 { -t } else { t }), y + (if y >= 0.0 { -t } else { t }), z))
+}
+
+priv fn check_winding(chunk: MeshChunk, center: Option<raohe.core.Vec3>) {
+    assert !chunk.indices.is_empty() && chunk.indices.len() % 3 == 0
+    for i in 0..chunk.indices.len() / 3 {
+        let a = chunk.indices[i * 3]
+        let b = chunk.indices[i * 3 + 1]
+        let c = chunk.indices[i * 3 + 2]
+        let p = position(chunk, a)
+        let q = position(chunk, b)
+        let r = position(chunk, c)
+        let n = raohe.core.cross(q.sub(p), r.sub(p))
+        assert raohe.core.dot(n, normal_at(chunk, a)) > 0.0
+        assert raohe.core.dot(n, normal_at(chunk, b)) > 0.0
+        assert raohe.core.dot(n, normal_at(chunk, c)) > 0.0
+        if center is .Some(origin) { assert raohe.core.dot(n, p.sub(origin)) > 0.0 }
+    }
+}
+
+test "mirrored box reverses winding and has transformed world bounds" {
+    let scene = SceneBuilder.new()
+    let center = raohe.core.v3(4.0, 1.0, -7.0)
+    scene.push_trs(center, raohe.core.Vec3 {}, raohe.core.v3(-2.0, 0.5, 3.0))
+    add_box(mut scene, raohe.core.Vec3 {}, raohe.core.v3(1.0, 2.0, 4.0), 27)
+    assert scene.chunks.len() == 1 && scene.chunks[0].vertex_count() == 24
+    assert scene.chunks[0].indices.len() == 36
+    assert scene.chunks[0].bounds.min.x == 3.0 && scene.chunks[0].bounds.max.z == -1.0
+    assert scene.chunks[0].bounds.min.y == 0.5 && scene.chunks[0].bounds.max.y == 1.5
+    assert std.bytes.load_u16_le(scene.chunks[0].vertices, 20) == 27
+    check_winding(scene.chunks[0], .Some(center))
+}
+
+priv fn same_position(a: raohe.core.Vec3, b: raohe.core.Vec3) -> bool {
+    a.x == b.x && a.y == b.y && a.z == b.z
+}
+
+priv fn next_edge(i: u64) -> u64 { if i % 3 == 2 { i - 2 } else { i + 1 } }
+
+// Flat normals intentionally split indices. Each directed geometric edge
+// must still have exactly one reverse edge with identical packed positions.
+priv fn check_closed(mesh: MeshChunk) {
+    let points = Vec.with_capacity<raohe.core.Vec3>(mesh.indices.len())
+    for index in mesh.indices { points.push(position(mesh, index)) }
+    for i in 0..points.len() {
+        let matches: u64 = 0
+        for j in 0..points.len() {
+            if same_position(points[i], points[next_edge(j)]) && same_position(points[next_edge(i)], points[j]) {
+                matches += 1
+            }
+        }
+        assert matches == 1
+    }
+}
+
+test "chamfer box has six faces, twelve strips and eight watertight corners" {
+    let scene = SceneBuilder.new()
+    let center = raohe.core.v3(1.0, 2.0, 0.0)
+    scene.push_trs(center, raohe.core.v3(0.2, 0.5, 0.7), raohe.core.v3(1.0, -3.0, 0.7))
+    let local = raohe.core.v3(7.125, 1.09, -52.77)
+    let world = raohe.core.mul_point(scene.current_mat(), local)
+    add_chamfer_box(mut scene, local, raohe.core.v3(1.0, 0.04, 0.6), 0.005, 4)
+    assert scene.chunks[0].vertex_count() == 96 && scene.chunks[0].indices.len() == 132
+    check_winding(scene.chunks[0], .Some(world))
+    check_closed(scene.chunks[0])
+}
+
+test "grid shares interior vertices and impostor uses two triangles" {
+    let s = SceneBuilder.new()
+    add_plane_grid(mut s, raohe.core.Vec3 {}, raohe.core.v2(4.0, 2.0), 4, 2, 0)
+    assert s.chunks[0].vertex_count() == 15 && s.chunks[0].indices.len() == 48
+    assert normal_at(s.chunks[0], 6).y == 1.0
+    add_bulb_impostor(mut s, raohe.core.Vec3 {}, 0.5, 1)
+    assert s.chunks[0].vertex_count() == 19 && s.chunks[0].indices.len() == 54
+    check_winding(s.chunks[0], .None)
+}
+
+test "lathe seams, hard rims, cylinder caps, cone and spherical poles have no degenerate triangles" {
+    let s = SceneBuilder.new()
+    let origin = raohe.core.Vec3 {}
+    s.push_mat(raohe.core.scale(raohe.core.v3(-1.5, 2.0, 0.8)))
+    add_cylinder(mut s, origin, 0.5, 2.0, 8, 0)
+    assert s.chunks[0].indices.len() == 96 && s.chunks[0].vertex_count() == 36
+    assert normal_at(s.chunks[0], 1).y == -1.0 && normal_at(s.chunks[0], 9).x == -1.0
+    assert same_position(position(s.chunks[0], 9), position(s.chunks[0], 17))
+    assert std.bytes.load_u16_le(s.chunks[0].vertices, 9 * 24 + 18) == 0
+    assert std.bytes.load_u16_le(s.chunks[0].vertices, 18 * 24 + 18) == 0x3c00
+    check_closed(s.chunks[0])
+    check_winding(s.chunks[0], .Some(origin))
+    s.clear_chunks()
+    add_cone(mut s, origin, 1.0, 4.0, 12, 0)
+    assert s.chunks[0].indices.len() == 72
+    check_winding(s.chunks[0], .Some(origin))
+    s.clear_chunks()
+    add_sphere(mut s, origin, 1.0, 16, 8, 0)
+    assert s.chunks[0].indices.len() == 16 * 7 * 6
+    assert s.chunks[0].bounds.min.y == -2.0 && s.chunks[0].bounds.max.y == 2.0
+    check_winding(s.chunks[0], .Some(origin))
+    s.clear_chunks()
+    add_lathe(mut s, origin, [raohe.core.v2(0.2, -1.0), raohe.core.v2(0.5, 0.0), raohe.core.v2(0.3, 1.0)], 12, 0)
+    assert s.chunks[0].indices.len() == 144
+    check_winding(s.chunks[0], .Some(origin))
+}
+
+test "parallel transport tube remains outward through a vertical bend and a Catmull-Rom inflection" {
+    let s = SceneBuilder.new()
+    let a = raohe.core.Vec3 {}
+    let b = raohe.core.v3(0.0, 1.0, 0.0)
+    let c = raohe.core.v3(1.0, 1.3, 0.2)
+    let d = raohe.core.v3(2.0, 2.0, 0.2)
+    add_tube(mut s, [a, a], 0.01, 8, 1, 0)
+    assert s.chunks.is_empty()
+    add_tube(mut s, [a, a, b, b, c, c], 0.01, 8, 1, 0)
+    assert s.chunks[0].vertex_count() == 27 && s.chunks[0].indices.len() == 96
+    assert (raohe.core.len(position(s.chunks[0], 9).sub(b)) - 0.01).abs() < 0.00001
+    check_winding(s.chunks[0], .None)
+    s.clear_chunks()
+    s.push_mat(raohe.core.scale(raohe.core.v3(-1.0, 1.0, 1.0)))
+    add_tube(mut s, [a, b, c, d], 0.025, 8, 6, 0)
+    assert s.chunks[0].vertex_count() == 19 * 9 && s.chunks[0].indices.len() == 18 * 8 * 6
+    check_winding(s.chunks[0], .None)
+}
+
+test "thirteen shared prototypes with separate front faces and transformed instance bounds" {
+    let s = SceneBuilder.new()
+    let ids = register_prototypes(mut s)
+    assert s.chunks.is_empty() && s.prototypes.len() == 13
+    assert register_prototypes(mut s).lantern == ids.lantern
+    assert s.prototypes[ids.icosahedron.to_u64()].mesh.indices.len() == 60
+    assert s.prototypes[ids.octahedron.to_u64()].mesh.indices.len() == 24
+    for proto in s.prototypes { check_winding(proto.mesh, .None) }
+    s.push_mat(raohe.core.translate(raohe.core.v3(1.0, 2.0, 3.0)))
+    s.add_instance(ids.box_id, raohe.core.identity(), 5, 0.5, 1.0, 0)
+    s.add_instance(ids.box_id, raohe.core.scale(raohe.core.v3(-2.0, 1.0, 0.5)), 6, 0.5, 2.0, 1)
+    s.add_instance(ids.bowl, raohe.core.identity(), 5, 0.5, 1.0, 0)
+    assert s.prototypes[0].instances.len() == 64 && s.prototypes[0].mirrored_instances.len() == 64
+    assert s.prototypes[0].instance_bounds[0].min.z == 2.5 && s.prototypes[0].mirrored_bounds[0].max.x == 2.0
+    assert s.prototypes[ids.bowl.to_u64()].instances.len() == 64
+    s.add_instance(ids.sphere_impostor_bulb, raohe.core.scale(raohe.core.v3(0.25, 0.25, 0.25)), 6, 1.0, 2.0, 0)
+    let bounds = s.prototypes[ids.sphere_impostor_bulb.to_u64()].instance_bounds[0]
+    assert bounds.min.z == 2.75 && bounds.max.z == 3.25 && bounds.max.x == 1.25
+}
+
+test "compiler partitions key fields, sorts by state and rebases into one VBO and EBO" {
+    let scene = SceneBuilder.new()
+    let one = raohe.core.v3(1.0, 1.0, 1.0)
+    let id = scene.materials.add(raohe.MaterialDef {})
+    scene.key = BucketKey { render_bucket: BUCKET_BLEND, zone_z_bucket: 1 }
+    add_box(mut scene, raohe.core.v3(9.0, 0.0, -2.0), one, id)
+    scene.key = BucketKey { zone_z_bucket: 1 }
+    add_box(mut scene, raohe.core.v3(0.0, 0.0, -2.0), one, id)
+    scene.key.lod_tier = 1
+    add_box(mut scene, raohe.core.v3(0.0, 0.0, -3.0), one, id)
+    scene.key.pass_mask = PASS_MAIN
+    add_box(mut scene, raohe.core.v3(0.0, 0.0, -4.0), one, id)
+    scene.key.zone_z_bucket = 2
+    add_box(mut scene, raohe.core.v3(0.0, 0.0, -5.0), one, id)
+    add_box(mut scene, raohe.core.v3(1.0, 0.0, -5.0), one, id)
+    let b = compile_batches(mut scene)
+    assert b.len() == 5 && b.vbo.len() == 6 * 24 * 24 && b.ebo.len() == 6 * 36
+    assert scene.chunks.is_empty() && scene.materials.rows.len() == 1
+    assert b.min_z[0] == -4.5 && b.lod_tier[0] == 1 && b.pass_mask[0] == PASS_MAIN
+    assert b.first_index[1] == 36 && b.index_count[1] == 72 && b.max_x[1] == 1.5
+    assert b.bucket[4] == BUCKET_BLEND && b.first_index[4] == 5 * 36
+    for i in 0..6 {
+        for j in 0..36 {
+            let index = b.ebo[i * 36 + j].to_u64()
+            assert index >= i * 24 && index < (i + 1) * 24
+        }
+    }
+    add_box(mut scene, raohe.core.Vec3 {}, one, 0)
+    assert scene.chunks.len() == 1
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_cull(b: Batches, params: CullParams, mut out: Vec<DrawRange>) {
+    cull(b, params, mut out)
+}
+
+test "visible ranges merge across LOD boundaries but never through a hole or a pipeline change" {
+    let b = Batches.new()
+    let box = raohe.core.Aabb { min: raohe.core.v3(-0.5, -0.5, -1.0), max: raohe.core.v3(0.5, 0.5, 0.0) }
+    let params = CullParams { eye: raohe.core.Vec3 {}, planes: raohe.core.frustum_planes(raohe.core.identity()) }
+    let draws = Vec.with_capacity<DrawRange>(7)
+    run_cull(b, params, mut draws)
+    assert draws.is_empty()
+    append_bounds(mut b, box, BucketKey {}, 0, 6)
+    append_bounds(mut b, box, BucketKey { lod_tier: 1 }, 6, 3)
+    append_bounds(mut b, box, BucketKey { pass_mask: PASS_PROBE }, 9, 3)
+    append_bounds(mut b, box, BucketKey {}, 12, 9)
+    append_bounds(mut b, box, BucketKey {}, 21, 6)
+    append_bounds(mut b, box, BucketKey { render_bucket: BUCKET_BLEND }, 27, 6)
+    append_bounds(mut b, box, BucketKey { render_bucket: BUCKET_BLEND }, 33, 3)
+    run_cull(b, params, mut draws)
+    assert draws.len() == 3
+    assert draws[0].first_index == 0 && draws[0].index_count == 9
+    assert draws[1].first_index == 12 && draws[1].index_count == 15
+    assert draws[2].first_index == 27 && draws[2].index_count == 9 && draws[2].bucket == BUCKET_BLEND
+    params.pass_mask = PASS_SHADOW
+    params.max_distance = [0.0; 4]
+    run_cull(b, params, mut draws)
+    assert draws.is_empty()
+}
+
+// Deliberately evaluate all eight corners, independent of the SIMD
+// positive-vertex selection and distance-to-box implementation.
+priv fn reference_visible(b: Batches, i: u64, params: CullParams) -> bool {
+    if params.pass_mask & b.pass_mask[i] == 0 { return false }
+    let nearest = raohe.core.v3(params.eye.x.clamp(b.min_x[i], b.max_x[i]),
+                                params.eye.y.clamp(b.min_y[i], b.max_y[i]),
+                                params.eye.z.clamp(b.min_z[i], b.max_z[i]))
+    let delta = nearest.sub(params.eye)
+    let cutoff = params.max_distance[b.lod_tier[i].to_u64()] * b.range_scale[i]
+    if raohe.core.dot(delta, delta) >= cutoff * cutoff { return false }
+    for p in params.planes {
+        let outside = true
+        for x in [b.min_x[i], b.max_x[i]] {
+            for y in [b.min_y[i], b.max_y[i]] {
+                for z in [b.min_z[i], b.max_z[i]] {
+                    if x * p.x + y * p.y + z * p.z + p.w >= 0.0 { outside = false }
+                }
+            }
+        }
+        if outside { return false }
+    }
+    true
+}
+
+test "SIMD4 matches an independent eight-corner reference for all named views, pass masks, ranges and remainders" {
+    let b = Batches.new()
+    let draws = Vec.with_capacity<DrawRange>(259)
+    let rng = raohe.core.Rng.new(91001)
+    let views = raohe.world.views()
+    let survivors: u64 = 0
+    for i in 0..259 {
+        let min = raohe.core.v3(rng.range(-17.0, 17.0), rng.range(-2.0, 6.0), rng.range(-75.0, 16.0))
+        let size = raohe.core.v3(rng.range(0.1, 7.0), rng.range(0.1, 5.0), rng.range(0.1, 9.0))
+        let key = BucketKey {
+            render_bucket: rng.pick_u64(3).to_u8(), lod_tier: rng.pick_u64(4).to_u8(),
+            pass_mask: rng.pick_u64(16).to_u32(), range_percent: if i % 2 == 0 { 170 } else { 100 }
+        }
+        append_bounds(mut b, raohe.core.Aabb { min, max: min.add(size) }, key, i.to_u32() * 3, 3)
+        if b.len() < 256 { continue }
+        for pose in views {
+            let eye = raohe.core.v3(pose.x, pose.y, pose.z)
+            let camera = raohe.core.from_trs(eye, raohe.core.v3(pose.pitch, pose.yaw, 0.0), raohe.core.v3(1.0, 1.0, 1.0))
+            let proj = raohe.core.perspective(raohe.core.deg_to_rad(pose.fov), 1.65, 0.045, 120.0)
+            let planes = raohe.core.frustum_planes(raohe.core.mul(proj, raohe.core.invert(camera)))
+            for pass in [PASS_MAIN, PASS_MIRROR, PASS_SHADOW, PASS_PROBE] {
+                let params = CullParams { planes, eye, pass_mask: pass }
+                run_cull(b, params, mut draws)
+                let j: u64 = 0
+                for k in 0..b.len() {
+                    let start = b.first_index[k]
+                    while j < draws.len() && draws[j].first_index + draws[j].index_count <= start { j += 1 }
+                    let included = j < draws.len() && draws[j].first_index <= start
+                    assert included == reference_visible(b, k, params)
+                    if included {
+                        survivors += 1
+                        assert draws[j].bucket == b.bucket[k]
+                    }
+                }
+                for k in 1..draws.len() {
+                    let prev = draws[k - 1]
+                    let end = prev.first_index + prev.index_count
+                    assert end < draws[k].first_index || (end == draws[k].first_index && prev.bucket != draws[k].bucket)
+                }
+            }
+        }
+    }
+    assert survivors > 1000
+}

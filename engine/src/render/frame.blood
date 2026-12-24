@@ -1,0 +1,488 @@
+namespace raohe
+
+// Packed pipeline state for the draw commands: LEQUAL, EQUAL, depth write,
+// premultiplied over, replace RGB, air, and negative determinant.
+priv const TEST: u32 = 1
+priv const EQUAL: u32 = 2
+priv const WRITE: u32 = 4
+priv const OVER: u32 = 8
+priv const REPLACE: u32 = 16
+priv const SCATTER: u32 = 24
+priv const REVERSE: u32 = 32
+
+priv fn CommandWriter.begin(mut w: CommandWriter, mut out: [u32], fbo: u32, x: u32, y: u32, clear: u32 = 0) {
+    w.cmd(mut out, CMD_BEGIN_PASS, fbo, x, y, clear)
+}
+
+priv fn CommandWriter.full(mut w: CommandWriter, mut out: [u32], program: u32, flags: u32 = 0) {
+    w.cmd(mut out, CMD_DRAW_ARRAYS, flags, program, 0, 3)
+}
+
+priv fn CommandWriter.single(mut w: CommandWriter, mut out: [u32], target_id: u32, x: u32, y: u32, program: u32) {
+    w.begin(mut out, target_id, x, y)
+    w.full(mut out, program)
+}
+
+priv fn CommandWriter.uniforms(mut w: CommandWriter, mut out: [u32], f: FrameUbo) {
+    let at = w.write_frame(mut out, f)
+    w.cmd(mut out, CMD_BIND_UBO, raohe.shaders.FRAME_UBO_BINDING, at, FRAME_UBO_BYTES)
+}
+
+priv fn CommandWriter.params(mut w: CommandWriter, mut out: [u32], values: [f32]) {
+    let at = w.write_f32(mut out, values)
+    w.cmd(mut out, CMD_BIND_UBO, raohe.shaders.PASS_UBO_BINDING, at, values.len().to_u32() * 4)
+}
+
+priv fn CommandWriter.instances(mut w: CommandWriter, mut out: [u32], flags: u32, program: u32,
+                               vao: u32, count: u32, instances: u32) {
+    if instances > 0 { w.cmd(mut out, CMD_DRAW_INSTANCED, flags, program, vao, count, 0, instances) }
+}
+
+priv fn viewport(x: u32, y: u32) -> raohe.core.Vec4 {
+    raohe.core.v4(x.to_f32(), y.to_f32(), 1.0 / x.to_f32(), 1.0 / y.to_f32())
+}
+
+priv fn halton(index: u32, base: u32) -> f32 {
+    let i = index
+    let f: f32 = 1.0
+    let value: f32 = -0.5
+    while i > 0 {
+        f /= base.to_f32()
+        value += f * (i % base).to_f32()
+        i /= base
+    }
+    value
+}
+
+@derive(Copy)
+pub struct InstanceCount {
+    pub total: u32 = 0
+    pub depth: u32 = 0
+}
+
+priv fn distance2(b: raohe.core.Aabb, eye: raohe.core.Vec3) -> f32 {
+    let dx = (b.min.x - eye.x).max(eye.x - b.max.x).max(0.0)
+    let dy = (b.min.y - eye.y).max(eye.y - b.max.y).max(0.0)
+    let dz = (b.min.z - eye.z).max(eye.z - b.max.z).max(0.0)
+    dx * dx + dy * dy + dz * dz
+}
+
+priv fn in_frustum(b: raohe.core.Aabb, p: raohe.geometry.CullParams) -> bool {
+    for plane in p.planes {
+        let x = if plane.x < 0.0 { b.min.x } else { b.max.x }
+        let y = if plane.y < 0.0 { b.min.y } else { b.max.y }
+        let z = if plane.z < 0.0 { b.min.z } else { b.max.z }
+        if x * plane.x + y * plane.y + z * plane.z + plane.w < 0.0 { return false }
+    }
+    true
+}
+
+// Upload each stream once. Pack near occluders at the front so the depth
+// pass can draw a short prefix without a second cull or buffer update.
+priv fn stream(mut w: CommandWriter, mut out: [u32], p: raohe.geometry.CullParams, limit: f32, depth: f32,
+               clusters: [raohe.core.Aabb], bounds: [raohe.core.Aabb], bytes: [u8], id: u32, offset: u32) -> InstanceCount {
+    let count = InstanceCount {}
+    let at: u32 = 0
+    for c in 0..clusters.len() {
+        if distance2(clusters[c], p.eye) >= limit * limit || !in_frustum(clusters[c], p) { continue }
+        let first = c * raohe.geometry.CLUSTER_ROWS
+        for i in first..std.num.min(first + raohe.geometry.CLUSTER_ROWS, bounds.len()) {
+            let d2 = distance2(bounds[i], p.eye)
+            if d2 >= limit * limit || !in_frustum(bounds[i], p) { continue }
+            let pos = w.write_bytes(mut out, bytes[i * 64..i * 64 + 64])
+            if count.total == 0 { at = pos }
+            if d2 < depth * depth {
+                if count.total != count.depth && pos != 0 {
+                    let a = at.to_u64() / 4 + count.depth.to_u64() * 16
+                    let b = pos.to_u64() / 4
+                    for j in 0..16 {
+                        let tmp = out[a + j]
+                        out[a + j] = out[b + j]
+                        out[b + j] = tmp
+                    }
+                }
+                count.depth += 1
+            }
+            count.total += 1
+        }
+    }
+    if count.total > 0 { w.cmd(mut out, CMD_UPLOAD_BUFFER, id, at, count.total * 64, offset) }
+    count
+}
+
+priv fn instance_streams(mut w: CommandWriter, mut out: [u32], p: raohe.geometry.CullParams,
+                         prototypes: [raohe.geometry.Prototype], mut counts: [InstanceCount]) {
+    for i in 0..prototypes.len() {
+        let k = 2 * i
+        counts[k] = InstanceCount {}
+        counts[k + 1] = InstanceCount {}
+        if prototypes[i].mesh.key.pass_mask & p.pass_mask == 0 { continue }
+        let billboard = prototypes[i].billboard
+        if billboard && p.pass_mask == raohe.geometry.PASS_SHADOW { continue }
+        let tier = prototypes[i].mesh.key.lod_tier
+        let limit = p.max_distance[tier.to_u64()]
+        if limit == 0.0 { continue }
+        let depth: f32 = if billboard || p.pass_mask != raohe.geometry.PASS_MAIN { 0.0 }
+                         else if tier >= 2 { 3.5 } else { 4.5 }
+        let id = (PROTOTYPE + k.to_u32()) * 3 + 2
+        counts[k] = stream(mut w, mut out, p, limit, depth, prototypes[i].clusters, prototypes[i].instance_bounds,
+                           prototypes[i].instances, id, 0)
+        counts[k + 1] = stream(mut w, mut out, p, limit, depth, prototypes[i].mirrored_clusters, prototypes[i].mirrored_bounds,
+                               prototypes[i].mirrored_instances, id, prototypes[i].instances.len().to_u32())
+    }
+}
+
+priv fn prepare(mut s: EngineState, mut w: CommandWriter, mut out: [u32], vp: raohe.core.Mat4,
+                eye: raohe.core.Vec3, mask: u32) -> raohe.geometry.CullParams {
+    let scale = s.quality.lod_scale
+    let distances: [f32; 4] = match mask {
+        raohe.geometry.PASS_SHADOW => [10.0, 7.5, 0.0, 0.0]
+        raohe.geometry.PASS_PROBE => [18.0, 7.0, 0.0, 0.0]
+        raohe.geometry.PASS_MIRROR => [42.0, 12.0 * scale, 0.0, 0.0]
+        _ => [82.0, 24.0 * scale, 10.0 * scale, 5.5 * scale]
+    }
+    let params = raohe.geometry.CullParams { planes: raohe.core.frustum_planes(vp), eye, pass_mask: mask,
+                                           max_distance: distances }
+    instance_streams(mut w, mut out, params, s.scene.prototypes, mut s.visible)
+    if s.lions is .Some(g) {
+        for i in 0..2 {
+            let b = raohe.geometry.transformed_bounds(g.transforms[i], g.levels[i * 3].bounds)
+            s.lion_visible[i] = distance2(b, eye) < distances[1] * distances[1] && in_frustum(b, params)
+        }
+    }
+    let depth = params
+    if mask == raohe.geometry.PASS_MAIN {
+        // Preserve food contact shadows up close. Distant trim writes
+        // its own depth in forward and never enters the normal buffer.
+        depth.max_distance = [distances[0].min(30.0), distances[1].min(11.0), distances[2].min(3.5), distances[3].min(2.5)]
+    }
+    raohe.geometry.cull(s.batches, depth, mut s.ranges)
+    params
+}
+
+// Only the alpha-capable shader uses discard. Cutouts write depth like
+// solids, and keep their existing prepass and shadow programs.
+priv fn surface_program(program: u32, bucket: u8) -> u32 {
+    if program == raohe.shaders.PROG_SURFACE && bucket == raohe.geometry.BUCKET_CUTOUT {
+        return raohe.shaders.PROG_SURFACE_BLEND
+    }
+    program
+}
+
+priv fn ranges(s: EngineState, mut w: CommandWriter, mut out: [u32], flags: u32, program: u32, bucket: u8) {
+    for r in s.ranges {
+        if r.bucket != bucket && !(bucket == 0 && r.bucket == raohe.geometry.BUCKET_CUTOUT) { continue }
+        w.cmd(mut out, CMD_DRAW_INDEXED, flags, surface_program(program, r.bucket), STATIC, r.index_count, r.first_index * 4)
+    }
+}
+
+priv fn solids(s: EngineState, mut w: CommandWriter, mut out: [u32], eye: raohe.core.Vec3, flags: u32, program: u32) {
+    ranges(s, mut w, mut out, flags, program, raohe.geometry.BUCKET_OPAQUE)
+    for i in 0..s.scene.prototypes.len() {
+        if s.scene.prototypes[i].billboard { continue }
+        let count = s.scene.prototypes[i].mesh.indices.len().to_u32()
+        let shader = surface_program(program, s.scene.prototypes[i].mesh.key.render_bucket)
+        let vao = PROTOTYPE + i.to_u32() * 2
+        for side in 0..2 {
+            let n = s.visible[2 * i + side]
+            let rows = if program == raohe.shaders.PROG_PREPASS { n.depth } else { n.total }
+            let state = if side == 0 { flags } else { flags | REVERSE }
+            w.instances(mut out, state, shader + 1, vao + side.to_u32(), count, rows)
+        }
+    }
+    if s.lions is .Some(g) {
+        for i in 0..2 {
+            if !s.lion_visible[i] { continue }
+            let draw = g.choose(i, eye)
+            w.instances(mut out, flags, program + 1, LION + draw.record.to_u32(), draw.triangles * 3, 1)
+            if draw.show_plaque {
+                w.instances(mut out, flags, program + 1, PLAQUE + i.to_u32(), g.plaques[i].indices.len().to_u32(), 1)
+            }
+        }
+    }
+}
+
+priv fn street(mut w: CommandWriter, mut out: [u32], flags: u32, program: u32) {
+    w.cmd(mut out, CMD_DRAW_INDEXED, flags, program, STREET, 8 * 12 * 6)
+}
+
+priv fn sky_and_bulbs(s: EngineState, mut w: CommandWriter, mut out: [u32]) {
+    let i = s.ids.sphere_impostor_bulb.to_u64() * 2
+    for j in i..i + 2 {
+        w.instances(mut out, TEST | WRITE, raohe.shaders.PROG_BULB, PROTOTYPE + j.to_u32(), 6, s.visible[j].total)
+    }
+    w.full(mut out, raohe.shaders.PROG_SKY, TEST)
+}
+
+priv fn shadow_tiles(mut s: EngineState, mut w: CommandWriter, mut out: [u32], eye: raohe.core.Vec3) -> u32 {
+    let n = s.shadows.update(eye, s.quality.tier)
+    if s.shadows.table_dirty { light_table(mut w, mut out, s.shadows) }
+    let size = s.shadows.tile_size
+    for i in 0..n.to_u64() {
+        let tile = s.shadows.render[i]
+        let f = s.frame
+        f.u_params.y = 3.0
+        f.u_view_proj = s.shadows.slots[tile.to_u64()].view_proj
+        let k = s.shadows.slots[tile.to_u64()].lamp_id.to_u64() * 16
+        let light = raohe.core.v3(s.shadows.shader_lights[k], s.shadows.shader_lights[k + 1], s.shadows.shader_lights[k + 2])
+        let _ = prepare(mut s, mut w, mut out, f.u_view_proj, light, raohe.geometry.PASS_SHADOW)
+        w.uniforms(mut out, f)
+        // Last flag scopes the depth clear to this exact viewport.
+        w.cmd(mut out, CMD_BEGIN_PASS, SHADOW, size, size, 2, tile % 4 * size, tile / 4 * size, 1)
+        solids(s, mut w, mut out, eye, TEST | WRITE, raohe.shaders.PROG_SHADOW)
+    }
+    n
+}
+
+priv fn filter_cube(mut w: CommandWriter, mut out: [u32], cube: u32) {
+    w.mips(mut out, CAPTURE)
+    for level in 0..8 {
+        let size = std.num.max(raohe.lighting.PROBE_SIZE >> level.to_u32(), 1)
+        for group in 0..2 {
+            let face = group * 3
+            w.cmd(mut out, CMD_CREATE_FBO, FILTER_FBO, cube, 0, face.to_u32(), level.to_u32(), 3)
+            w.params(mut out, [face.to_f32(), (level.to_f32() / 5.58).min(1.0), 32.0, 0.0])
+            w.single(mut out, FILTER_FBO, size, size, raohe.shaders.PROG_PREFILTER)
+        }
+    }
+}
+
+// Lay one filtered cube over the visible one, every face and mip.
+priv fn blend_cube(mut w: CommandWriter, mut out: [u32], cube: u32, weight: f32, source: raohe.core.Vec3, center: raohe.core.Vec3) {
+    w.bind(mut out, 30, cube)
+    for level in 0..8 {
+        let size = std.num.max(raohe.lighting.PROBE_SIZE >> level.to_u32(), 1)
+        for group in 0..2 {
+            let face = group * 3
+            w.cmd(mut out, CMD_CREATE_FBO, FILTER_FBO, ENV, 0, face.to_u32(), level.to_u32(), 3)
+            w.params(mut out, [face.to_f32(), 0.0, weight, 1.0 + level.to_f32(), source.x, source.y, source.z, 0.0,
+                               center.x, center.y, center.z, 0.0])
+            w.begin(mut out, FILTER_FBO, size, size)
+            w.full(mut out, raohe.shaders.PROG_PREFILTER, OVER)
+        }
+    }
+    w.bind(mut out, 30, CAPTURE)
+}
+
+// The visible cube always stands at the newest capture. On a change it first
+// takes over the old view, seen from the new place, and then lets the new one
+// through frame by frame. A jump has nothing to fade from.
+priv fn crossfade(mut s: EngineState, mut w: CommandWriter, mut out: [u32], changed: bool) {
+    if changed && s.probe.shop_fade < 1.0 {
+        blend_cube(mut w, mut out, PROBE + s.probe.prev, 1.0, s.probe.last_center, s.probe.center)
+    }
+    // Accumulate tiny deltas instead of redrawing all 48 face/mip pairs
+    // every tick. advance() accounts for the whole interval between draws.
+    if s.probe.shop_fade < 1.0 && s.probe.shop_fade - s.probe.drawn < 0.07 { return }
+    let weight = s.probe.advance()
+    if weight > 0.0 { blend_cube(mut w, mut out, PROBE + s.probe.curr, weight, s.probe.center, s.probe.center) }
+}
+
+priv fn capture(mut s: EngineState, mut w: CommandWriter, mut out: [u32], eye: raohe.core.Vec3, dt: f32, busy: bool) {
+    let startup = s.frame_id == 0
+    if !s.small || startup { capture_cube(mut s, mut w, mut out, eye, dt, busy, startup) }
+    // The compact build never retakes its cube: it stands for wherever you are.
+    let c = if s.small { raohe.core.v3(eye.x, (eye.y - 0.13).max(0.87), eye.z) } else { s.probe.center }
+    s.frame.u_probe = raohe.core.v4(c.x, c.y, c.z, 0.0)
+}
+
+priv fn capture_cube(mut s: EngineState, mut w: CommandWriter, mut out: [u32], eye: raohe.core.Vec3, dt: f32, busy: bool, startup: bool) {
+    let size = raohe.lighting.PROBE_SIZE
+    let count: u64 = if startup { 6 } else { 1 }
+    let changed = false
+    for i in 0..count {
+        let .Some(job) = s.probe.step(eye, dt, s.quality.tier, busy) else { break }
+        let f = s.frame
+        f.u_view = job.view
+        f.u_proj = s.probe.proj
+        f.u_view_proj = job.view_proj
+        f.u_viewport = viewport(size, size)
+        f.u_params.y = 2.0
+        w.uniforms(mut out, f)
+        let _ = prepare(mut s, mut w, mut out, job.view_proj, job.eye, raohe.geometry.PASS_PROBE)
+        w.cmd(mut out, CMD_CREATE_FBO, CUBE_FBO, CAPTURE, CUBE_DEPTH, job.face)
+        w.begin(mut out, CUBE_FBO, size, size, 2)
+        solids(s, mut w, mut out, eye, TEST | WRITE, raohe.shaders.PROG_SURFACE)
+        street(mut w, mut out, TEST | WRITE, raohe.shaders.PROG_PAVEMENT)
+        sky_and_bulbs(s, mut w, mut out)
+        if job.complete {
+            filter_cube(mut w, mut out, if s.small { ENV } else { PROBE + job.cube })
+            changed = true
+        }
+    }
+    if !s.small { crossfade(mut s, mut w, mut out, changed) }
+}
+
+priv fn reflection(mut s: EngineState, mut w: CommandWriter, mut out: [u32], eye: raohe.core.Vec3, mx: u32, my: u32) {
+    if s.mirror.update(s.frame.u_view, s.frame.u_proj, mx, my, s.quality.tier, s.walk.footstep_trigger > 0.0) {
+        let f = s.frame
+        f.u_view = s.mirror.view
+        f.u_proj = s.mirror.proj
+        f.u_view_proj = s.mirror.view_proj
+        f.u_params.y = 1.0
+        f.u_viewport = viewport(mx, my)
+        let rect = s.mirror.scissor
+        w.uniforms(mut out, f)
+        let _ = prepare(mut s, mut w, mut out, f.u_view_proj, eye, raohe.geometry.PASS_MIRROR)
+        w.begin(mut out, MIRROR, mx, my, 3)
+        w.cmd(mut out, CMD_SET_SCISSOR, rect[0], rect[1], rect[2], rect[3])
+        solids(s, mut w, mut out, eye, TEST | WRITE, raohe.shaders.PROG_SURFACE)
+        sky_and_bulbs(s, mut w, mut out)
+        ranges(s, mut w, mut out, TEST | OVER, raohe.shaders.PROG_SURFACE_BLEND, raohe.geometry.BUCKET_BLEND)
+        w.mips(mut out, MIRROR)
+    }
+    s.frame.u_mirror_view_proj = s.mirror.view_proj
+}
+
+priv fn forward(mut s: EngineState, mut w: CommandWriter, mut out: [u32], eye: raohe.core.Vec3) {
+    let x = s.width
+    let y = s.height
+    let hx = (x + 1) / 2
+    let hy = (y + 1) / 2
+    let vp = s.frame.u_view_proj
+    w.uniforms(mut out, s.frame)
+    let main = prepare(mut s, mut w, mut out, vp, eye, raohe.geometry.PASS_MAIN)
+    w.begin(mut out, NORMAL, x, y, 3)
+    solids(s, mut w, mut out, eye, TEST | WRITE, raohe.shaders.PROG_PREPASS)
+    street(mut w, mut out, TEST | WRITE, raohe.shaders.PROG_PREPASS)
+    w.single(mut out, HALF_Z, hx, hy, raohe.shaders.PROG_HALFZ)
+    w.single(mut out, AO_RAW, hx, hy, raohe.shaders.PROG_GTAO)
+    w.single(mut out, AO, hx, hy, raohe.shaders.PROG_GTAO_BLUR)
+
+    w.begin(mut out, SCENE, x, y, 1)
+    w.bind(mut out, 15, AO)
+    raohe.geometry.cull(s.batches, main, mut s.ranges)
+    solids(s, mut w, mut out, eye, TEST | WRITE, raohe.shaders.PROG_SURFACE)
+    w.bind(mut out, 15, MIRROR)
+    street(mut w, mut out, EQUAL, raohe.shaders.PROG_PAVEMENT)
+    sky_and_bulbs(s, mut w, mut out)
+
+    w.cmd(mut out, CMD_BLIT, SCENE, OPAQUE, x, y)
+    w.mips(mut out, OPAQUE)
+    w.begin(mut out, SCENE, x, y)
+    w.bind(mut out, 15, OPAQUE)
+    ranges(s, mut w, mut out, TEST | OVER, raohe.shaders.PROG_SURFACE_BLEND, raohe.geometry.BUCKET_BLEND)
+    ranges(s, mut w, mut out, TEST | REPLACE, raohe.shaders.PROG_PVC, raohe.geometry.BUCKET_REFRACT)
+    w.instances(mut out, OVER, raohe.shaders.PROG_STEAM, PLUME, 6, s.weather.plumes.len().to_u32() / 8)
+}
+
+// Short, descending insertion list of the strongest nearby scatterers.
+// Lamp IDs are one-based. Keep the padded tail zero on every frame.
+priv fn atmosphere(mut s: EngineState, mut w: CommandWriter, mut out: [u32], eye: raohe.core.Vec3) {
+    let scores = [0.0f32; 24]
+    let n: u64 = 0
+    let limit: u64 = if s.small { 12 } else { 24 }
+    s.pass = [0.0; 64]
+    for i in 0..s.scene.lamps.len() {
+        let lamp = s.scene.lamps[i]
+        if !lamp.haze { continue }
+        let d = raohe.core.v3(lamp.x, lamp.y, lamp.z).sub(eye)
+        let score = lamp.power / (0.6 + raohe.core.dot(d, d))
+        if score <= scores[limit - 1] { continue }
+        let j = std.num.min(n, limit - 1)
+        while j > 0 && scores[j - 1] < score {
+            s.pass[j + 4] = s.pass[j + 3]
+            scores[j] = scores[j - 1]
+            j -= 1
+        }
+        scores[j] = score
+        s.pass[j + 4] = (i + 1).to_f32()
+        n = std.num.min(n + 1, limit)
+    }
+    s.pass[0] = n.to_f32()
+    // Only a thin layer of mist sits between the camera and the stalls.
+    s.pass[1] = 0.00034
+    w.params(mut out, s.pass)
+    w.single(mut out, AIR, (s.width + 3) / 4, (s.height + 3) / 4, raohe.shaders.PROG_AIR)
+    // Detach the sampled depth texture. Preserve the scene's depth in alpha.
+    w.begin(mut out, NO_DEPTH, s.width, s.height)
+    w.full(mut out, raohe.shaders.PROG_AIR_APPLY, SCATTER)
+}
+
+priv fn resolve(s: EngineState, mut w: CommandWriter, mut out: [u32], parity: u32) {
+    w.params(mut out, [if s.history { 1.0f32 } else { 0.0f32 }])
+    w.bind(mut out, 16, SCENE)
+    w.bind(mut out, 21, HISTORY + 1 - parity)
+    w.single(mut out, HISTORY + parity, s.width, s.height, raohe.shaders.PROG_TAA)
+    // The lens sees the rain. Next frame's history must not.
+    w.cmd(mut out, CMD_BLIT, HISTORY + parity, NO_DEPTH, s.width, s.height)
+    w.begin(mut out, NO_DEPTH, s.width, s.height)
+    let (drops, splashes) = s.weather.draw_counts(s.quality.rain_scale)
+    w.cmd(mut out, CMD_DRAW_ARRAYS, OVER, raohe.shaders.PROG_RAIN, 0, 6 * drops)
+    w.cmd(mut out, CMD_DRAW_ARRAYS, OVER, raohe.shaders.PROG_SPLASH, 0, 6 * splashes)
+    w.instances(mut out, OVER, raohe.shaders.PROG_DRIP, BEAD, 6, s.weather.drips.len().to_u32() / 8)
+}
+
+priv fn finish_lens(s: EngineState, mut w: CommandWriter, mut out: [u32], dt: f32, parity: u32) {
+    let x = s.width
+    let y = s.height
+    let src = SCENE
+    for i in 0..6 {
+        let n = i.to_u32()
+        w.bind(mut out, 22, src)
+        let prog = if n == 0 { raohe.shaders.PROG_BLOOM_DOWN_FIRST } else { raohe.shaders.PROG_BLOOM_DOWN }
+        w.single(mut out, DOWN + n, std.num.max(x >> (n + 1), 1), std.num.max(y >> (n + 1), 1), prog)
+        src = DOWN + n
+    }
+    w.params(mut out, [0.62f32])
+    for i in 0..5 {
+        let n = 4u32 - i.to_u32()
+        w.bind(mut out, 22, src)
+        w.bind(mut out, 23, DOWN + n)
+        w.single(mut out, UP + n, std.num.max(x >> (n + 1), 1), std.num.max(y >> (n + 1), 1), raohe.shaders.PROG_BLOOM_UP)
+        src = UP + n
+    }
+    w.single(mut out, METER, 64, 64, raohe.shaders.PROG_EXPOSURE_METER)
+    w.mips(mut out, METER)
+    w.params(mut out, [if s.history { dt } else { 0.0f32 }])
+    w.bind(mut out, 28, EXPOSURE + 1 - parity)
+    w.single(mut out, EXPOSURE + parity, 1, 1, raohe.shaders.PROG_EXPOSURE_ADAPT)
+    w.bind(mut out, 27, EXPOSURE + parity)
+    w.single(mut out, 0, x, y, raohe.shaders.PROG_COMPOSITE)
+}
+
+pub fn render_frame(mut s: EngineState, dt: f32, mut w: CommandWriter, mut out: [u32]) {
+    let ratio = s.quality.pixel_ratio(s.walk.width, s.walk.height, s.walk.dpr)
+    let x = (s.walk.width.to_f32() * ratio).round().max(1.0).to_u32()
+    let y = (s.walk.height.to_f32() * ratio).round().max(1.0).to_u32()
+    let mx = (x.to_f32() * s.quality.mirror_scale).round().max(1.0).to_u32()
+    let my = (y.to_f32() * s.quality.mirror_scale).round().max(1.0).to_u32()
+    let changed = x != s.width || y != s.height
+    if changed {
+        s.width = x
+        s.height = y
+        resize(mut w, mut out, x, y, mx, my, s.small)
+    }
+    s.history = !changed && !s.walk.teleported && s.frame_id != 0
+    let eye = raohe.core.v3(s.walk.x, s.walk.y, s.walk.z)
+    let f = FrameUbo.new()
+    f.u_view = raohe.core.invert(s.walk.camera_matrix())
+    f.u_proj = raohe.core.perspective(raohe.core.deg_to_rad(s.walk.fov), x.to_f32() / y.to_f32(), 0.045, 120.0)
+    let idx = (s.frame_id % 16) + 1
+    let jx = halton(idx, 2)
+    let jy = halton(idx, 3)
+    f.u_viewport = viewport(x, y)
+    f.u_proj.m[8] -= jx * 2.0 * f.u_viewport.z
+    f.u_proj.m[9] -= jy * 2.0 * f.u_viewport.w
+    f.u_view_proj = raohe.core.mul(f.u_proj, f.u_view)
+    f.u_inv_view_proj = raohe.core.invert(f.u_view_proj)
+    f.u_prev_view_proj = if s.history { s.frame.u_view_proj } else { f.u_view_proj }
+    f.u_jitter = if s.history { raohe.core.v4(jx, jy, s.frame.u_jitter.x, s.frame.u_jitter.y) }
+                 else { raohe.core.v4(jx, jy, jx, jy) }
+    f.u_grid_origin.w = (s.frame_id % 65536 + 1).to_f32()
+    f.u_grid_inv_extent.w = s.quality.samples.to_f32()
+    f.u_cam_pos = raohe.core.v4(eye.x, eye.y, eye.z, s.time)
+    f.u_params = raohe.core.v4(1.0, 0.0, s.quality.tier.to_f32(), 1.0)
+    f.u_player = raohe.core.v4(s.walk.vx, s.walk.vz, s.walk.crouch_t, if s.walk.sheltered { 1.0 } else { 0.0 })
+    f.u_footsteps = s.walk.footsteps
+    s.frame = f
+    let tiles = shadow_tiles(mut s, mut w, mut out, eye)
+    w.bind(mut out, 15, AO)
+    capture(mut s, mut w, mut out, eye, dt, tiles > 1)
+    reflection(mut s, mut w, mut out, eye, mx, my)
+    forward(mut s, mut w, mut out, eye)
+    atmosphere(mut s, mut w, mut out, eye)
+    let parity = s.frame_id % 2
+    resolve(s, mut w, mut out, parity)
+    finish_lens(s, mut w, mut out, dt, parity)
+}

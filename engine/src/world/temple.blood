@@ -1,0 +1,1877 @@
+// Songshan Ciyou Temple, the forecourt side of src/temple.js. The market gate
+// in the same source file belongs to architecture.blood.
+//
+// Everything hangs off one root at (15.7, 0, -1.5) facing +Z, so coordinates
+// below read like the original's. Lamps, blocks and shadows are world space.
+//
+// Detail tiers: 0 carries the silhouette and the big colour areas, 1 the
+// carving that reads across the forecourt, 2 what you see from the steps and 3
+// what you see with your nose on the door. Fine tiers skip the mirror and
+// probe passes.
+//
+// Stone is always MAT_TEMPLE_STONE in world-space triplanar projection. Only
+// the roof tiles, lanterns and signs use their own UVs.
+//
+// A sign material has tex_source 1, UVs over the whole [0,1] job and the job's
+// id in tex_layer, for the atlas packer to replace by a rectangle. Glyph x is
+// the centre of the character and y its baseline.
+namespace raohe.world
+
+pub const TEMPLE_ORIGIN: raohe.core.Vec3 = raohe.core.Vec3 { x: 15.7, y: 0.0, z: -1.5 }
+
+// Tiers further back get their own cull zones, clear of the automatic ones.
+priv const TEMPLE_HALL: i32 = 10100
+priv const TEMPLE_FORECOURT: i32 = 10107
+priv const TEMPLE_ROOFS: i32 = 10120
+priv const TEMPLE_SIDES: [f32; 2] = [-1.0, 1.0]
+priv const TEMPLE_BAY: f32 = 2.174
+priv const TEMPLE_F_DOUBLE: u32 = 1
+priv const TEMPLE_F_UNLIT: u32 = 16
+
+// ---- Sculpting tools ------------------------------------------------------
+
+priv fn tv3(x: f32, y: f32, z: f32) -> raohe.core.Vec3 { raohe.core.v3(x, y, z) }
+priv fn temple_one(k: f32) -> raohe.core.Vec3 { raohe.core.v3(k, k, k) }
+
+priv fn temple_detail(mut scene: raohe.geometry.SceneBuilder, zone: i32, tier: u8) {
+    let pass_mask = match tier {
+        0 => raohe.geometry.PASS_ALL
+        1 => raohe.geometry.PASS_MAIN | raohe.geometry.PASS_MIRROR | raohe.geometry.PASS_SHADOW
+        2 => raohe.geometry.PASS_MAIN | raohe.geometry.PASS_SHADOW
+        _ => raohe.geometry.PASS_MAIN
+    }
+    // Preserve the 17 m and 8 m viewing distances for carved stone and
+    // painted relief across the forecourt, even as food detail falls away.
+    let range_percent: u8 = if tier == 2 { 170 } else if tier == 3 { 146 } else { 100 }
+    scene.key = raohe.geometry.BucketKey { pass_mask, lod_tier: tier, zone_z_bucket: zone, range_percent }
+}
+
+@derive(Copy)
+priv struct TempleVertex {
+    p: raohe.core.Vec3
+    u: f32
+    v: f32
+    ao: f32 = 1.0
+}
+
+// A parametric surface seen from the side du x dv points to. Normals are
+// differences of the same function, so `shape` must accept u a little outside
+// [0, 1]. Rows may collapse to a point at either end.
+priv fn temple_patch(mut scene: raohe.geometry.SceneBuilder, columns: u64, row_count: u64, mat: u16,
+                     shape: (f32, f32) -> TempleVertex) {
+    let cols = if scene.reduced && columns >= 10 { (columns + 1) / 2 } else { columns }
+    let rows = if scene.reduced && row_count >= 12 { (row_count * 2 + 2) / 3 } else { row_count }
+    let (index, surface) = scene.chunk_for(shape(0.5, 0.5).p, mat)
+    let ao = surface.ao.to_f32() / 255.0
+    let eu: f32 = 0.2 / cols.to_f32()
+    let ev: f32 = 0.2 / rows.to_f32()
+    let first = scene.chunks[index].vertex_count()
+    let stride = cols.to_u32() + 1
+    let below = Vec.filled<raohe.core.Vec3>(cols + 1, raohe.core.Vec3 {})
+    for j in 0..=rows {
+        let v = j.to_f32() / rows.to_f32()
+        let inner = v.clamp(ev, 1.0 - ev)
+        let left = raohe.core.Vec3 {}
+        for i in 0..=cols {
+            let u = i.to_f32() / cols.to_f32()
+            let at = shape(u, v)
+            let du = shape(u + eu, inner).p.sub(shape(u - eu, inner).p)
+            let dv = shape(u, inner + ev).p.sub(shape(u, inner - ev).p)
+            surface.ao = raohe.core.pack_u8_norm(at.ao * ao)
+            let d = scene.chunks[index].vertex(surface, at.p, raohe.core.cross(du, dv), raohe.core.v2(at.u, at.v))
+            if i > 0 && j > 0 {
+                let a = below[i - 1]
+                if !temple_same(a, below[i]) { scene.chunks[index].triangle(surface, d - stride - 1, d - stride, d) }
+                if !temple_same(left, at.p) { scene.chunks[index].triangle(surface, d - stride - 1, d, d - 1) }
+            }
+            // The slot to the left is finished with once this vertex is out.
+            if i > 0 { below[i - 1] = left }
+            left = at.p
+        }
+        below[cols] = left
+    }
+    assert scene.chunks[index].vertex_count() - first == stride * (rows.to_u32() + 1)
+}
+
+priv fn temple_same(a: raohe.core.Vec3, b: raohe.core.Vec3) -> bool {
+    let d = a.sub(b)
+    raohe.core.dot(d, d) < 1e-12
+}
+
+// Sampled centre line with an orthonormal frame. `ups` is the dorsal side.
+priv struct TempleSpine {
+    points: Vec<raohe.core.Vec3>
+    tangents: Vec<raohe.core.Vec3>
+    ups: Vec<raohe.core.Vec3>
+    sides: Vec<raohe.core.Vec3>
+}
+
+priv fn temple_catmull(path: [raohe.core.Vec3], sample: u64, steps: u64) -> raohe.core.Vec3 {
+    let i = sample / steps
+    if sample % steps == 0 { return path[i] }
+    let t = (sample % steps).to_f32() / steps.to_f32()
+    let b = path[i]
+    let c = path[i + 1]
+    // Reflect the end spans so that they keep their curvature.
+    let a = if i == 0 { b.scaled(2.0).sub(c) } else { path[i - 1] }
+    let d = if i + 2 < path.len() { path[i + 2] } else { c.scaled(2.0).sub(b) }
+    let cubic = b.sub(c).scaled(3.0).add(d.sub(a))
+    let quadratic = a.scaled(2.0).sub(b.scaled(5.0)).add(c.scaled(4.0)).sub(d)
+    b.add(cubic.scaled(t).add(quadratic).scaled(t).add(c.sub(a)).scaled(0.5 * t))
+}
+
+// With an axis, the dorsal side always faces away from the vertical line
+// through it: a dragon wound round a column. Otherwise `up` is carried along.
+priv fn temple_spine(path: [raohe.core.Vec3], steps: u64, up: raohe.core.Vec3, axis: Option<raohe.core.Vec3>) -> TempleSpine {
+    let count = (path.len() - 1) * steps + 1
+    let s = TempleSpine {
+        points: Vec.with_capacity(count), tangents: Vec.with_capacity(count),
+        ups: Vec.with_capacity(count), sides: Vec.with_capacity(count)
+    }
+    for i in 0..count { s.points.push(temple_catmull(path, i, steps)) }
+    let carried = up
+    for i in 0..count {
+        let a = s.points[if i > 0 { i - 1 } else { i }]
+        let b = s.points[if i + 1 < count { i + 1 } else { i }]
+        let t = raohe.core.normalize(b.sub(a))
+        if axis is .Some(c) { carried = tv3(s.points[i].x - c.x, 0.0, s.points[i].z - c.z) }
+        let flat = carried.sub(t.scaled(raohe.core.dot(carried, t)))
+        if raohe.core.dot(flat, flat) < 1e-10 {
+            flat = raohe.core.cross(t, if t.y.abs() < 0.9 { tv3(0.0, 1.0, 0.0) } else { tv3(1.0, 0.0, 0.0) })
+        }
+        let n = raohe.core.normalize(flat)
+        carried = n
+        s.tangents.push(t)
+        s.ups.push(n)
+        s.sides.push(raohe.core.cross(t, n))
+    }
+    s
+}
+
+// Wrap a skin of radius(angle, t) round a spine, angle 0 on the dorsal side
+// and t from 0 to 1. The skin is open: taper to nothing or bury both ends.
+priv fn temple_skin(mut scene: raohe.geometry.SceneBuilder, spine: TempleSpine, segments: u64, mat: u16,
+                    radius: (f32, f32) -> f32) {
+    let rings = spine.points.len()
+    let (index, surface) = scene.chunk_for(spine.points[rings / 2], mat)
+    let step: f32 = 1.0 / (rings - 1).to_f32()
+    let ea: f32 = 0.25 * raohe.core.TAU / segments.to_f32()
+    let stride = segments.to_u32() + 1
+    for i in 0..rings {
+        let t = i.to_f32() * step
+        let near = spine.points[if i > 0 { i - 1 } else { i }]
+        let far = spine.points[if i + 1 < rings { i + 1 } else { i }]
+        let spans: f32 = if i > 0 && i + 1 < rings { 2.0 } else { 1.0 }
+        let pace = (raohe.core.len(far.sub(near)) / (spans * step)).max(1e-6)
+        for j in 0..=segments {
+            // Close the seam on the same angle, not on a rounded full turn.
+            let a = (j % segments).to_f32() / segments.to_f32() * raohe.core.TAU
+            let (sn, cs) = a.sin_cos()
+            let out = spine.ups[i].scaled(cs).add(spine.sides[i].scaled(sn))
+            let round = spine.sides[i].scaled(cs).sub(spine.ups[i].scaled(sn))
+            let r = radius(a, t)
+            let t0 = (t - 0.25 * step).max(0.0)
+            let t1 = (t + 0.25 * step).min(1.0)
+            let along = (radius(a, t1) - radius(a, t0)) / ((t1 - t0) * pace)
+            let across = (radius(a + ea, t) - radius(a - ea, t)) / (2.0 * ea * r.max(1e-5))
+            let normal = out.sub(spine.tangents[i].scaled(along)).sub(round.scaled(across))
+            let d = scene.chunks[index].vertex(surface, spine.points[i].add(out.scaled(r)), normal,
+                                              raohe.core.v2(j.to_f32() / segments.to_f32(), t))
+            if i > 0 && j > 0 {
+                scene.chunks[index].triangle(surface, d - stride - 1, d - stride, d)
+                scene.chunks[index].triangle(surface, d - stride - 1, d, d - 1)
+            }
+        }
+    }
+}
+
+// A tapering horn, claw, whisker or flame along a few control points.
+priv fn temple_taper(mut scene: raohe.geometry.SceneBuilder, path: [raohe.core.Vec3], r0: f32, r1: f32,
+                     segments: u64, steps: u64, mat: u16) {
+    let spine = temple_spine(path, steps, tv3(0.0, 1.0, 0.0), .None)
+    temple_skin(mut scene, spine, segments, mat) { _, t => raohe.core.lerp(r0, r1, t) }
+}
+
+// A lacquered moulding with softened corners, half extents w across and h up.
+priv fn temple_rail(mut scene: raohe.geometry.SceneBuilder, path: [raohe.core.Vec3], w: f32, h: f32, mat: u16) {
+    let spine = temple_spine(path, 1, tv3(0.0, 1.0, 0.0), .None)
+    temple_skin(mut scene, spine, 8, mat) { a, _ =>
+        let (s, c) = a.sin_cos()
+        let x = s * s / (w * w)
+        let y = c * c / (h * h)
+        1.0 / (x * x * x + y * y * y).pow(1.0 / 6.0)
+    }
+}
+
+priv fn temple_ellipsoid(mut scene: raohe.geometry.SceneBuilder, center: raohe.core.Vec3, radii: raohe.core.Vec3,
+                         euler: raohe.core.Vec3, segments: u32, rings: u32, mat: u16) {
+    scene.push_trs(center, euler, radii)
+    raohe.geometry.add_sphere(mut scene, raohe.core.Vec3 {}, 1.0, segments, rings, mat)
+    scene.pop_mat()
+}
+
+// A box whose long axis runs from a to b, w across and h deep.
+priv fn temple_beam(mut scene: raohe.geometry.SceneBuilder, a: raohe.core.Vec3, b: raohe.core.Vec3,
+                    w: f32, h: f32, bevel: f32, mat: u16) {
+    let d = b.sub(a)
+    let length = raohe.core.len(d)
+    if length == 0.0 { return }
+    let y = d.scaled(1.0 / length)
+    let x = raohe.core.cross(y, tv3(0.0, 0.0, 1.0))
+    if raohe.core.dot(x, x) < 1e-6 { x = tv3(1.0, 0.0, 0.0) }
+    x = raohe.core.normalize(x)
+    let z = raohe.core.cross(x, y)
+    let c = a.add(b).scaled(0.5)
+    scene.push_mat(raohe.core.Mat4 { m: [x.x, x.y, x.z, 0.0, y.x, y.y, y.z, 0.0, z.x, z.y, z.z, 0.0, c.x, c.y, c.z, 1.0] })
+    raohe.geometry.add_chamfer_box(mut scene, raohe.core.Vec3 {}, tv3(w, length, h), bevel, mat)
+    scene.pop_mat()
+}
+
+priv fn temple_tri(mut scene: raohe.geometry.SceneBuilder, index: u64, surface: raohe.geometry.Surface,
+                   a: raohe.core.Vec3, b: raohe.core.Vec3, c: raohe.core.Vec3) {
+    let n = raohe.core.cross(b.sub(a), c.sub(a))
+    let first = scene.chunks[index].vertex(surface, a, n, raohe.core.v2(0.0, 0.0))
+    let _ = scene.chunks[index].vertex(surface, b, n, raohe.core.v2(1.0, 0.0))
+    let _ = scene.chunks[index].vertex(surface, c, n, raohe.core.v2(0.5, 1.0))
+    scene.chunks[index].triangle(surface, first, first + 1, first + 2)
+}
+
+// A solid fin, tooth or claw: base edge a-b, `half` thick to each side.
+priv fn temple_spike(mut scene: raohe.geometry.SceneBuilder, a: raohe.core.Vec3, b: raohe.core.Vec3,
+                     tip: raohe.core.Vec3, half: f32, mat: u16) {
+    let (index, surface) = scene.chunk_for(tip, mat)
+    let s = raohe.core.normalize(raohe.core.cross(b.sub(a), tip.sub(a))).scaled(half)
+    temple_tri(mut scene, index, surface, a.add(s), b.add(s), tip)
+    temple_tri(mut scene, index, surface, b.sub(s), a.sub(s), tip)
+    temple_tri(mut scene, index, surface, b.add(s), b.sub(s), tip)
+    temple_tri(mut scene, index, surface, a.sub(s), a.add(s), tip)
+}
+
+// A curling cloud head with a tail, the motif on every carved band. Lies in
+// XY and turns towards `dir`.
+priv fn temple_cloud(mut scene: raohe.geometry.SceneBuilder, center: raohe.core.Vec3, size: f32, dir: f32, mat: u16) {
+    let path: [raohe.core.Vec3; 10] = [raohe.core.Vec3 {}; 10]
+    path[0] = center.add(tv3(-1.05 * dir * size, -0.38 * size, 0.0))
+    for k in 1..10 {
+        let a = -2.2 + 0.70 * k.to_f32()
+        let r = size * (0.62 - 0.055 * k.to_f32())
+        path[k] = center.add(tv3(dir * r * a.cos(), r * a.sin(), 0.0))
+    }
+    let spine = temple_spine(path, 1, tv3(0.0, 0.0, 1.0), .None)
+    temple_skin(mut scene, spine, 4, mat) { _, t => size * (0.055 + 0.13 * (t * 3.0).min(1.0) * (1.2 - 0.6 * t)) }
+}
+
+// A carved flower facing +Z, petals raised towards their middles.
+priv fn temple_rosette(mut scene: raohe.geometry.SceneBuilder, center: raohe.core.Vec3, r: f32, petals: u64, depth: f32, mat: u16) {
+    temple_patch(mut scene, petals * 4, 2, mat) { u, v =>
+        let a = -raohe.core.TAU * u
+        let lobe = (0.5 * petals.to_f32() * a).cos().abs().sqrt()
+        let reach = r * v * (0.60 + 0.40 * lobe)
+        let y = depth * ((1.0 - v * v) * 0.62 + 0.72 * lobe * v * (1.0 - v) * 2.0)
+        TempleVertex { p: center.add(tv3(reach * a.cos(), reach * a.sin(), y)), u, v, ao: 0.45 + 0.55 * lobe }
+    }
+}
+
+// A plain dome facing +Z: studs, end tiles and flower hearts.
+priv fn temple_stud(mut scene: raohe.geometry.SceneBuilder, center: raohe.core.Vec3, r: f32, depth: f32, segments: u64, mat: u16) {
+    temple_patch(mut scene, segments, 2, mat) { u, v =>
+        let (s, c) = (-raohe.core.TAU * u).sin_cos()
+        let q = v * raohe.core.PI * 0.5
+        TempleVertex { p: center.add(tv3(r * q.sin() * c, r * q.sin() * s, depth * q.cos())), u, v }
+    }
+}
+
+// Raised border round a w by h panel facing +Z.
+priv fn temple_border(mut scene: raohe.geometry.SceneBuilder, center: raohe.core.Vec3, w: f32, h: f32, bar: f32, depth: f32, mat: u16) {
+    for s in TEMPLE_SIDES {
+        raohe.geometry.add_box(mut scene, center.add(tv3(0.0, s * 0.5 * (h - bar), 0.0)), tv3(w, bar, depth), mat)
+        raohe.geometry.add_box(mut scene, center.add(tv3(s * 0.5 * (w - bar), 0.0, 0.0)), tv3(bar, h - 2.0 * bar, depth), mat)
+    }
+}
+
+// One full-bleed quad facing +Z.
+priv fn temple_face(mut scene: raohe.geometry.SceneBuilder, c: raohe.core.Vec3, w: f32, h: f32, mat: u16) {
+    let x = 0.5 * w
+    let y = 0.5 * h
+    raohe.geometry.add_quad(mut scene, c.add(tv3(-x, -y, 0.0)), c.add(tv3(x, -y, 0.0)), c.add(tv3(x, y, 0.0)), c.add(tv3(-x, y, 0.0)), mat)
+}
+
+// A torus about local Y.
+priv fn temple_ring(mut scene: raohe.geometry.SceneBuilder, center: raohe.core.Vec3, radius: f32, rim: f32, segments: u32, mat: u16) {
+    let profile: [raohe.core.Vec2; 7] = [raohe.core.Vec2 {}; 7]
+    for i in 0..7 {
+        let (s, c) = ((i % 6).to_f32() * raohe.core.PI / 3.0).sin_cos()
+        profile[i] = raohe.core.v2(radius + rim * c, rim * s)
+    }
+    raohe.geometry.add_lathe(mut scene, center, profile, segments, mat)
+}
+
+// The outer half of one, sunk its own thickness into something solid.
+priv fn temple_collar(mut scene: raohe.geometry.SceneBuilder, center: raohe.core.Vec3, radius: f32, rim: f32, segments: u32, mat: u16) {
+    raohe.geometry.add_lathe(mut scene, center, [
+        raohe.core.v2(radius - rim, -rim), raohe.core.v2(radius + 0.5 * rim, -0.87 * rim), raohe.core.v2(radius + rim, 0.0),
+        raohe.core.v2(radius + 0.5 * rim, 0.87 * rim), raohe.core.v2(radius - rim, rim)
+    ], segments, mat)
+}
+
+// ---- Signs ----------------------------------------------------------------
+
+/// Two runs per character: the shadow side of the cut, then the gilding.
+priv fn temple_glyph(mut job: raohe.geometry.SignJob, text: str, x: f32, y: f32, size: f32, color: u32, shadow: u32, drop: f32) {
+    job.glyphs.push(raohe.geometry.GlyphRun { text: text.clone(), x: x + 0.7 * drop, y: y + drop, size, color: shadow })
+    job.glyphs.push(raohe.geometry.GlyphRun {
+        text: text.clone(), x, y, size, color, stroke_color: shadow, stroke_width: size * 0.012
+    })
+}
+
+// Queue a job and return the material that shows it. Ids are positions in
+// scene.sign_jobs. The shader multiplies `emissive` by the painted colour.
+priv fn temple_sign(mut scene: raohe.geometry.SceneBuilder, move job: raohe.geometry.SignJob, look: raohe.MaterialDef) -> u16 {
+    job.brush = true
+    let id = scene.sign_jobs.len().to_u32()
+    job.id = id
+    scene.sign_jobs.push(move job)
+    let mat = look
+    mat.tex_source = 1
+    mat.tex_layer = id
+    scene.materials.add(mat)
+}
+
+priv const TEMPLE_NAME: [str; 5] = ["松", "山", "慈", "祐", "宮"]
+priv const TEMPLE_VERSES: [[str; 4]; 3] = [
+    ["風", "調", "雨", "順"], ["天", "上", "聖", "母"], ["國", "泰", "民", "安"]
+]
+
+priv fn temple_gilt_board() -> raohe.MaterialDef {
+    raohe.MaterialDef {
+        roughness: 0.3, porosity: 0.1, wet_coat_strength: 0.6,
+        emissive: raohe.core.v3(0.42, 0.40, 0.36), emissive_mirror_scale: 3.0
+    }
+}
+
+// The grand plaque reads from right to left, as it does over the real door.
+priv fn temple_title(mut scene: raohe.geometry.SceneBuilder) -> u16 {
+    let job = raohe.geometry.SignJob { id: 0, width: 832, height: 208, background: 0x5c0f0c, foreground: 0xffce68, accent: 0xe59644 }
+    for i in 0..5 {
+        temple_glyph(mut job, TEMPLE_NAME[i], 416.0 + (2.0 - i.to_f32()) * 146.0, 154.0, 141.0, 0xffce68, 0x210605, 5.0)
+    }
+    temple_sign(mut scene, move job, temple_gilt_board())
+}
+
+priv fn temple_verse(mut scene: raohe.geometry.SceneBuilder, verse: u64) -> u16 {
+    let job = raohe.geometry.SignJob { id: 0, width: 256, height: 768, background: 0x7c1a0c, foreground: 0xffdf8b, accent: 0xfcdc86 }
+    for i in 0..4 {
+        temple_glyph(mut job, TEMPLE_VERSES[verse][i], 128.0, 187.0 + 164.0 * i.to_f32(), 159.0, 0xffdf8b, 0x2c0705, 6.0)
+    }
+    temple_sign(mut scene, move job, temple_gilt_board())
+}
+
+priv fn temple_fortune(mut scene: raohe.geometry.SceneBuilder) -> u16 {
+    let job = raohe.geometry.SignJob { id: 0, width: 256, height: 256, background: 0x9e2312, foreground: 0xffedc0, accent: 0xffc675 }
+    temple_glyph(mut job, "福", 128.0, 192.0, 178.0, 0xffd98a, 0x3c0a06, 5.0)
+    let look = temple_gilt_board()
+    look.emissive = raohe.core.v3(0.10, 0.09, 0.07)
+    temple_sign(mut scene, move job, look)
+}
+
+// ---- Materials ------------------------------------------------------------
+
+priv struct TempleKit {
+    stone: u16
+    pale_stone: u16
+    dark_stone: u16
+    lacquer: u16
+    dark: u16
+    deep: u16
+    gold: u16
+    brass: u16
+    bronze: u16
+    jade: u16
+    teal: u16
+    cream: u16
+    ivory: u16
+    ink: u16
+    ember_red: u16
+    tile: u16
+    silk: u16
+    cloth: u16
+    window: u16
+    rope: u16
+    bulb: u16
+    flame: u16
+    votive: u16
+    ember: u16
+    stick: u16
+    ash: u16
+    fruit: u16
+    leaf: u16
+    clay: u16
+    title: u16
+    verses: [u16; 3]
+    fortune: u16
+    bulbs: u32
+}
+
+priv fn temple_stone(tone: raohe.core.Vec3) -> raohe.MaterialDef {
+    raohe.MaterialDef {
+        base_color: tone, roughness: 0.70, porosity: 0.7, wet_coat_strength: 0.85,
+        uv_scale: raohe.core.v2(0.0, 1.25), tex_layer: raohe.art.MAT_TEMPLE_STONE, shader_mode: 5
+    }
+}
+
+priv fn temple_lacquer(tone: raohe.core.Vec3) -> raohe.MaterialDef {
+    raohe.MaterialDef {
+        base_color: tone, roughness: 0.28, porosity: 0.1, wet_coat_strength: 0.75,
+        uv_scale: raohe.core.v2(0.0, 1.0), tex_layer: raohe.art.MAT_RED_LACQUER
+    }
+}
+
+priv fn temple_metal(tone: raohe.core.Vec3, roughness: f32) -> raohe.MaterialDef {
+    raohe.MaterialDef {
+        base_color: tone, roughness, metallic: 0.92, wet_coat_strength: 0.8,
+        uv_scale: raohe.core.v2(0.0, 3.0), tex_layer: raohe.art.MAT_BRASS_GOLD
+    }
+}
+
+// Cut porcelain shards set in mortar: the skin of the ridge dragons.
+priv fn temple_porcelain(color: u32) -> raohe.MaterialDef {
+    raohe.MaterialDef {
+        base_color: raohe.core.hex_to_linear_rgb(color).scaled(1.25), roughness: 0.22, porosity: 0.08, wet_coat_strength: 0.95,
+        uv_scale: raohe.core.v2(0.0, 5.0), tex_layer: raohe.art.MAT_CERAMIC_TILE
+    }
+}
+
+// Oil paint over timber, on brackets and dentils.
+priv fn temple_paint(color: u32) -> raohe.MaterialDef {
+    raohe.MaterialDef {
+        base_color: raohe.core.hex_to_linear_rgb(color).scaled(1.3), roughness: 0.34, porosity: 0.1, wet_coat_strength: 0.7,
+        uv_scale: raohe.core.v2(0.0, 1.2), tex_layer: raohe.art.MAT_PAINTED_METAL
+    }
+}
+
+priv fn temple_plain(color: u32, roughness: f32) -> raohe.MaterialDef {
+    raohe.MaterialDef { base_color: raohe.core.hex_to_linear_rgb(color), roughness, tex_layer: raohe.shaders.UNTEXTURED }
+}
+
+// Self-lit parts too small to shade: rope lights, flames, incense tips.
+priv fn temple_light(color: u32, peak: f32, mirror: f32) -> raohe.MaterialDef {
+    raohe.MaterialDef {
+        base_color: raohe.core.Vec3 {}, emissive: raohe.core.hex_to_linear_rgb(color).scaled(peak),
+        emissive_mirror_scale: mirror, tex_layer: raohe.shaders.UNTEXTURED, flags: TEMPLE_F_UNLIT
+    }
+}
+
+priv fn TempleKit.new(mut scene: raohe.geometry.SceneBuilder, protos: raohe.geometry.PrototypeIds) -> TempleKit {
+    let title = temple_title(mut scene)
+    let verses = [temple_verse(mut scene, 0), temple_verse(mut scene, 1), temple_verse(mut scene, 2)]
+    let fortune = temple_fortune(mut scene)
+    TempleKit {
+        stone: scene.materials.add(temple_stone(temple_one(1.0))),
+        pale_stone: scene.materials.add(temple_stone(tv3(1.22, 1.20, 1.14))),
+        dark_stone: scene.materials.add(temple_stone(tv3(0.62, 0.60, 0.57))),
+        lacquer: scene.materials.add(temple_lacquer(tv3(0.70, 0.62, 0.62))),
+        dark: scene.materials.add(temple_lacquer(tv3(0.13, 0.55, 0.62))),
+        deep: scene.materials.add(temple_lacquer(tv3(0.34, 0.40, 0.42))),
+        gold: scene.materials.add(temple_metal(temple_one(1.0), 0.24)),
+        brass: scene.materials.add(temple_metal(tv3(0.76, 0.66, 0.55), 0.31)),
+        bronze: scene.materials.add(temple_metal(tv3(0.36, 0.33, 0.30), 0.36)),
+        jade: scene.materials.add(temple_paint(0x207465)),
+        teal: scene.materials.add(temple_porcelain(0x1f7f72)),
+        cream: scene.materials.add(temple_porcelain(0xe9be88)),
+        ivory: scene.materials.add(temple_porcelain(0xf0cd8a)),
+        ink: scene.materials.add(temple_paint(0x0e2c36)),
+        ember_red: scene.materials.add(temple_porcelain(0xb3260f)),
+        tile: scene.materials.add(raohe.MaterialDef {
+            roughness: 0.26, porosity: 0.05, wet_coat_strength: 0.95, tex_layer: raohe.art.MAT_TEMPLE_ROOF_TILE
+        }),
+        // The texture has eight hoops and the shader nine; the bias lines up
+        // the ones around the waist.
+        silk: scene.materials.add(raohe.MaterialDef {
+            base_color: tv3(0.46, 0.018, 0.010), emissive: tv3(0.50, 0.0165, 0.0035), emissive_mirror_scale: 5.0,
+            roughness: 0.55, porosity: 0.2, wet_coat_strength: 0.45, uv_scale: raohe.core.v2(2.0, 1.125),
+            uv_bias: raohe.core.v2(0.0, -0.0625), tex_layer: raohe.art.MAT_LANTERN_SILK, shader_mode: 1,
+            sss_tint: tv3(1.0, 0.62, 0.22), extra_param: 9.0
+        }),
+        cloth: scene.materials.add(raohe.MaterialDef {
+            base_color: tv3(0.50, 0.022, 0.016), roughness: 0.72, porosity: 0.35, wet_coat_strength: 0.3,
+            uv_scale: raohe.core.v2(0.0, 4.0), tex_layer: raohe.art.MAT_PARASOL_FABRIC
+        }),
+        // Oiled paper behind the upper lattices, lit from inside.
+        window: scene.materials.add(raohe.MaterialDef {
+            base_color: tv3(0.62, 0.42, 0.22), emissive: raohe.core.hex_to_linear_rgb(0xf77024).scaled(0.85), emissive_mirror_scale: 3.0,
+            roughness: 0.6, uv_scale: raohe.core.v2(0.0, 1.0), tex_layer: raohe.art.MAT_LANTERN_SILK, shader_mode: 6
+        }),
+        rope: scene.materials.add(temple_light(0xffb040, 5.0, 1.5)),
+        bulb: scene.materials.add(raohe.MaterialDef {
+            base_color: raohe.core.Vec3 {}, emissive: raohe.core.hex_to_linear_rgb(0xffb050).scaled(9.0),
+            tex_layer: raohe.shaders.UNTEXTURED, shader_mode: 6, extra_param: 1.0
+        }),
+        flame: scene.materials.add(temple_light(0xffb642, 7.0, 1.0)),
+        votive: scene.materials.add(raohe.MaterialDef {
+            base_color: tv3(0.40, 0.016, 0.008), emissive: raohe.core.hex_to_linear_rgb(0xff2a0a).scaled(0.85), emissive_mirror_scale: 2.0,
+            roughness: 0.12, wet_coat_strength: 0.6, tex_layer: raohe.shaders.UNTEXTURED, shader_mode: 6
+        }),
+        ember: scene.materials.add(temple_light(0xff4a18, 8.0, 1.0)),
+        stick: scene.materials.add(temple_plain(0x9a4a2c, 0.8)),
+        ash: scene.materials.add(temple_plain(0xaea28e, 0.95)),
+        fruit: scene.materials.add(raohe.MaterialDef {
+            base_color: tv3(0.58, 0.150, 0.010), roughness: 0.36, porosity: 0.1, wet_coat_strength: 0.3,
+            tex_layer: raohe.shaders.UNTEXTURED, shader_mode: 3, sss_tint: tv3(0.9, 0.30, 0.03)
+        }),
+        leaf: scene.materials.add(raohe.MaterialDef {
+            base_color: tv3(0.030, 0.115, 0.024), roughness: 0.33, porosity: 0.05, wet_coat_strength: 0.9,
+            tex_layer: raohe.shaders.UNTEXTURED, shader_mode: 2, flags: TEMPLE_F_DOUBLE,
+            sss_tint: tv3(0.10, 0.24, 0.03), extra_param: 0.35
+        }),
+        clay: scene.materials.add(raohe.MaterialDef {
+            roughness: 0.84, porosity: 0.8, wet_coat_strength: 0.8, uv_scale: raohe.core.v2(0.0, 2.5), tex_layer: raohe.art.MAT_TERRACOTTA
+        }),
+        title, verses, fortune, bulbs: protos.sphere_impostor_bulb
+    }
+}
+
+priv fn temple_bulb(mut scene: raohe.geometry.SceneBuilder, k: TempleKit, center: raohe.core.Vec3, radius: f32) {
+    let m = raohe.core.scale(temple_one(radius))
+    m.m[12] = center.x
+    m.m[13] = center.y
+    m.m[14] = center.z
+    scene.add_instance(k.bulbs, m, k.bulb, 1.0, 1.0, 0)
+}
+
+priv fn temple_lamp(mut scene: raohe.geometry.SceneBuilder, x: f32, y: f32, z: f32, color: u32, power: f32, radius: f32) {
+    scene.add_lamp(raohe.geometry.Lamp { x, y, z, color, power, radius })
+}
+
+// ---- Lanterns -------------------------------------------------------------
+
+// Silk over nine hoops, drawn in between them. The rings are evenly spaced in
+// height because the shader reads its hoops from V.
+priv fn temple_lantern(mut scene: raohe.geometry.SceneBuilder, k: TempleKit, zone: i32, c: raohe.core.Vec3, s: f32) {
+    let large = s > 0.45
+    let rings: u64 = if large { 27 } else { 14 }
+    let segments: u32 = if large { 24 } else { 14 }
+    let profile = Vec.with_capacity<raohe.core.Vec2>(rings + 1)
+    for i in 0..=rings {
+        let y = i.to_f32() / rings.to_f32() * 2.0 - 1.0
+        let sag = (raohe.core.PI * 4.5 * y).sin()
+        let gourd = (1.0 - (0.95 * y.abs()).pow(2.3)).sqrt()
+        profile.push(raohe.core.v2(0.49 * s * gourd * (1.0 - 0.030 * sag * sag), 0.47 * s * y))
+    }
+    temple_detail(mut scene, zone, 0)
+    raohe.geometry.add_lathe(mut scene, c, profile, segments, k.silk)
+    temple_detail(mut scene, zone, 1)
+    for side in TEMPLE_SIDES {
+        // Black turned caps with a gilt collar over the last hoop.
+        let y = c.y + side * 0.472 * s
+        raohe.geometry.add_cylinder(mut scene, tv3(c.x, y, c.z), 0.150 * s, 0.105 * s, 12, k.dark)
+        temple_collar(mut scene, tv3(c.x, c.y + side * 0.466 * s, c.z), 0.158 * s, 0.022 * s, if large { 20 } else { 12 }, k.gold)
+    }
+    temple_detail(mut scene, zone, 2)
+    raohe.geometry.add_tube(mut scene, [c.add(tv3(0.0, -0.5 * s, 0.0)), c.add(tv3(0.0, -0.66 * s, 0.0))], 0.014 * s, 6, 1, k.cloth)
+    raohe.geometry.add_sphere(mut scene, c.add(tv3(0.0, -0.585 * s, 0.0)), 0.052 * s, 8, 6, k.gold)
+    raohe.geometry.add_lathe(mut scene, c, [
+        raohe.core.v2(0.0, -0.89 * s), raohe.core.v2(0.058 * s, -0.90 * s), raohe.core.v2(0.050 * s, -0.80 * s), raohe.core.v2(0.036 * s, -0.715 * s),
+        raohe.core.v2(0.046 * s, -0.69 * s), raohe.core.v2(0.030 * s, -0.655 * s), raohe.core.v2(0.0, -0.645 * s)
+    ], 10, k.cloth)
+    if !large { return }
+    // Loose silk threads below the binding.
+    temple_detail(mut scene, zone, 3)
+    for i in 0..14 {
+        let a = i.to_f32() * raohe.core.TAU / 14.0
+        let r = 0.056 * s
+        raohe.geometry.add_tube(mut scene, [
+            c.add(tv3(r * a.cos(), -0.89 * s, r * a.sin())), c.add(tv3(1.25 * r * a.cos(), (-0.95 - 0.02 * (i % 3).to_f32()) * s, 1.25 * r * a.sin()))
+        ], 0.007 * s, 3, 1, if i % 4 == 0 { k.gold } else { k.cloth })
+    }
+}
+
+priv fn temple_cord(mut scene: raohe.geometry.SceneBuilder, k: TempleKit, zone: i32, a: raohe.core.Vec3, b: raohe.core.Vec3) {
+    temple_detail(mut scene, zone, 1)
+    raohe.geometry.add_tube(mut scene, [a, b], 0.009, 5, 1, k.dark)
+}
+
+// ---- Dragons --------------------------------------------------------------
+
+@derive(Copy)
+priv struct TempleDragon {
+    body: u16
+    belly: u16
+    crest: u16
+    horn: u16
+    mane: u16
+    eye: u16
+    pupil: u16
+    mouth: u16
+}
+
+// Overlapping scales: each row rises to a lip and tucks under the next, and
+// neighbouring columns are half a row apart.
+priv fn temple_scales(a: f32, t: f32, rows: f32, columns: f32) -> f32 {
+    let c = a / raohe.core.TAU * columns
+    let stagger: f32 = if (c - (c * 0.5).floor() * 2.0) < 1.0 { 0.0 } else { 0.5 }
+    let f = t * rows + stagger
+    let lift = f - f.floor()
+    let round = ((c - c.floor()) * raohe.core.PI).sin()
+    1.0 + 0.085 * lift * (0.35 + 0.65 * round) - 0.035
+}
+
+// Whip tail, full chest two fifths of the way up, slimmer neck.
+priv fn temple_girth(t: f32) -> f32 {
+    0.10 + 0.90 * raohe.core.smoothstep(0.0, 0.45, t) - 0.24 * raohe.core.smoothstep(0.70, 1.0, t)
+}
+
+// Body, belly plates and dorsal flames. Tail at the start of the path.
+priv fn temple_dragon_body(mut scene: raohe.geometry.SceneBuilder, skin: TempleDragon, zone: i32, spine: TempleSpine,
+                          thick: f32, segments: u64) {
+    let last = spine.points.len() - 1
+    let length: f32 = 0.0
+    for i in 0..last { length += raohe.core.len(spine.points[i + 1].sub(spine.points[i])) }
+    let rows = (length / (0.72 * thick)).min(last.to_f32() / 2.5).round()
+    temple_detail(mut scene, zone, 0)
+    temple_skin(mut scene, spine, segments, skin.body) { a, t =>
+        thick * temple_girth(t) * temple_scales(a, t, rows, segments.to_f32() * 0.5)
+    }
+    // Belly plates: the same spine sunk towards the underside.
+    temple_detail(mut scene, zone, 1)
+    let under = TempleSpine {
+        points: Vec.with_capacity(last + 1), tangents: spine.tangents.clone(), ups: spine.ups.clone(), sides: spine.sides.clone()
+    }
+    for i in 0..=last {
+        let r = thick * temple_girth(i.to_f32() / last.to_f32())
+        under.points.push(spine.points[i].sub(spine.ups[i].scaled(0.42 * r)))
+    }
+    temple_skin(mut scene, under, 5, skin.belly) { _, t =>
+        let f = t * rows
+        thick * temple_girth(t) * (0.66 + 0.055 * (f - f.floor()))
+    }
+    let every = std.num.max((last.to_f32() * 0.62 * thick / length).round().to_u64(), 1)
+    let i = every
+    while i + every <= last {
+        let t = i.to_f32() / last.to_f32()
+        let r = thick * temple_girth(t)
+        let base = spine.points[i].add(spine.ups[i].scaled(0.90 * r))
+        let back = spine.tangents[i].scaled(0.36 * thick)
+        let height = r * (0.85 + 0.25 * (i / every % 3).to_f32())
+        temple_spike(mut scene, base.add(back), base.sub(back),
+                     base.add(spine.ups[i].scaled(height)).sub(spine.tangents[i].scaled(0.75 * thick)), 0.13 * thick, skin.crest)
+        i += every
+    }
+    // Flames off the tip of the tail.
+    let up = spine.ups[0].scaled(thick)
+    let along = spine.tangents[0].scaled(thick)
+    for j in 0..5 {
+        let fan = j.to_f32() - 2.0
+        let root = spine.points[0].add(along.scaled(0.25 * fan.abs()))
+        temple_spike(mut scene, root.add(along.scaled(0.3)), root.sub(along.scaled(0.2)),
+                     root.add(up.scaled(0.95 * fan)).sub(along.scaled(2.3 - 0.35 * fan.abs())), 0.10 * thick, skin.crest)
+    }
+}
+
+// Forearm, elbow tuft and four spread claws.
+priv fn temple_dragon_leg(mut scene: raohe.geometry.SceneBuilder, skin: TempleDragon, zone: i32, claws: u8,
+                         root: raohe.core.Vec3, knee: raohe.core.Vec3, foot: raohe.core.Vec3, r: f32) {
+    temple_detail(mut scene, zone, 1)
+    let spine = temple_spine([root, knee, foot], 3, tv3(0.0, 1.0, 0.0), .None)
+    temple_skin(mut scene, spine, 6, skin.body) { _, t => r * (1.0 - 0.52 * t + 0.35 * raohe.core.smoothstep(0.78, 1.0, t)) }
+    let forward = raohe.core.normalize(foot.sub(knee))
+    let side = raohe.core.normalize(raohe.core.cross(forward, root.sub(foot)))
+    let lift = raohe.core.cross(side, forward)
+    temple_spike(mut scene, knee.add(forward.scaled(0.5 * r)), knee.sub(forward.scaled(0.5 * r)),
+                 knee.sub(forward.scaled(2.4 * r)).add(lift.scaled(-1.4 * r)), 0.2 * r, skin.crest)
+    temple_detail(mut scene, zone, claws)
+    for j in 0..4 {
+        let fan = (j.to_f32() - 1.5) * 0.62
+        let out = forward.scaled(fan.cos()).add(side.scaled(fan.sin()))
+        let start = foot.sub(forward.scaled(0.2 * r)).add(side.scaled(0.45 * r * fan))
+        temple_taper(mut scene, [start, foot.add(out.scaled(1.35 * r)).add(lift.scaled(0.45 * r)), foot.add(out.scaled(2.3 * r)).sub(lift.scaled(0.25 * r))],
+                     0.36 * r, 0.05 * r, 4, 2, skin.horn)
+    }
+}
+
+// x, centre height, half width, height above and depth below the centre line,
+// from the neck to the tip of the snout. Head length is about one unit.
+priv const TEMPLE_SKULL: [[f32; 5]; 9] = [
+    [-0.42, 0.00, 0.20, 0.20, 0.18], [-0.28, 0.02, 0.26, 0.24, 0.20], [-0.12, 0.03, 0.29, 0.25, 0.17],
+    [0.04, 0.05, 0.25, 0.23, 0.13], [0.18, 0.04, 0.18, 0.13, 0.10], [0.34, 0.04, 0.165, 0.105, 0.09],
+    [0.47, 0.05, 0.19, 0.13, 0.09], [0.555, 0.04, 0.11, 0.075, 0.055], [0.585, 0.03, 0.0, 0.0, 0.0]
+]
+
+priv fn temple_skull(v: f32) -> [f32; 5] {
+    let x = v.clamp(0.0, 1.0) * 8.0
+    let i = std.num.min(x.to_u64(), 7)
+    let f = x - i.to_f32()
+    let t = f * f * (3.0 - 2.0 * f)
+    let row: [f32; 5] = [0.0; 5]
+    for j in 0..5 { row[j] = raohe.core.lerp(TEMPLE_SKULL[i][j], TEMPLE_SKULL[i + 1][j], if j == 0 { f } else { t }) }
+    row
+}
+
+priv fn temple_bump(x: f32, width: f32) -> f32 { (0.0 - (x / width) * (x / width)).exp() }
+
+// Local frame: snout towards +X, crown towards +Y.
+priv fn temple_dragon_head(mut scene: raohe.geometry.SceneBuilder, skin: TempleDragon, zone: i32, fine: bool) {
+    temple_detail(mut scene, zone, 0)
+    temple_patch(mut scene, if fine { 16 } else { 10 }, if fine { 20 } else { 13 }, skin.body) { u, v =>
+        let a = raohe.core.TAU * u
+        let (s, c) = a.sin_cos()
+        let q = temple_skull(v)
+        // Brows, flared nostrils, sockets and cheeks, alike on both sides.
+        let d = c.clamp(-1.0, 1.0).acos()
+        let k = 1.0 + 0.30 * temple_bump(d - 0.72, 0.30) * temple_bump(v - 0.40, 0.065)
+            + 0.34 * temple_bump(d - 0.62, 0.35) * temple_bump(v - 0.78, 0.055)
+            - 0.13 * temple_bump(d - 1.22, 0.26) * temple_bump(v - 0.44, 0.070)
+            + 0.14 * temple_bump(d - 1.90, 0.50) * temple_bump(v - 0.24, 0.090)
+        TempleVertex {
+            p: tv3(q[0], q[1] + c * k * (if c > 0.0 { q[3] } else { q[4] }), s * k * q[2]), u, v,
+            ao: 1.0 - 0.45 * temple_bump(d - 1.22, 0.30) * temple_bump(v - 0.44, 0.08)
+        }
+    }
+    temple_patch(mut scene, 8, 5, skin.body) { u, v =>
+        let (s, c) = (raohe.core.TAU * u).sin_cos()
+        let w = 0.165 * (1.0 - 0.38 * v) * (1.0 - v * v * v * v).max(0.0).sqrt()
+        TempleVertex { p: tv3(-0.16 + 0.60 * v, -0.11 - 0.15 * v + c * 0.36 * w, s * w), u, v, ao: 0.8 }
+    }
+    temple_detail(mut scene, zone, 1)
+    temple_taper(mut scene, [tv3(-0.08, -0.12, 0.0), tv3(0.16, -0.135, 0.0), tv3(0.38, -0.12, 0.0), tv3(0.56, -0.03, 0.0)], 0.05, 0.012, 5, 2, skin.mouth)
+    for s in TEMPLE_SIDES {
+        temple_ellipsoid(mut scene, tv3(0.055, 0.125, 0.198 * s), temple_one(0.062), raohe.core.Vec3 {}, 8, 6, skin.eye)
+        temple_ellipsoid(mut scene, tv3(0.092, 0.130, 0.232 * s), temple_one(0.031), raohe.core.Vec3 {}, 6, 4, skin.pupil)
+        // Eyebrows sweep back into flames.
+        temple_taper(mut scene, [tv3(0.15, 0.17, 0.12 * s), tv3(0.02, 0.255, 0.215 * s), tv3(-0.16, 0.32, 0.29 * s), tv3(-0.34, 0.47, 0.30 * s)],
+                     0.042, 0.005, 5, 2, skin.mane)
+        temple_taper(mut scene, [tv3(-0.14, 0.20, 0.10 * s), tv3(-0.30, 0.42, 0.15 * s), tv3(-0.52, 0.56, 0.22 * s), tv3(-0.70, 0.80, 0.20 * s)],
+                     0.044, 0.012, 6, 2, skin.horn)
+        temple_taper(mut scene, [tv3(-0.40, 0.49, 0.18 * s), tv3(-0.44, 0.67, 0.29 * s), tv3(-0.56, 0.82, 0.31 * s)], 0.028, 0.008, 5, 2, skin.horn)
+        temple_spike(mut scene, tv3(-0.13, 0.05, 0.25 * s), tv3(-0.25, 0.12, 0.24 * s), tv3(-0.45, 0.16, 0.46 * s), 0.022, skin.crest)
+    }
+    // Mane: locks fan out behind the jaw and flick up at the ends.
+    let locks: u64 = if fine { 11 } else { 9 }
+    for i in 0..locks {
+        let a = (i.to_f32() / (locks - 1).to_f32() - 0.5) * 4.9
+        let (s, c) = a.sin_cos()
+        let reach: f32 = if i % 2 == 0 { 1.0 } else { 0.80 }
+        temple_taper(mut scene, [
+            tv3(-0.28, 0.20 * c, 0.235 * s), tv3(-0.28 - 0.20 * reach, 0.35 * c + 0.01, 0.40 * s),
+            tv3(-0.28 - 0.42 * reach, 0.40 * c + 0.03, 0.45 * s), tv3(-0.28 - 0.62 * reach, 0.52 * c + 0.12, 0.43 * s)
+        ], 0.058, 0.004, 5, 2, if i % 2 == 0 { skin.mane } else { skin.crest })
+    }
+    temple_detail(mut scene, zone, 2)
+    for s in TEMPLE_SIDES {
+        temple_taper(mut scene, [
+            tv3(0.47, 0.05, 0.15 * s), tv3(0.63, 0.09, 0.32 * s), tv3(0.68, 0.25, 0.50 * s), tv3(0.56, 0.45, 0.60 * s), tv3(0.63, 0.62, 0.68 * s)
+        ], 0.017, 0.003, 4, 3, skin.horn)
+        // Fangs outside the lip, then a row of molars.
+        temple_spike(mut scene, tv3(0.46, -0.01, 0.135 * s), tv3(0.40, -0.02, 0.145 * s), tv3(0.45, -0.16, 0.140 * s), 0.018, skin.eye)
+        temple_spike(mut scene, tv3(0.36, -0.20, 0.100 * s), tv3(0.31, -0.19, 0.105 * s), tv3(0.35, -0.07, 0.115 * s), 0.014, skin.eye)
+        for j in 0..4 {
+            let x = 0.06 + 0.075 * j.to_f32()
+            temple_spike(mut scene, tv3(x + 0.03, -0.035, 0.15 * s), tv3(x - 0.03, -0.035, 0.155 * s), tv3(x, -0.095, 0.15 * s), 0.014, skin.eye)
+        }
+    }
+    for j in 0..3 {
+        let z = (j.to_f32() - 1.0) * 0.07
+        temple_taper(mut scene, [tv3(0.24, -0.24, z), tv3(0.18, -0.40, 1.5 * z), tv3(0.02, -0.53, 1.8 * z), tv3(-0.02, -0.68, 1.4 * z)], 0.036, 0.004, 4, 2, skin.mane)
+    }
+}
+
+// Glazed dragon on a ridge, rearing up to face the pearl. `s` is the end of
+// the ridge it stands on.
+priv fn temple_ridge_dragon(mut scene: raohe.geometry.SceneBuilder, k: TempleKit, zone: i32, at: raohe.core.Vec3, s: f32, size: f32) {
+    let skin = TempleDragon {
+        body: k.ivory, belly: k.teal, crest: k.teal, horn: k.gold, mane: k.teal, eye: k.cream, pupil: k.dark, mouth: k.ember_red
+    }
+    scene.push_trs(at, raohe.core.Vec3 {}, temple_one(size))
+    let shape: [(f32, f32, f32); 12] = [
+        (0.70, 0.46, 0.14), (0.63, 0.14, 0.17), (0.40, -0.06, 0.12), (0.06, -0.09, 0.05), (-0.30, -0.12, 0.09), (-0.57, 0.00, 0.07),
+        (-0.47, 0.24, 0.00), (-0.12, 0.31, -0.05), (0.17, 0.58, -0.02), (-0.02, 0.92, 0.04), (-0.32, 0.99, 0.08), (-0.50, 0.85, 0.09)
+    ]
+    let path: [raohe.core.Vec3; 12] = [raohe.core.Vec3 {}; 12]
+    for i in 0..12 { path[i] = tv3(shape[i].0 * s, shape[i].1, shape[i].2) }
+    // The first dorsal direction faces out of the coil, away from the pearl.
+    let near = size > 0.7
+    let spine = temple_spine(path, if near { 5 } else { 4 }, tv3(s, 0.3, 0.0), .None)
+    temple_dragon_body(mut scene, skin, zone, spine, 0.125, if near { 10 } else { 8 })
+    let claws: u8 = if near { 1 } else { 2 }
+    temple_dragon_leg(mut scene, skin, zone, claws, tv3(-0.06 * s, 0.36, 0.04), tv3(-0.20 * s, 0.30, 0.22), tv3(-0.42 * s, 0.42, 0.26), 0.055)
+    temple_dragon_leg(mut scene, skin, zone, claws, tv3(0.14 * s, 0.66, 0.05), tv3(0.36 * s, 0.62, 0.14), tv3(0.48 * s, 0.82, 0.18), 0.055)
+    temple_dragon_leg(mut scene, skin, zone, claws, tv3(0.24 * s, -0.03, 0.12), tv3(0.34 * s, 0.12, 0.24), tv3(0.20 * s, 0.24, 0.29), 0.048)
+    scene.push_trs(tv3(-0.62 * s, 0.79, 0.10), raohe.core.v3(0.0, if s > 0.0 { raohe.core.PI } else { 0.0 }, -0.12), temple_one(0.47))
+    temple_dragon_head(mut scene, skin, zone, false)
+    scene.pop_mat()
+    scene.pop_mat()
+}
+
+// ---- Stone columns --------------------------------------------------------
+
+// A 28-sided granite shaft with one dragon climbing it in high relief. Left
+// and right halves of the porch wind in opposite directions.
+priv fn temple_column(mut scene: raohe.geometry.SceneBuilder, k: TempleKit, j: u64) {
+    let u = TEMPLE_BAY * (j.to_f32() - 3.5)
+    let z: f32 = 1.245
+    let inward: f32 = if u < 0.0 { 1.0 } else { -1.0 }
+    let zone = temple_wing(u)
+    temple_detail(mut scene, zone, 0)
+    raohe.geometry.add_cylinder(mut scene, tv3(u, 2.261, z), 0.202, 3.712, 28, k.stone)
+    raohe.geometry.add_chamfer_box(mut scene, tv3(u, 0.733, z), tv3(0.566, 0.472, 0.6), 0.016, k.dark_stone)
+    raohe.geometry.add_chamfer_box(mut scene, tv3(u, 3.519, z), tv3(0.57, 0.279, 0.613), 0.014, k.stone)
+    temple_detail(mut scene, zone, 1)
+    // Square plinth and abacus mouldings, then a turned base and collars.
+    raohe.geometry.add_chamfer_box(mut scene, tv3(u, 0.528, z), tv3(0.632, 0.062, 0.666), 0.014, k.dark_stone)
+    raohe.geometry.add_chamfer_box(mut scene, tv3(u, 0.950, z), tv3(0.622, 0.050, 0.656), 0.012, k.stone)
+    raohe.geometry.add_chamfer_box(mut scene, tv3(u, 3.677, z), tv3(0.640, 0.052, 0.683), 0.012, k.dark_stone)
+    raohe.geometry.add_chamfer_box(mut scene, tv3(u, 3.389, z), tv3(0.612, 0.030, 0.655), 0.008, k.brass)
+    raohe.geometry.add_lathe(mut scene, tv3(u, 0.0, z), [
+        raohe.core.v2(0.284, 0.970), raohe.core.v2(0.290, 0.992), raohe.core.v2(0.262, 1.008), raohe.core.v2(0.246, 1.030), raohe.core.v2(0.262, 1.052),
+        raohe.core.v2(0.272, 1.087), raohe.core.v2(0.256, 1.120), raohe.core.v2(0.214, 1.134), raohe.core.v2(0.201, 1.160)
+    ], 24, k.dark_stone)
+    for (y, r) in TEMPLE_COLLARS { temple_collar(mut scene, tv3(u, y, z), r - 0.036, 0.036, 24, k.brass) }
+    for side in 0..4 {
+        // Carved fields on the four faces of the pedestal.
+        let half: f32 = if side % 2 == 0 { 0.3 } else { 0.283 }
+        let wide: f32 = if side % 2 == 0 { 0.566 } else { 0.6 }
+        scene.push_trs(tv3(u, 0.733, z), raohe.core.v3(0.0, side.to_f32() * raohe.core.PI * 0.5, 0.0), temple_one(1.0))
+        temple_detail(mut scene, zone, 1)
+        temple_border(mut scene, tv3(0.0, 0.0, half + 0.004), wide - 0.07, 0.38, 0.022, 0.018, k.stone)
+        temple_detail(mut scene, zone, 2)
+        temple_rosette(mut scene, tv3(0.0, 0.0, half), 0.115, 8, 0.034, k.stone)
+        for s in TEMPLE_SIDES { temple_cloud(mut scene, tv3(0.165 * s, -0.02, half), 0.075, s, k.stone) }
+        scene.pop_mat()
+    }
+    // Lotus petals under the shaft.
+    for i in 0..14 {
+        let a = i.to_f32() * raohe.core.TAU / 14.0
+        temple_ellipsoid(mut scene, tv3(u + 0.246 * a.sin(), 1.062, z + 0.246 * a.cos()), tv3(0.054, 0.068, 0.026), raohe.core.v3(0.42, a, 0.0), 6, 4, k.stone)
+    }
+
+    let skin = TempleDragon {
+        body: k.stone, belly: k.pale_stone, crest: k.dark_stone, horn: k.pale_stone, mane: k.stone, eye: k.pale_stone, pupil: k.dark_stone, mouth: k.dark_stone
+    }
+    let axis = tv3(u, 0.0, z)
+    // Angle zero faces the street. The coil keeps the original's pitch and is
+    // phased so that the neck leaves the stone just beside the head.
+    let coil = Vec.with_capacity<raohe.core.Vec3>(31)
+    for i in 0..27 {
+        let t = i.to_f32()
+        let r = 0.209 + 0.030 * raohe.core.smoothstep(0.0, 5.0, t)
+        coil.push(temple_around(axis, inward * (28.0 - t) * 0.451, 1.178 + 0.064 * t, r))
+    }
+    coil.push(temple_around(axis, inward * 0.50, 2.935, 0.268))
+    coil.push(temple_around(axis, inward * 0.16, 2.965, 0.300))
+    coil.push(temple_around(axis, inward * -0.05, 2.920, 0.335))
+    let spine = temple_spine(coil, 4, tv3(0.0, 0.0, 1.0), .Some(axis))
+    temple_dragon_body(mut scene, skin, zone, spine, 0.070, 12)
+    for (i, dir) in TEMPLE_LEGS {
+        let a = inward * (28.0 - i) * 0.451
+        let y = 1.178 + 0.064 * i
+        temple_dragon_leg(mut scene, skin, zone, 2, temple_around(axis, a, y, 0.245), temple_around(axis, a - inward * 0.42, y + 0.115 * dir, 0.300),
+                          temple_around(axis, a - inward * 0.80, y + 0.215 * dir, 0.235), 0.036)
+    }
+    // Clouds fill the bare stone between the turns.
+    temple_detail(mut scene, zone, 2)
+    for i in 0..16 {
+        // Halfway between two turns of the coil, wherever that happens to be.
+        let climb = 0.8 + 1.55 * i.to_f32()
+        let a = inward * (28.0 - climb) * 0.451 + raohe.core.PI
+        scene.push_trs(temple_around(axis, a, 1.215 + 0.064 * climb, 0.203), raohe.core.v3(0.0, a, 0.0), temple_one(1.0))
+        temple_cloud(mut scene, raohe.core.Vec3 {}, 0.082, if i % 2 == 0 { 1.0 } else { -1.0 }, k.stone)
+        scene.pop_mat()
+    }
+    let yaw = std.f32.atan2(-0.90, 0.44 * inward)
+    scene.push_trs(tv3(u + 0.035 * inward, 2.86, z + 0.365), raohe.core.v3(0.0, yaw, -0.16), temple_one(0.44))
+    temple_dragon_head(mut scene, skin, zone, true)
+    scene.pop_mat()
+}
+
+priv const TEMPLE_COLLARS: [(f32, f32); 2] = [(3.258, 0.263), (3.329, 0.271)]
+priv const TEMPLE_LEGS: [(f32, f32); 4] = [(6.5, 1.0), (11.5, -1.0), (17.0, 1.0), (22.0, -1.0)]
+
+priv fn temple_around(axis: raohe.core.Vec3, a: f32, y: f32, r: f32) -> raohe.core.Vec3 {
+    let (s, c) = a.sin_cos()
+    tv3(axis.x + r * s, y, axis.z + r * c)
+}
+
+// Three cull zones across the porch.
+priv fn temple_wing(x: f32) -> i32 { TEMPLE_HALL + (if x < -2.8 { 0 } else if x < 2.8 { 1 } else { 2 }) }
+
+// ---- Carved bands ---------------------------------------------------------
+
+// Painted lozenges with a flower in each and gilt clouds in between, on red
+// lacquer. `count` motifs across.
+priv fn temple_frieze(mut scene: raohe.geometry.SceneBuilder, k: TempleKit, zone: i32, c: raohe.core.Vec3, w: f32, h: f32, count: u64) {
+    temple_detail(mut scene, zone, 0)
+    raohe.geometry.add_box(mut scene, c.add(tv3(0.0, 0.0, -0.018)), tv3(w, h, 0.036), k.lacquer)
+    temple_border(mut scene, c.add(tv3(0.0, 0.0, 0.008)), w, h, 0.05 * h + 0.010, 0.024, k.gold)
+    let pitch = w / count.to_f32()
+    let x = 0.36 * pitch
+    let y = 0.40 * h
+    for i in 0..count {
+        let m = c.add(tv3((i.to_f32() + 0.5) * pitch - 0.5 * w, 0.0, 0.0))
+        for (grow, z, gilt) in TEMPLE_LOZENGE {
+            raohe.geometry.add_quad(mut scene, m.add(tv3(0.0, -y * grow, z)), m.add(tv3(x * grow, 0.0, z)), m.add(tv3(0.0, y * grow, z)), m.add(tv3(-x * grow, 0.0, z)),
+                                    if gilt { k.gold } else if i % 2 == 0 { k.jade } else { k.ink })
+        }
+    }
+    temple_detail(mut scene, zone, 1)
+    let r = (0.27 * h).min(0.20 * pitch)
+    for i in 0..count {
+        let m = c.add(tv3((i.to_f32() + 0.5) * pitch - 0.5 * w, 0.0, 0.0))
+        temple_rosette(mut scene, m.add(tv3(0.0, 0.0, 0.006)), r, 6, 0.024, if i % 2 == 0 { k.gold } else { k.ember_red })
+        if i == 0 { continue }
+        for s in TEMPLE_SIDES { temple_cloud(mut scene, m.add(tv3((0.03 * s - 0.5) * pitch, 0.27 * h * s, 0.005)), 0.72 * r, s, k.gold) }
+    }
+}
+
+// Size, height above the ground and whether it is the gilt rim.
+priv const TEMPLE_LOZENGE: [(f32, f32, bool); 2] = [(1.0, 0.003, true), (0.84, 0.006, false)]
+
+// Twin gilt dragons on dark blue-green enamel, chasing the flower between
+// them.
+priv fn temple_inlay(mut scene: raohe.geometry.SceneBuilder, k: TempleKit, zone: i32, c: raohe.core.Vec3, w: f32, h: f32) {
+    temple_detail(mut scene, zone, 0)
+    raohe.geometry.add_box(mut scene, c.add(tv3(0.0, 0.0, -0.012)), tv3(w, h, 0.024), k.ink)
+    temple_border(mut scene, c.add(tv3(0.0, 0.0, 0.006)), w, h, 0.045 * h + 0.006, 0.020, k.gold)
+    let waves = std.num.max((0.57 * w / h).round(), 2.0)
+    for s in TEMPLE_SIDES {
+        // Tail at the outer end, neck rising to the head beside the flower.
+        temple_detail(mut scene, zone, 1)
+        temple_swimmer(mut scene, k, 0.085 * h, waves, 6) { t =>
+            c.add(tv3(s * w * (0.465 - 0.335 * t), 0.21 * h * (waves * raohe.core.PI * (1.0 - t)).cos() * (1.0 - 0.25 * t), 0.008))
+        }
+        temple_detail(mut scene, zone, 2)
+        for i in 0..waves.to_u64() + 1 {
+            let t = i.to_f32() / waves
+            let under: f32 = if (waves.to_u64() - i) % 2 == 0 { -1.0 } else { 1.0 }
+            temple_cloud(mut scene, c.add(tv3(s * w * (0.455 - 0.335 * t), 0.27 * h * under, 0.004)), 0.13 * h, s, k.jade)
+        }
+    }
+    temple_detail(mut scene, zone, 1)
+    temple_rosette(mut scene, c, 0.27 * h, 8, 0.09 * h, k.ember_red)
+    temple_stud(mut scene, c.add(tv3(0.0, 0.0, 0.05 * h)), 0.10 * h, 0.07 * h, 10, k.gold)
+}
+
+// A dragon in low relief along path(t), tail first: body, dorsal fringe, and
+// a horned head with an open jaw.
+priv fn temple_swimmer(mut scene: raohe.geometry.SceneBuilder, k: TempleKit, thick: f32, waves: f32, segments: u64, path: (f32) -> raohe.core.Vec3) {
+    let count = (waves * 5.0).to_u64() + 1
+    let points = Vec.with_capacity<raohe.core.Vec3>(count)
+    for i in 0..count { points.push(path(i.to_f32() / (count - 1).to_f32())) }
+    let spine = temple_spine(points, 1, tv3(0.0, 0.0, 1.0), .None)
+    temple_skin(mut scene, spine, segments, k.gold) { _, t => thick * temple_girth(t) }
+    for i in 1..count - 1 {
+        // `sides` lies in the panel; keep the fringe on one side of the body.
+        let r = thick * temple_girth(i.to_f32() / (count - 1).to_f32())
+        let out: f32 = if spine.sides[i].x * spine.tangents[i].y - spine.sides[i].y * spine.tangents[i].x > 0.0 { 1.0 } else { -1.0 }
+        let base = points[i].add(spine.sides[i].scaled(0.7 * r * out))
+        let along = spine.tangents[i].scaled(0.55 * thick)
+        temple_spike(mut scene, base.add(along), base.sub(along), base.add(spine.sides[i].scaled(1.5 * r * out)).sub(along.scaled(1.5)), 0.12 * thick, k.cream)
+    }
+    let last = count - 1
+    let f = spine.tangents[last]
+    let up = if spine.sides[last].y > 0.0 { spine.sides[last] } else { spine.sides[last].scaled(-1.0) }
+    let head = points[last].add(tv3(0.0, 0.0, 0.35 * thick))
+    let snout = raohe.core.normalize(tv3(f.x, 0.35 * f.y, 0.0))
+    let skull = temple_spine([head.sub(snout.scaled(1.1 * thick)), head.add(snout.scaled(0.5 * thick)), head.add(snout.scaled(2.5 * thick)).add(up.scaled(0.25 * thick))],
+                             2, tv3(0.0, 0.0, 1.0), .None)
+    temple_skin(mut scene, skull, 6, k.gold) { _, t => 2.5 * thick * (t + 0.12).min(1.0).sqrt() * (1.0 - t).max(0.0004).sqrt() }
+    temple_taper(mut scene, [head.sub(up.scaled(0.4 * thick)), head.add(snout.scaled(1.8 * thick)).sub(up.scaled(1.25 * thick))], 0.60 * thick, 0.03 * thick, 5, 1, k.gold)
+    for j in 0..5 {
+        let a = 0.35 + 0.62 * j.to_f32()
+        let out = snout.scaled(-a.cos()).add(up.scaled(a.sin() - 0.25))
+        temple_spike(mut scene, head.add(up.scaled(0.4 * thick)), head.sub(up.scaled(0.4 * thick)), head.add(out.scaled(3.1 * thick)), 0.16 * thick, if j % 2 == 0 { k.cream } else { k.gold })
+    }
+}
+
+// Gilt key fret on a red batten.
+priv fn temple_fret(mut scene: raohe.geometry.SceneBuilder, k: TempleKit, zone: i32, c: raohe.core.Vec3, w: f32, h: f32) {
+    temple_detail(mut scene, zone, 0)
+    raohe.geometry.add_box(mut scene, c.add(tv3(0.0, 0.0, -0.020)), tv3(w, h, 0.040), k.lacquer)
+    temple_detail(mut scene, zone, 1)
+    let cells = std.num.max((w / (1.35 * h)).round().to_u64(), 1)
+    let cell = w / cells.to_f32()
+    // Strokes on an 8 by 8 cell: x, y, width, height from the lower left.
+    let strokes: [(f32, f32, f32, f32); 6] = [
+        (1.0, 1.0, 1.0, 6.0), (2.0, 6.0, 5.0, 1.0), (6.0, 2.4, 1.0, 3.6), (3.2, 2.4, 2.8, 1.0), (3.2, 3.4, 1.0, 1.4), (2.0, 1.0, 6.9, 0.55)
+    ]
+    for i in 0..cells {
+        let x = c.x - 0.5 * w + i.to_f32() * cell
+        for (sx, sy, sw, sh) in strokes {
+            temple_face(mut scene, tv3(x + (sx + 0.5 * sw) * 0.125 * cell, c.y + ((sy + 0.5 * sh) * 0.125 - 0.5) * h, c.z + 0.004), sw * 0.125 * cell, sh * 0.125 * h, k.gold)
+        }
+    }
+}
+
+// ---- Doors, altars and the porch -----------------------------------------
+
+// One leaf, centred on the slab. Three recessed fields: flower, lattice with
+// the character for good fortune, flower.
+priv fn temple_door(mut scene: raohe.geometry.SceneBuilder, k: TempleKit, zone: i32, w: f32, h: f32, z: f32) {
+    let field = w * 0.835
+    temple_detail(mut scene, zone, 1)
+    temple_border(mut scene, tv3(0.0, 0.0, z + 0.004), w * 0.97, h * 0.985, 0.017, 0.016, k.gold)
+    for (y, tall) in TEMPLE_FIELDS {
+        let cy = y * h
+        let fh = tall * h
+        raohe.geometry.add_box(mut scene, tv3(0.0, cy, z), tv3(field, fh, 0.008), k.dark)
+        temple_border(mut scene, tv3(0.0, cy, z + 0.008), field, fh, 0.018, 0.026, k.gold)
+        if tall < 0.3 {
+            let r = (0.40 * fh).min(0.19 * field)
+            temple_rosette(mut scene, tv3(0.0, cy, z + 0.005), r, 8, 0.030, k.gold)
+            temple_stud(mut scene, tv3(0.0, cy, z + 0.020), 0.32 * r, 0.026, 10, k.ember_red)
+            temple_detail(mut scene, zone, 2)
+            for s in TEMPLE_SIDES {
+                for d in TEMPLE_SIDES { temple_cloud(mut scene, tv3(0.325 * field * s, cy + 0.20 * fh * d, z + 0.006), 0.17 * fh, s, k.jade) }
+            }
+            temple_detail(mut scene, zone, 1)
+            continue
+        }
+        for i in 1..8 {
+            let t = i.to_f32() / 8.0 - 0.5
+            raohe.geometry.add_box(mut scene, tv3(t * field, cy, z + 0.010), tv3(0.014, fh, 0.020), k.lacquer)
+            raohe.geometry.add_box(mut scene, tv3(0.0, cy + t * fh, z + 0.009), tv3(field, 0.014, 0.018), k.lacquer)
+        }
+        let r = 0.29 * field
+        temple_rosette(mut scene, tv3(0.0, cy, z + 0.012), 1.50 * r, 8, 0.024, k.gold)
+        temple_medallion(mut scene, k, tv3(0.0, cy, z + 0.034), r)
+    }
+    temple_detail(mut scene, zone, 3)
+    for i in 0..10 {
+        for s in TEMPLE_SIDES {
+            temple_stud(mut scene, tv3(0.462 * w * s, h * (0.452 - 0.0995 * i.to_f32()), z + 0.004), 0.013, 0.013, 8, k.gold)
+        }
+    }
+}
+
+// Height of the centre and of the field, as fractions of the leaf.
+priv const TEMPLE_FIELDS: [(f32, f32); 3] = [(0.359, 0.203), (0.004, 0.427), (-0.350, 0.202)]
+
+// The painted disc lies flat in a gilt ring. Its UVs cover the whole job.
+priv fn temple_medallion(mut scene: raohe.geometry.SceneBuilder, k: TempleKit, c: raohe.core.Vec3, r: f32) {
+    temple_patch(mut scene, 28, 1, k.fortune) { u, v =>
+        let (s, co) = (-raohe.core.TAU * u).sin_cos()
+        TempleVertex { p: c.add(tv3(r * v * co, r * v * s, 0.0)), u: 0.5 + 0.5 * v * co, v: 0.5 + 0.5 * v * s }
+    }
+    scene.push_trs(c, raohe.core.v3(raohe.core.PI * 0.5, 0.0, 0.0), temple_one(1.0))
+    temple_ring(mut scene, raohe.core.Vec3 {}, r + 0.006, 0.012, 24, k.gold)
+    scene.pop_mat()
+}
+
+priv fn temple_doors(mut scene: raohe.geometry.SceneBuilder, k: TempleKit, center: f32) {
+    let zone = temple_wing(center)
+    for s in TEMPLE_SIDES {
+        let x = center + s * 0.443
+        temple_detail(mut scene, zone, 0)
+        raohe.geometry.add_chamfer_box(mut scene, tv3(x, 1.824, 0.529), tv3(0.872, 2.719, 0.191), 0.008, k.lacquer)
+        scene.push_trs(tv3(x, 1.824, 0.529), raohe.core.Vec3 {}, temple_one(1.0))
+        temple_door(mut scene, k, zone, 0.814, 2.487, 0.0985)
+        scene.pop_mat()
+        // Lion-mask pull: a domed plate with a loose ring.
+        temple_detail(mut scene, zone, 1)
+        let pull = center + s * 0.121
+        temple_ellipsoid(mut scene, tv3(pull, 1.539, 0.650), tv3(0.062, 0.062, 0.038), raohe.core.Vec3 {}, 12, 6, k.brass)
+        scene.push_trs(tv3(pull, 1.492, 0.692), raohe.core.v3(raohe.core.PI * 0.5 - 0.16, 0.0, 0.0), temple_one(1.0))
+        temple_ring(mut scene, raohe.core.Vec3 {}, 0.050, 0.0075, 20, k.brass)
+        scene.pop_mat()
+        // Rails between the carved fields and a dark astragal at the meeting
+        // edge, clear of the medallions.
+        for y in TEMPLE_HINGES { raohe.geometry.add_chamfer_box(mut scene, tv3(x, y, 0.660), tv3(0.702, 0.029, 0.054), 0.005, k.gold) }
+        raohe.geometry.add_chamfer_box(mut scene, tv3(center + s * 0.024, 1.804, 0.640), tv3(0.043, 2.525, 0.044), 0.008, k.dark)
+    }
+}
+
+priv const TEMPLE_HINGES: [f32; 4] = [0.674, 1.231, 2.425, 2.977]
+
+// A deep altar bay between lacquered pillars.
+priv fn temple_altar(mut scene: raohe.geometry.SceneBuilder, k: TempleKit, center: f32, verse: u64, seed: u32) {
+    let zone = temple_wing(center)
+    temple_detail(mut scene, zone, 0)
+    scene.ao = 205
+    raohe.geometry.add_box(mut scene, tv3(center, 1.788, -1.133), tv3(TEMPLE_BAY, 2.71, 0.134), k.lacquer)
+    raohe.geometry.add_chamfer_box(mut scene, tv3(center, 1.836, -0.844), tv3(0.753, 2.365, 0.443), 0.012, k.dark)
+    scene.ao = 255
+    // The banner, between gilt stiles under its own small crest.
+    temple_face(mut scene, tv3(center, 1.946, -0.616), 0.701, 1.839, k.verses[verse])
+    temple_border(mut scene, tv3(center, 1.946, -0.610), 0.713, 1.851, 0.030, 0.030, k.gold)
+    temple_inlay(mut scene, k, zone, tv3(center, 2.858, -0.602), 0.733, 0.235)
+    temple_detail(mut scene, zone, 1)
+    temple_taper(mut scene, [tv3(center - 0.42, 3.08, -0.60), tv3(center - 0.30, 3.00, -0.60), tv3(center, 2.99, -0.60), tv3(center + 0.30, 3.00, -0.60), tv3(center + 0.42, 3.08, -0.60)],
+                 0.020, 0.020, 6, 2, k.gold)
+    for s in TEMPLE_SIDES {
+        temple_detail(mut scene, zone, 1)
+        raohe.geometry.add_chamfer_box(mut scene, tv3(center + s * 0.372, 1.986, -0.591), tv3(0.041, 2.092, 0.084), 0.006, k.gold)
+        temple_prayer_wall(mut scene, k, zone, tv3(center + s * 0.677, 1.777, -1.054), 0.62, 2.544)
+        temple_candle(mut scene, k, zone, center + s * 0.432)
+        temple_offering(mut scene, k, zone, center + s * 0.432)
+        // Turned pillar on a gilt drum, with half of the couplet.
+        let px = center + s * 0.78
+        temple_detail(mut scene, zone, 0)
+        raohe.geometry.add_cylinder(mut scene, tv3(px, 1.829, 0.195), 0.114, 2.842, 24, k.lacquer)
+        temple_detail(mut scene, zone, 1)
+        raohe.geometry.add_lathe(mut scene, tv3(px, 0.0, 0.195), [
+            raohe.core.v2(0.172, 0.478), raohe.core.v2(0.172, 0.560), raohe.core.v2(0.158, 0.590), raohe.core.v2(0.166, 0.660), raohe.core.v2(0.158, 0.735),
+            raohe.core.v2(0.148, 0.770), raohe.core.v2(0.126, 0.800), raohe.core.v2(0.113, 0.816)
+        ], 20, k.gold)
+        temple_collar(mut scene, tv3(px, 2.93, 0.195), 0.112, 0.016, 20, k.gold)
+        if verse == 1 { temple_scroll_board(mut scene, k, zone, tv3(px, 1.86, 0.195), if s < 0.0 { 2 } else { 0 }) }
+        temple_lantern(mut scene, k, zone, tv3(center + s * 0.51, 2.699, 0.664), 0.343)
+        temple_cord(mut scene, k, zone, tv3(center + s * 0.51, 2.852, 0.664), tv3(center + s * 0.51, 3.312, 0.664))
+    }
+    // Altar table with its own carved front, then the bronze censer.
+    temple_detail(mut scene, zone, 0)
+    raohe.geometry.add_chamfer_box(mut scene, tv3(center, 0.866, 0.226), tv3(1.18, 0.689, 0.61), 0.010, k.dark)
+    raohe.geometry.add_chamfer_box(mut scene, tv3(center, 1.214, 0.261), tv3(1.298, 0.077, 0.695), 0.014, k.brass)
+    temple_inlay(mut scene, k, zone, tv3(center, 0.859, 0.545), 1.118, 0.45)
+    temple_detail(mut scene, zone, 1)
+    raohe.geometry.add_lathe(mut scene, tv3(center, 0.0, 0.399), [
+        raohe.core.v2(0.110, 1.254), raohe.core.v2(0.128, 1.268), raohe.core.v2(0.098, 1.292), raohe.core.v2(0.170, 1.318), raohe.core.v2(0.252, 1.378),
+        raohe.core.v2(0.279, 1.440), raohe.core.v2(0.262, 1.500), raohe.core.v2(0.246, 1.522), raohe.core.v2(0.276, 1.540), raohe.core.v2(0.284, 1.562),
+        raohe.core.v2(0.276, 1.580), raohe.core.v2(0.246, 1.578), raohe.core.v2(0.236, 1.545), raohe.core.v2(0.0, 1.545)
+    ], 32, k.brass)
+    for s in TEMPLE_SIDES {
+        temple_taper(mut scene, [tv3(center + 0.25 * s, 1.46, 0.399), tv3(center + 0.335 * s, 1.53, 0.399), tv3(center + 0.335 * s, 1.64, 0.399), tv3(center + 0.285 * s, 1.66, 0.399)],
+                     0.022, 0.013, 7, 3, k.gold)
+    }
+    raohe.geometry.add_cylinder(mut scene, tv3(center, 1.549, 0.399), 0.236, 0.020, 24, k.ash)
+    let rng = raohe.core.Rng.new(seed)
+    temple_detail(mut scene, zone, 2)
+    for i in 0..11 {
+        let x = center + (i.to_f32() - 5.0) * 0.023
+        let z = 0.408 + rng.range(-0.045, 0.045)
+        let burnt = rng.range(0.0, 0.075)
+        temple_incense(mut scene, k, tv3(x, 1.555, z), tv3(x + (i.to_f32() - 5.0) * 0.017, 1.963 - burnt, z - 0.015), 0.0036, true)
+    }
+    scene.heat_sources.push(raohe.geometry.HeatSource {
+        x: TEMPLE_ORIGIN.x + center, y: 2.03, z: TEMPLE_ORIGIN.z + 0.402, radius: 0.085, strength: 0.14, kind: .Smoke
+    })
+    temple_lamp(mut scene, TEMPLE_ORIGIN.x + center, 1.927, -0.51, 0xffb629, 4.57, 3.95)
+}
+
+// Rows of small gilt Buddhas, each with the lamp a family keeps burning.
+priv fn temple_prayer_wall(mut scene: raohe.geometry.SceneBuilder, k: TempleKit, zone: i32, c: raohe.core.Vec3, w: f32, h: f32) {
+    let cols: u64 = 6
+    let rows: u64 = 18
+    let cw = w / cols.to_f32()
+    let ch = h / rows.to_f32()
+    temple_detail(mut scene, zone, 1)
+    raohe.geometry.add_box(mut scene, c, tv3(w, h, 0.02), k.deep)
+    for j in 0..=rows { raohe.geometry.add_box(mut scene, c.add(tv3(0.0, j.to_f32() * ch - 0.5 * h, 0.045)), tv3(w, 0.012, 0.07), k.gold) }
+    for i in 0..=cols { raohe.geometry.add_box(mut scene, c.add(tv3(i.to_f32() * cw - 0.5 * w, 0.0, 0.042)), tv3(0.010, h, 0.06), k.gold) }
+    for j in 0..rows {
+        for i in 0..cols {
+            let foot = c.add(tv3((i.to_f32() + 0.5) * cw - 0.5 * w, j.to_f32() * ch - 0.5 * h + 0.006, 0.040))
+            // The front half of a seated figure: knees, shoulders, head.
+            temple_detail(mut scene, zone, 2)
+            temple_patch(mut scene, 4, 5, k.gold) { u, v =>
+                let (s, co) = ((u - 0.5) * raohe.core.PI).sin_cos()
+                let x = v.clamp(0.0, 1.0) * 5.0
+                let n = std.num.min(x.to_u64(), 4)
+                let r = raohe.core.lerp(TEMPLE_BUDDHA[n], TEMPLE_BUDDHA[n + 1], x - n.to_f32())
+                TempleVertex { p: foot.add(tv3(r * s, 0.100 * v, 0.9 * r * co)), u, v, ao: 0.70 + 0.30 * v }
+            }
+            temple_detail(mut scene, zone, 1)
+            temple_face(mut scene, foot.add(tv3(0.0, 0.016, 0.041)), 0.015, 0.022, k.flame)
+        }
+    }
+}
+
+priv const TEMPLE_BUDDHA: [f32; 6] = [0.036, 0.031, 0.022, 0.012, 0.018, 0.0]
+
+// A couplet board curved to the pillar it hangs on.
+priv fn temple_scroll_board(mut scene: raohe.geometry.SceneBuilder, k: TempleKit, zone: i32, c: raohe.core.Vec3, verse: u64) {
+    temple_detail(mut scene, zone, 1)
+    let half: f32 = 0.86
+    temple_patch(mut scene, 10, 1, k.verses[verse]) { u, v =>
+        let (s, co) = ((u - 0.5) * 2.0 * half).sin_cos()
+        TempleVertex { p: c.add(tv3(0.128 * s, (v - 0.5) * 0.62, 0.128 * co)), u, v }
+    }
+    for s in TEMPLE_SIDES {
+        let (sn, co) = (half * s).sin_cos()
+        raohe.geometry.add_tube(mut scene, [c.add(tv3(0.124 * sn, -0.325, 0.124 * co)), c.add(tv3(0.124 * sn, 0.325, 0.124 * co))], 0.008, 6, 1, k.gold)
+        let rim = Vec.with_capacity<raohe.core.Vec3>(9)
+        for i in 0..9 {
+            let (rs, rc) = ((i.to_f32() / 4.0 - 1.0) * half).sin_cos()
+            rim.push(c.add(tv3(0.126 * rs, 0.322 * s, 0.126 * rc)))
+        }
+        raohe.geometry.add_tube(mut scene, rim, 0.010, 6, 1, k.gold)
+    }
+}
+
+// Turned brass stand, a red glass votive and its flame.
+priv fn temple_candle(mut scene: raohe.geometry.SceneBuilder, k: TempleKit, zone: i32, x: f32) {
+    temple_detail(mut scene, zone, 1)
+    raohe.geometry.add_lathe(mut scene, tv3(x, 0.0, 0.163), [
+        raohe.core.v2(0.085, 1.254), raohe.core.v2(0.085, 1.274), raohe.core.v2(0.070, 1.292), raohe.core.v2(0.024, 1.310), raohe.core.v2(0.020, 1.390),
+        raohe.core.v2(0.032, 1.415), raohe.core.v2(0.021, 1.440), raohe.core.v2(0.024, 1.490), raohe.core.v2(0.060, 1.512), raohe.core.v2(0.062, 1.540),
+        raohe.core.v2(0.040, 1.562), raohe.core.v2(0.080, 1.580), raohe.core.v2(0.083, 1.606), raohe.core.v2(0.060, 1.612), raohe.core.v2(0.0, 1.600)
+    ], 16, k.brass)
+    raohe.geometry.add_lathe(mut scene, tv3(x, 0.0, 0.163), [
+        raohe.core.v2(0.040, 1.590), raohe.core.v2(0.066, 1.625), raohe.core.v2(0.077, 1.680), raohe.core.v2(0.074, 1.740), raohe.core.v2(0.060, 1.795),
+        raohe.core.v2(0.052, 1.820), raohe.core.v2(0.056, 1.833)
+    ], 14, k.votive)
+    raohe.geometry.add_lathe(mut scene, tv3(x, 0.0, 0.163), [
+        raohe.core.v2(0.0, 1.800), raohe.core.v2(0.013, 1.818), raohe.core.v2(0.015, 1.838), raohe.core.v2(0.009, 1.866), raohe.core.v2(0.0, 1.892)
+    ], 8, k.flame)
+}
+
+// Four oranges on a gilt dish.
+priv fn temple_offering(mut scene: raohe.geometry.SceneBuilder, k: TempleKit, zone: i32, x: f32) {
+    temple_detail(mut scene, zone, 2)
+    raohe.geometry.add_lathe(mut scene, tv3(x, 0.0, 0.449), [
+        raohe.core.v2(0.050, 1.254), raohe.core.v2(0.050, 1.262), raohe.core.v2(0.105, 1.272), raohe.core.v2(0.131, 1.290), raohe.core.v2(0.127, 1.292),
+        raohe.core.v2(0.100, 1.279), raohe.core.v2(0.0, 1.276)
+    ], 20, k.gold)
+    for n in 0..4 {
+        let a = n.to_f32() * 2.094
+        let c = if n == 3 { tv3(x, 1.424, 0.449) } else { tv3(x + a.cos() * 0.064, 1.334, 0.449 + a.sin() * 0.064) }
+        temple_ellipsoid(mut scene, c, tv3(0.063, 0.058, 0.063), raohe.core.v3(0.3 * a, a, 0.2), 12, 8, k.fruit)
+    }
+}
+
+// A three-sided stick, and the glowing tip that burns down it.
+priv fn temple_incense(mut scene: raohe.geometry.SceneBuilder, k: TempleKit, a: raohe.core.Vec3, b: raohe.core.Vec3, r: f32, lit: bool) {
+    raohe.geometry.add_tube(mut scene, [a, b], r, 3, 1, k.stick)
+    let d = raohe.core.normalize(b.sub(a))
+    raohe.geometry.add_tube(mut scene, [b, b.add(d.scaled(0.014))], 1.25 * r, 4, 1, if lit { k.ember } else { k.ash })
+    raohe.geometry.add_sphere(mut scene, b.add(d.scaled(0.014)), 1.45 * r, 5, 3, if lit { k.ember } else { k.ash })
+}
+
+// Lintel, sconces, dentils and frames shared by every bay.
+priv fn temple_bay(mut scene: raohe.geometry.SceneBuilder, k: TempleKit, j: u64, seed: u32) {
+    let center = TEMPLE_BAY * (j.to_f32() - 3.0)
+    let zone = temple_wing(center)
+    let opening = j % 2 == 1
+    temple_detail(mut scene, zone, 0)
+    raohe.geometry.add_chamfer_box(mut scene, tv3(center, 3.072, 0.44), tv3(TEMPLE_BAY, 0.264, 1.084), 0.010, k.lacquer)
+    if opening {
+        temple_inlay(mut scene, k, zone, tv3(center, 3.445, 1.508), 1.759, 0.397)
+        temple_altar(mut scene, k, center, j / 2, seed + j.to_u32())
+    } else {
+        temple_frieze(mut scene, k, zone, tv3(center, 3.445, 1.508), 1.759, 0.397, 5)
+        temple_doors(mut scene, k, center)
+    }
+    if j != 3 {
+        // A gilt coffer behind each lantern gives its glow something to find.
+        temple_detail(mut scene, zone, 1)
+        temple_border(mut scene, tv3(center, 4.030, 1.500), 1.02, 0.62, 0.022, 0.020, k.gold)
+        temple_border(mut scene, tv3(center, 4.030, 1.500), 0.92, 0.52, 0.008, 0.012, k.gold)
+        temple_lantern(mut scene, k, zone, tv3(center, 3.893, 1.829), 0.577)
+        temple_cord(mut scene, k, zone, tv3(center, 4.170, 1.829), tv3(center, 4.914, 1.548))
+    }
+    temple_detail(mut scene, zone, 1)
+    for s in TEMPLE_SIDES {
+        // Gilt brackets with a frosted globe in each.
+        let x = center + s * 0.639
+        // The name board covers the ones over the middle.
+        if x.abs() > 2.05 {
+            raohe.geometry.add_chamfer_box(mut scene, tv3(x, 4.082, 1.569), tv3(0.209, 0.806, 0.207), 0.018, k.gold)
+            raohe.geometry.add_lathe(mut scene, tv3(x, 3.985, 1.725), [
+                raohe.core.v2(0.0, -0.040), raohe.core.v2(0.030, -0.036), raohe.core.v2(0.058, -0.012), raohe.core.v2(0.066, 0.016), raohe.core.v2(0.044, 0.018)
+            ], 12, k.brass)
+            temple_bulb(mut scene, k, tv3(x, 4.048, 1.725), 0.066)
+        }
+        // Frame stiles, corner bosses and the raking brace under the lintel.
+        let stile = center + s * 0.863
+        raohe.geometry.add_chamfer_box(mut scene, tv3(stile, 1.815, 0.695), tv3(0.079, 2.609, 0.094), 0.008, k.brass)
+        temple_beam(mut scene, tv3(stile, 2.765, 0.738), tv3(stile - s * 0.301, 3.033, 0.738), 0.058, 0.058, 0.007, k.brass)
+        temple_detail(mut scene, zone, 2)
+        for i in 0..9 { temple_stud(mut scene, tv3(stile, 0.71 + 0.278 * i.to_f32(), 0.745), 0.032, 0.020, 10, k.gold) }
+        temple_detail(mut scene, zone, 1)
+    }
+    raohe.geometry.add_box(mut scene, tv3(center, 3.222, 1.500), tv3(1.846, 0.018, 0.070), k.dark)
+    raohe.geometry.add_box(mut scene, tv3(center, 3.197, 1.504), tv3(1.814, 0.020, 0.024), k.rope)
+    for i in 0..7 {
+        let u = center + (i.to_f32() - 3.0) * 0.212
+        raohe.geometry.add_chamfer_box(mut scene, tv3(u, 4.391, 1.532), tv3(0.138, 0.172, 0.105), 0.010, k.jade)
+        temple_stud(mut scene, tv3(u, 4.375, 1.584), 0.045, 0.026, 8, k.gold)
+    }
+    temple_lamp(mut scene, TEMPLE_ORIGIN.x + center, 3.533, 0.605, 0xffab2f, 3.478, 4.194)
+}
+
+priv fn temple_hall(mut scene: raohe.geometry.SceneBuilder, k: TempleKit, seed: u32) {
+    temple_detail(mut scene, TEMPLE_HALL + 1, 0)
+    raohe.geometry.add_box(mut scene, tv3(0.0, 3.0, -3.62), tv3(17.0, 6.0, 4.798), k.dark)
+    raohe.geometry.add_chamfer_box(mut scene, tv3(0.0, 0.255, -0.256), tv3(16.77, 0.505, 3.33), 0.015, k.dark_stone)
+    raohe.geometry.add_box(mut scene, tv3(0.0, 4.044, -1.088), tv3(16.78, 1.858, 4.796), k.dark)
+    raohe.geometry.add_box(mut scene, tv3(0.0, 3.863, 1.326), tv3(15.946, 1.534, 0.343), k.lacquer)
+    // Three granite steps, each nosing chamfered to catch the lamps.
+    for j in 0..3 {
+        let t = j.to_f32()
+        raohe.geometry.add_chamfer_box(mut scene, tv3(0.0, 0.099 + t * 0.149, 1.609 - t * 0.263), tv3(16.75, 0.172, 1.693 - t * 0.282), 0.013, k.stone)
+        // The street's grime collects along the foot of every riser.
+        scene.ao = 120
+        raohe.geometry.add_box(mut scene, tv3(0.0, 0.020 + t * 0.149, 2.4555 - t * 0.404 + 0.003), tv3(16.72, 0.026, 0.010), k.dark_stone)
+        scene.ao = 255
+    }
+    for s in TEMPLE_SIDES {
+        let zone = temple_wing(8.0 * s)
+        temple_detail(mut scene, zone, 0)
+        raohe.geometry.add_chamfer_box(mut scene, tv3(8.16 * s, 2.218, -0.283), tv3(0.66, 4.42, 3.014), 0.012, k.dark_stone)
+        raohe.geometry.add_box(mut scene, tv3(8.16 * s, 2.008, 1.215), tv3(0.60, 3.02, 0.030), k.lacquer)
+        scene.push_trs(tv3(8.16 * s, 2.008, 1.231), raohe.core.Vec3 {}, temple_one(1.0))
+        temple_door(mut scene, k, zone, 0.588, 2.995, 0.002)
+        scene.pop_mat()
+        temple_palm(mut scene, k, zone, tv3(7.13 * s, 0.5075, 0.97), seed + (if s < 0.0 { 41 } else { 97 }))
+    }
+    for j in 0..8 { temple_column(mut scene, k, j) }
+    for j in 0..7 { temple_bay(mut scene, k, j, seed) }
+
+    // The name over the middle bay.
+    let zone = TEMPLE_HALL + 1
+    temple_detail(mut scene, zone, 0)
+    raohe.geometry.add_chamfer_box(mut scene, tv3(0.0, 4.07, 1.588), tv3(3.956, 1.016, 0.269), 0.018, k.brass)
+    temple_face(mut scene, tv3(0.0, 4.07, 1.731), 3.79, 0.914, k.title)
+    temple_detail(mut scene, zone, 1)
+    let frame: [raohe.core.Vec3; 5] = [
+        tv3(-1.925, 3.585, 1.728), tv3(1.925, 3.585, 1.728), tv3(1.925, 4.555, 1.728), tv3(-1.925, 4.555, 1.728), tv3(-1.925, 3.585, 1.728)
+    ]
+    for i in 0..4 { raohe.geometry.add_tube(mut scene, [frame[i], frame[i + 1]], 0.032, 10, 1, k.gold) }
+    for i in 0..4 {
+        raohe.geometry.add_sphere(mut scene, frame[i], 0.046, 12, 8, k.gold)
+        let sx: f32 = if frame[i].x < 0.0 { 1.0 } else { -1.0 }
+        temple_cloud(mut scene, frame[i].add(tv3(0.14 * sx, if frame[i].y < 4.0 { 0.10 } else { -0.10 }, 0.012)), 0.085, -sx, k.gold)
+    }
+    // Downlights over the steps. These are the lamps that own shadow maps.
+    for i in 0..7 {
+        let x = (i.to_f32() - 3.0) * 2.21
+        let zone = temple_wing(x)
+        temple_detail(mut scene, zone, 1)
+        raohe.geometry.add_tube(mut scene, [tv3(x, 2.80, 1.83), tv3(x, 3.36, 1.83), tv3(x, 3.44, 1.70), tv3(x, 3.45, 1.50)], 0.011, 8, 4, k.brass)
+        raohe.geometry.add_lathe(mut scene, tv3(x, 0.0, 1.83), [
+            raohe.core.v2(0.088, 2.668), raohe.core.v2(0.094, 2.672), raohe.core.v2(0.086, 2.705), raohe.core.v2(0.060, 2.752), raohe.core.v2(0.030, 2.785), raohe.core.v2(0.018, 2.830), raohe.core.v2(0.0, 2.834)
+        ], 20, k.brass)
+        raohe.geometry.add_lathe(mut scene, tv3(x, 0.0, 1.83), [
+            raohe.core.v2(0.0, 2.778), raohe.core.v2(0.026, 2.780), raohe.core.v2(0.055, 2.750), raohe.core.v2(0.080, 2.705), raohe.core.v2(0.088, 2.668)
+        ], 20, k.cream)
+        temple_bulb(mut scene, k, tv3(x, 2.700, 1.83), 0.036)
+        scene.add_lamp(raohe.geometry.Lamp {
+            x: TEMPLE_ORIGIN.x + x, y: 2.63, z: 0.33, color: 0xffad48, power: 2.55, radius: 6.9, fixture: true
+        })
+        scene.contacts.push(raohe.geometry.ContactShadow { x: TEMPLE_ORIGIN.x + x, z: -0.33, w: 1.9, d: 1.3, alpha: 0.67 })
+    }
+}
+
+// ---- Roofs ----------------------------------------------------------------
+
+@derive(Copy)
+priv struct TempleRoof {
+    w: f32
+    d: f32
+    rise: f32
+    lift: f32
+}
+
+// t runs across from -1 to 1, v from the ridge to the eave.
+priv fn TempleRoof.at(r: TempleRoof, t: f32, v: f32) -> raohe.core.Vec3 {
+    let a = t.abs()
+    let a5 = a * a * a * a * a
+    let up = (1.0 - v).max(0.0)
+    tv3(t * (0.5 * r.w - (1.0 - v) * 0.155 * r.w), r.rise * up.pow(1.48) + r.lift * a5 * (0.65 + 0.35 * v), r.d * v)
+}
+
+priv fn TempleRoof.row(r: TempleRoof, v: f32, dy: f32, dz: f32, count: u64) -> Vec<raohe.core.Vec3> {
+    let points = Vec.with_capacity<raohe.core.Vec3>(count + 1)
+    for i in 0..=count { points.push(r.at(i.to_f32() / count.to_f32() * 2.0 - 1.0, v).add(tv3(0.0, dy, dz))) }
+    points
+}
+
+priv const TEMPLE_BARREL: [f32; 6] = [0.0, 0.13, 0.25, 0.50, 0.75, 0.87]
+
+// Barrel tile over a shallow pan, across one bay. The barrel spans the same
+// .74 as in the texture, so painted and modelled tiles coincide.
+priv fn temple_barrel(f: f32) -> f32 {
+    let r = (2.0 * (f - f.floor()) - 1.0).abs()
+    if r >= 0.74 { return -0.012 * (r - 0.74) / 0.26 }
+    0.056 * (1.0 - (r / 0.74) * (r / 0.74)).sqrt()
+}
+
+// Six modelled bays per texture tile and 1.1 m of slope for its five courses.
+priv fn temple_tiles(mut scene: raohe.geometry.SceneBuilder, roof: TempleRoof, mat: u16) {
+    let bays = (roof.w / 0.185).round().to_u64()
+    let rows: u64 = 7
+    let cols = bays * 6
+    let stride = cols.to_u32() + 1
+    let (index, surface) = scene.chunk_for(roof.at(0.0, 0.5), mat)
+    let slope: f32 = 0.0
+    let e: f32 = 0.004
+    for j in 0..=rows {
+        let v = 1.0 - j.to_f32() / rows.to_f32()
+        if j > 0 { slope += raohe.core.len(roof.at(0.0, v).sub(roof.at(0.0, v + 1.0 / rows.to_f32()))) }
+        for i in 0..=cols {
+            let f = (i / 6).to_f32() + TEMPLE_BARREL[i % 6]
+            let t = f / bays.to_f32() * 2.0 - 1.0
+            let h = temple_barrel(f)
+            let du = roof.at(t + e, v).sub(roof.at(t - e, v)).scaled(1.0 / (e * bays.to_f32()))
+            du.y += (temple_barrel(f + 0.015) - temple_barrel(f - 0.015)) / 0.03
+            let up = roof.at(t, (v - e).max(0.0)).sub(roof.at(t, v + e))
+            surface.ao = raohe.core.pack_u8_norm(0.58 + 0.42 * raohe.core.smoothstep(-0.012, 0.045, h) - (if j == rows { 0.2 } else { 0.0 }))
+            let d = scene.chunks[index].vertex(surface, roof.at(t, v).add(tv3(0.0, h, 0.0)), raohe.core.cross(du, up),
+                                              raohe.core.v2(f / 6.0, slope / 1.1))
+            if i > 0 && j > 0 {
+                scene.chunks[index].triangle(surface, d - stride - 1, d - stride, d)
+                scene.chunks[index].triangle(surface, d - stride - 1, d, d - 1)
+            }
+        }
+    }
+}
+
+// Tiles, eave ornament, rafters, hip ridges and the horns at the corners.
+// `joined` is the end that runs into a neighbouring roof and has no horn.
+priv fn temple_roof(mut scene: raohe.geometry.SceneBuilder, k: TempleKit, roof: TempleRoof, zone: i32, joined: f32) {
+    temple_detail(mut scene, zone, 0)
+    temple_tiles(mut scene, roof, k.tile)
+    scene.ao = 170
+    temple_patch(mut scene, 28, 4, k.lacquer) { u, v => TempleVertex { p: roof.at(2.0 * u - 1.0, v).sub(tv3(0.0, 0.055, 0.0)), u, v } }
+    scene.ao = 255
+    let fine = std.num.max((roof.w * 1.5).round().to_u64(), 10)
+    temple_rail(mut scene, roof.row(1.0, -0.094, -0.085, fine), 0.080, 0.075, k.dark)
+    temple_rail(mut scene, roof.row(0.78, -0.29, -0.085, fine), 0.090, 0.090, k.lacquer)
+    // Two amber rope lights tucked under the eave.
+    raohe.geometry.add_tube(mut scene, roof.row(1.0, -0.168, -0.020, fine), 0.013, 4, 1, k.rope)
+    raohe.geometry.add_tube(mut scene, roof.row(0.94, -0.358, -0.162, fine), 0.015, 4, 1, k.rope)
+    temple_detail(mut scene, zone, 1)
+    raohe.geometry.add_tube(mut scene, roof.row(1.0, -0.125, -0.006, fine), 0.032, 6, 1, k.brass)
+    raohe.geometry.add_tube(mut scene, roof.row(1.0, -0.20, -0.11, fine), 0.035, 6, 1, k.gold)
+
+    let bays = (roof.w / 0.185).round().to_u64()
+    for i in 0..bays {
+        let t = (i.to_f32() + 0.5) / bays.to_f32() * 2.0 - 1.0
+        let eave = roof.at(t, 1.0)
+        // Round end tiles with a raised flower, drip tiles hung between.
+        temple_detail(mut scene, zone, 1)
+        temple_stud(mut scene, eave.add(tv3(0.0, 0.004, 0.004)), 0.074, 0.026, 8, if i % 3 == 0 { k.gold } else { k.brass })
+        temple_detail(mut scene, zone, 2)
+        if i > 0 {
+            let gap = roof.at(i.to_f32() / bays.to_f32() * 2.0 - 1.0, 1.0)
+            temple_spike(mut scene, gap.add(tv3(0.052, -0.006, 0.004)), gap.add(tv3(-0.052, -0.006, 0.004)), gap.add(tv3(0.0, -0.092, 0.020)), 0.007, k.teal)
+        }
+        if i % 2 == 0 {
+            let mid = roof.at(t, 0.58)
+            temple_detail(mut scene, zone, 1)
+            temple_beam(mut scene, tv3(eave.x, eave.y - 0.18, eave.z - 0.14), tv3(mid.x, mid.y - 0.32, mid.z), 0.068, 0.085, 0.0, k.lacquer)
+            temple_detail(mut scene, zone, 2)
+            temple_beam(mut scene, tv3(eave.x, eave.y - 0.176, eave.z - 0.118), tv3(eave.x, eave.y - 0.186, eave.z - 0.150), 0.076, 0.093, 0.004, k.gold)
+        }
+    }
+
+    for s in TEMPLE_SIDES {
+        let tip = roof.at(s, 1.0)
+        let hip = Vec.with_capacity<raohe.core.Vec3>(15)
+        for i in 0..12 { hip.push(roof.at(s, i.to_f32() / 11.0).add(tv3(0.0, 0.054, 0.0))) }
+        temple_detail(mut scene, zone, 0)
+        raohe.geometry.add_tube(mut scene, hip, 0.056, 8, 1, k.brass)
+        // Jade ribbon that leaves the corner as a gilt-tipped horn.
+        for p in mut hip { p.y += 0.040 }
+        if s != joined {
+            hip.push(tip.add(tv3(0.07 * s, 0.22, 0.04)))
+            hip.push(tip.add(tv3(0.18 * s, 0.64, 0.125)))
+        }
+        let spine = temple_spine(hip, 2, tv3(0.0, 1.0, 0.0), .None)
+        temple_skin(mut scene, spine, 7, k.teal) { _, t => 0.062 * (1.0 - 0.80 * raohe.core.smoothstep(0.80, 1.0, t)) }
+        if s == joined { continue }
+        temple_detail(mut scene, zone, 1)
+        temple_taper(mut scene, [tip.add(tv3(0.16 * s, 0.55, 0.108)), tip.add(tv3(0.20 * s, 0.72, 0.14)), tip.add(tv3(0.14 * s, 0.84, 0.16)), tip.add(tv3(0.08 * s, 0.80, 0.16))],
+                     0.026, 0.006, 6, 3, k.gold)
+    }
+    temple_detail(mut scene, zone, 0)
+    let ridge = roof.row(0.0, 0.08, 0.0, fine)
+    temple_rail(mut scene, ridge, 0.105, 0.105, k.brass)
+    for p in mut ridge { p.y += 0.112 }
+    raohe.geometry.add_tube(mut scene, ridge, 0.040, 6, 1, k.gold)
+}
+
+// One storey: x, y, z, width, depth, rise, lift. The outer four are the towers.
+priv const TEMPLE_TIERS: [(f32, f32, f32, f32, f32, f32, f32); 8] = [
+    (0.0, 5.266, 0.0, 17.1, 1.68, 1.28, 0.62), (0.0, 7.868, -0.44, 12.75, 1.64, 1.248, 1.0),
+    (0.0, 10.346, -1.1, 8.9, 1.487, 1.31, 1.1), (0.0, 12.779, -1.857, 6.03, 1.36, 1.029, 1.21),
+    (-6.81, 7.62, -0.323, 4.26, 1.249, 0.99, 0.691), (-6.81, 9.649, -0.642, 4.36, 1.267, 1.13, 0.787),
+    (6.81, 7.62, -0.323, 4.26, 1.249, 0.99, 0.691), (6.81, 9.649, -0.642, 4.36, 1.267, 1.13, 0.787)
+]
+
+priv fn temple_tier(mut scene: raohe.geometry.SceneBuilder, k: TempleKit, i: u64) {
+    let (x, y, z, w, d, h, f) = TEMPLE_TIERS[i]
+    let tower = i > 3
+    let zone = TEMPLE_ROOFS + i.to_i32()
+    let roof = TempleRoof { w, d, rise: h, lift: f }
+    scene.push_trs(tv3(x, y, z), raohe.core.Vec3 {}, temple_one(1.0))
+    temple_detail(mut scene, zone, 0)
+    raohe.geometry.add_box(mut scene, tv3(0.0, -1.08, -1.686), tv3(0.812 * w, 2.473, 3.68), k.dark)
+    raohe.geometry.add_box(mut scene, tv3(0.0, -1.2, 0.185), tv3(0.761 * w, 1.7, 0.326), k.lacquer)
+    raohe.geometry.add_box(mut scene, tv3(0.0, -1.21, 0.369), tv3(0.71 * w, 1.259, 0.037), k.deep)
+    if i != 0 { temple_gallery(mut scene, k, zone, w, d) }
+    // The lower tower roofs die into the main one.
+    temple_roof(mut scene, k, roof, zone, if i == 4 { 1.0 } else if i == 6 { -1.0 } else { 0.0 })
+    for s in TEMPLE_SIDES { temple_eave_bell(mut scene, k, zone, tv3(s * (0.5 * w - 0.119), f, d - 0.066)) }
+
+    let strips = std.num.max((w / 5.35).round().to_u64(), 1)
+    let band = w * 0.83 / strips.to_f32()
+    for b in 0..strips {
+        temple_frieze(mut scene, k, zone, tv3(band * (b.to_f32() + 0.5 - 0.5 * strips.to_f32()), -0.515, d * 0.926), band, 0.342, 8)
+    }
+    temple_fret(mut scene, k, zone, tv3(0.0, -0.252, d * 0.884), w * 0.887, 0.142)
+    if i == 0 {
+        for j in 0..11 {
+            let u = (j.to_f32() - 5.0) * 1.365
+            temple_detail(mut scene, zone, 0)
+            raohe.geometry.add_chamfer_box(mut scene, tv3(u, -0.736, 1.308), tv3(1.343, 0.337, 0.546), 0.010, k.brass)
+            temple_inlay(mut scene, k, zone, tv3(u, -0.736, 1.592), 1.31, 0.325)
+            temple_detail(mut scene, zone, 1)
+            temple_collar(mut scene, tv3(u, -0.905, 1.560), 0.038, 0.012, 12, k.gold)
+            temple_bulb(mut scene, k, tv3(u, -0.945, 1.560), 0.046)
+        }
+    }
+    temple_crest(mut scene, k, zone, roof)
+    // The tier's great pearl and the dragons that want it.
+    temple_pearl(mut scene, k, zone, tv3(0.0, h + 0.552, 0.097), if tower { 0.27 } else if i == 3 { 0.68 } else { 0.39 })
+    for s in TEMPLE_SIDES {
+        let u: f32 = 8.0 / 9.0
+        let a = h + 0.25 + f * 1.55 * u * u * u * u
+        temple_ridge_dragon(mut scene, k, zone, tv3(s * u * w * 0.405, a + 0.111, 0.121), s, if tower { 0.659 } else if i == 0 { 0.82 } else { 1.064 })
+        if w > 6.0 { temple_ridge_dragon(mut scene, k, zone, tv3(s * w * 0.456, f * 0.78 + 0.139, d * 0.901), s, 0.61) }
+        // Uplights hang off the eave and rake back over wet tile. The glaze
+        // itself does not glow.
+        temple_uplight(mut scene, k, zone, tv3(s * w * 0.315, 0.0, d), roof)
+        temple_lamp(mut scene, TEMPLE_ORIGIN.x + x + s * w * 0.315, y + 0.661, z + d - 0.84, 0xffa33d, 3.4, 5.6)
+    }
+    scene.pop_mat()
+    // These two sets of lamps keep the original's world positions, a metre
+    // and a half in front of the storey they light.
+    temple_lamp(mut scene, TEMPLE_ORIGIN.x + x, y - 0.782, z + d - 0.18, 0xff8625, 4.1, 6.8)
+
+    let min = tv3(TEMPLE_ORIGIN.x + x - 0.406 * w, y - 2.31, TEMPLE_ORIGIN.z + z - 3.52)
+    let max = tv3(TEMPLE_ORIGIN.x + x + 0.406 * w, y + 0.15, TEMPLE_ORIGIN.z + z + 0.36)
+    scene.occluders.push(raohe.core.Aabb { min, max })
+    // The slope itself, as three slabs that climb towards the ridge.
+    for step in 0..3 {
+        let v = step.to_f32() / 3.0
+        let low = roof.at(0.0, v + 1.0 / 3.0).y
+        let half = 0.5 * w * (1.0 - 0.31 * (1.0 - v))
+        scene.occluders.push(raohe.core.Aabb {
+            min: tv3(TEMPLE_ORIGIN.x + x - half, y + low - 0.10, TEMPLE_ORIGIN.z + z + d * v),
+            max: tv3(TEMPLE_ORIGIN.x + x + half, y + low + 0.10, TEMPLE_ORIGIN.z + z + d * (v + 1.0 / 3.0))
+        })
+    }
+}
+
+// Posts, stacked brackets and lit lattice windows below an upper roof.
+priv fn temple_gallery(mut scene: raohe.geometry.SceneBuilder, k: TempleKit, zone: i32, w: f32, d: f32) {
+    let pillars = (w / 1.498).round().to_u64()
+    let ht: f32 = 1.97
+    let cy: f32 = -1.346
+    for j in 0..=pillars {
+        let u = w * 0.749 * (j.to_f32() / pillars.to_f32() - 0.5)
+        temple_detail(mut scene, zone, 0)
+        raohe.geometry.add_cylinder(mut scene, tv3(u, cy, d * 0.613), 0.116, ht, 14, k.lacquer)
+        temple_detail(mut scene, zone, 1)
+        raohe.geometry.add_chamfer_box(mut scene, tv3(u, -0.724, d * 0.656), tv3(0.412, 0.142, 0.488), 0.012, k.lacquer)
+        for t in TEMPLE_SIDES {
+            temple_beam(mut scene, tv3(u, -1.056, d * 0.691), tv3(u + t * 0.456, -0.531, d * 0.726), 0.071, 0.071, 0.008, k.brass)
+            temple_stud(mut scene, tv3(u + t * 0.353, -0.611, d * 0.742 + 0.02), 0.060, 0.050, 10, k.gold)
+        }
+        for t in TEMPLE_BANDS { temple_collar(mut scene, tv3(u, cy + t * ht, d * 0.613), 0.112, 0.026, 12, k.brass) }
+        for step in 0..3 {
+            let q = step.to_f32()
+            raohe.geometry.add_chamfer_box(mut scene, tv3(u, -0.746 + q * 0.142, d * 0.625), tv3(0.411 + q * 0.168, 0.121, 0.536 + q * 0.154), 0.012,
+                                          if step % 2 == 1 { k.jade } else { k.brass })
+            temple_stud(mut scene, tv3(u, -0.746 + q * 0.142, d * 0.625 + 0.268 + q * 0.077), 0.046, 0.030, 8, k.gold)
+        }
+        if j == pillars { continue }
+        let center = u + w * 0.375 / pillars.to_f32()
+        temple_detail(mut scene, zone, 0)
+        raohe.geometry.add_box(mut scene, tv3(center, cy, d * 0.343), tv3(0.912, ht * 0.73, 0.133), k.window)
+        temple_detail(mut scene, zone, 1)
+        for r in 0..7 {
+            let q = r.to_f32() - 3.0
+            raohe.geometry.add_box(mut scene, tv3(center + q * 0.13, cy, d * 0.413), tv3(0.030, ht * 0.76, 0.043), if r % 2 == 0 { k.brass } else { k.dark })
+        }
+        for r in 0..3 {
+            raohe.geometry.add_chamfer_box(mut scene, tv3(center, cy + (r.to_f32() - 1.0) * 0.219 * ht, d * 0.457), tv3(0.906, 0.049, 0.069), 0.0, k.lacquer)
+        }
+        if j % 2 == 0 {
+            temple_lantern(mut scene, k, zone, tv3(center, -1.206, d * 0.87), 0.34)
+            temple_cord(mut scene, k, zone, tv3(center, -1.046, d * 0.87), tv3(center, -0.325, d * 0.87))
+        }
+    }
+}
+
+priv const TEMPLE_BANDS: [f32; 3] = [-0.4, 0.405, 0.371]
+
+// Bronze wind bells on the swept corners.
+priv fn temple_eave_bell(mut scene: raohe.geometry.SceneBuilder, k: TempleKit, zone: i32, c: raohe.core.Vec3) {
+    temple_detail(mut scene, zone, 1)
+    raohe.geometry.add_tube(mut scene, [c.add(tv3(0.0, -0.116, 0.0)), c.add(tv3(0.0, -0.58, 0.0))], 0.011, 6, 1, k.brass)
+    raohe.geometry.add_lathe(mut scene, c, [
+        raohe.core.v2(0.128, -0.782), raohe.core.v2(0.122, -0.748), raohe.core.v2(0.100, -0.715), raohe.core.v2(0.090, -0.655), raohe.core.v2(0.080, -0.605),
+        raohe.core.v2(0.052, -0.576), raohe.core.v2(0.020, -0.566), raohe.core.v2(0.0, -0.562)
+    ], 14, k.gold)
+    raohe.geometry.add_lathe(mut scene, c, [
+        raohe.core.v2(0.0, -0.60), raohe.core.v2(0.070, -0.62), raohe.core.v2(0.085, -0.70), raohe.core.v2(0.128, -0.782)
+    ], 14, k.bronze)
+    raohe.geometry.add_sphere(mut scene, c.add(tv3(0.0, -0.824, 0.0)), 0.040, 8, 6, k.bronze)
+}
+
+priv fn temple_uplight(mut scene: raohe.geometry.SceneBuilder, k: TempleKit, zone: i32, at: raohe.core.Vec3, roof: TempleRoof) {
+    let eave = roof.at(at.x / (0.5 * roof.w), 1.0)
+    temple_detail(mut scene, zone, 1)
+    // A bent arm, then a can tipped back at the ridge.
+    raohe.geometry.add_tube(mut scene, [eave.add(tv3(0.0, -0.15, -0.05)), eave.add(tv3(0.0, -0.17, 0.22)), eave.add(tv3(0.0, -0.02, 0.40)), eave.add(tv3(0.0, 0.20, 0.46))], 0.014, 6, 3, k.bronze)
+    scene.push_trs(eave.add(tv3(0.0, 0.25, 0.46)), raohe.core.v3(-0.80, 0.0, 0.0), temple_one(1.0))
+    raohe.geometry.add_lathe(mut scene, raohe.core.Vec3 {}, [
+        raohe.core.v2(0.0, -0.095), raohe.core.v2(0.045, -0.090), raohe.core.v2(0.062, -0.040), raohe.core.v2(0.066, 0.065), raohe.core.v2(0.074, 0.070), raohe.core.v2(0.074, 0.085), raohe.core.v2(0.060, 0.085)
+    ], 12, k.bronze)
+    raohe.geometry.add_cylinder(mut scene, tv3(0.0, 0.070, 0.0), 0.060, 0.010, 12, k.flame)
+    scene.pop_mat()
+}
+
+// The upturned ridge: an enamel wall with twin dragons, four glazed courses on
+// top, and a forked swallowtail at either end.
+priv fn temple_crest(mut scene: raohe.geometry.SceneBuilder, k: TempleKit, zone: i32, r: TempleRoof) {
+    let crest = r
+    temple_detail(mut scene, zone, 0)
+    temple_patch(mut scene, 24, 1, k.ink) { u, v => TempleVertex { p: temple_crest_at(crest, 2.0 * u - 1.0, v, 0.103), u, v } }
+    // A plain back keeps the wall solid from the side.
+    temple_patch(mut scene, 14, 1, k.dark) { u, v => TempleVertex { p: temple_crest_at(crest, 1.0 - 2.0 * u, v, -0.060), u, v } }
+    for s in TEMPLE_SIDES {
+        // Close the wall at its ends, facing outwards.
+        let near: f32 = if s > 0.0 { 0.103 } else { -0.060 }
+        let far = 0.043 - near
+        raohe.geometry.add_quad(mut scene, temple_crest_at(crest, s, 0.0, near), temple_crest_at(crest, s, 0.0, far),
+                                temple_crest_at(crest, s, 1.0, far), temple_crest_at(crest, s, 1.0, near), k.dark)
+    }
+    let waves = std.num.max((r.w * 0.36).round(), 2.0)
+    for s in TEMPLE_SIDES {
+        temple_detail(mut scene, zone, 1)
+        temple_swimmer(mut scene, k, 0.034, waves, 6) { t =>
+            temple_crest_at(crest, s * (0.90 - 0.76 * t), 0.5 + 0.24 * (waves * raohe.core.PI * (1.0 - t)).cos(), 0.112)
+        }
+        for i in 0..waves.to_u64() * 2 {
+            let t = (i.to_f32() + 0.5) / (2.0 * waves)
+            temple_cloud(mut scene, temple_crest_at(crest, s * (0.90 - 0.76 * t), if i % 2 == 0 { 0.74 } else { 0.26 }, 0.106), 0.040, s, k.jade)
+        }
+        // Courses of coloured glaze follow the crest and thin out at the end.
+        for (lift, thick, course) in TEMPLE_COURSES {
+            let mat = match course {
+                0 => k.gold
+                1 => k.teal
+                2 => k.brass
+                _ => k.cream
+            }
+            temple_detail(mut scene, zone, 0)
+            let cap = Vec.with_capacity<raohe.core.Vec3>(10)
+            for j in 0..10 {
+                let u = j.to_f32() / 9.0
+                cap.push(tv3(s * u * r.w * 0.405, r.rise + 0.25 + r.lift * 1.55 * u * u * u * u + lift, 0.046))
+            }
+            let line = temple_spine(cap, 1, tv3(0.0, 1.0, 0.0), .None)
+            temple_skin(mut scene, line, 7, mat) { _, t => 0.62 * thick * (1.0 - 0.25 * t) }
+        }
+        // Pierced porcelain flowers along the cap.
+        temple_detail(mut scene, zone, 1)
+        for j in 1..9 {
+            let u = j.to_f32() / 9.0
+            let at = tv3(s * u * r.w * 0.405, r.rise + 0.374 + r.lift * 1.55 * u * u * u * u, 0.092)
+            temple_rosette(mut scene, at, 0.085, 6, 0.040, if j % 2 == 0 { k.gold } else { k.ember_red })
+            temple_stud(mut scene, at.add(tv3(0.0, 0.0, 0.026)), 0.024, 0.018, 8, k.cream)
+        }
+        // Swallowtail: two blades part where the ridge ends.
+        let end = tv3(s * r.w * 0.405, r.rise + 0.34 + r.lift * 1.55, 0.046)
+        let run = (r.lift * 6.2 / (r.w * 0.405)).min(1.5)
+        let size = (r.w / 11.0).clamp(0.55, 1.0)
+        temple_detail(mut scene, zone, 0)
+        for (reach, rise, curl, course) in TEMPLE_FORKS {
+            let path = [
+                end.add(tv3(-0.16 * s * size, -0.16 * run * size, 0.0)), end.add(tv3(0.10 * s * size, 0.12 * run * size, 0.0)),
+                end.add(tv3(0.60 * reach * s * size, 0.55 * rise * size, 0.0)), end.add(tv3(reach * s * size, rise * size, 0.0)),
+                end.add(tv3((reach + 0.5 * curl) * s * size, (rise + curl) * size, 0.0))
+            ]
+            let blade = temple_spine(path, 3, tv3(0.0, 1.0, 0.0), .None)
+            temple_skin(mut scene, blade, 8, if course == 0 { k.teal } else { k.gold }) { a, t =>
+                let c = a.cos()
+                size * (0.10 - 0.088 * t) * (0.55 + 0.45 * c * c)
+            }
+        }
+    }
+}
+
+priv const TEMPLE_COURSES: [(f32, f32, u32); 4] = [(0.0, 0.086, 0), (0.122, 0.080, 1), (0.234, 0.067, 2), (0.297, 0.038, 3)]
+priv const TEMPLE_FORKS: [(f32, f32, f32, u32); 2] = [(0.50, 0.66, 0.10, 0), (0.66, 0.36, -0.03, 1)]
+
+// The crest wall: v from its foot on the ridge to the coping.
+priv fn temple_crest_at(r: TempleRoof, t: f32, v: f32, z: f32) -> raohe.core.Vec3 {
+    let a = t.abs()
+    let a4 = a * a * a * a
+    let low = 0.036 + r.lift * 0.65 * a4 * a
+    let high = 0.248 + r.lift * 1.55 * a4
+    tv3(t * r.w * raohe.core.lerp(0.344, 0.405, v), r.rise + raohe.core.lerp(low, high, v), z)
+}
+
+// Golden pearl in tongues of flame, on ten glazed lotus petals.
+priv fn temple_pearl(mut scene: raohe.geometry.SceneBuilder, k: TempleKit, zone: i32, at: raohe.core.Vec3, size: f32) {
+    scene.push_trs(at, raohe.core.Vec3 {}, temple_one(size))
+    temple_detail(mut scene, zone, 0)
+    let near = size > 0.3
+    raohe.geometry.add_sphere(mut scene, tv3(0.0, 0.735, 0.0), 0.497, if near { 24 } else { 14 }, if near { 16 } else { 9 }, k.gold)
+    temple_detail(mut scene, zone, 1)
+    for j in 0..10 {
+        let a = j.to_f32() * raohe.core.PI * 0.2
+        let (s, c) = a.sin_cos()
+        temple_ellipsoid(mut scene, tv3(0.61 * s, 0.227, 0.61 * c), tv3(0.226, 0.486, 0.140), raohe.core.v3(0.957, a, 0.0), if near { 9 } else { 6 }, if near { 6 } else { 4 }, if j % 2 == 0 { k.brass } else { k.ember_red })
+        temple_ellipsoid(mut scene, tv3(0.874 * s, 0.434, 0.874 * c), tv3(0.120, 0.150, 0.100), raohe.core.v3(0.957, a, 0.0), 6, 4, k.gold)
+    }
+    for s in TEMPLE_SIDES {
+        let scroll: [raohe.core.Vec3; 6] = [
+            tv3(0.151 * s, 0.102, 0.0), tv3(0.858 * s, 0.129, 0.0), tv3(1.417 * s, 0.661, 0.0), tv3(1.242 * s, 0.904, 0.0), tv3(0.977 * s, 0.783, 0.0), tv3(1.055 * s, 0.602, 0.0)
+        ]
+        temple_taper(mut scene, scroll, 0.115, 0.060, if near { 8 } else { 6 }, if near { 4 } else { 2 }, k.brass)
+        for i in 0..6 { scroll[i] = scroll[i].add(tv3(0.0, 0.087, 0.045)) }
+        temple_taper(mut scene, scroll, 0.050, 0.026, 5, if near { 4 } else { 2 }, k.teal)
+        temple_taper(mut scene, [tv3(0.42 * s, 0.98, 0.0), tv3(0.60 * s, 1.24, 0.0), tv3(0.42 * s, 1.52, 0.0), tv3(0.52 * s, 1.80, 0.0)], 0.12, 0.010, 6, if near { 4 } else { 2 }, k.gold)
+    }
+    temple_taper(mut scene, [tv3(0.0, 1.16, 0.0), tv3(-0.09, 1.46, 0.0), tv3(0.08, 1.80, 0.0), tv3(0.0, 2.20, 0.0)], 0.16, 0.010, 6, if near { 4 } else { 2 }, k.gold)
+    scene.pop_mat()
+}
+
+// ---- Forecourt ------------------------------------------------------------
+
+// Cast bronze censer with a rolled lip, three clawed legs and a bed of ash.
+priv fn temple_censer(mut scene: raohe.geometry.SceneBuilder, k: TempleKit) {
+    let x: f32 = 11.488
+    let z: f32 = 1.915
+    let rng = raohe.core.Rng.new(753)
+    scene.push_trs(tv3(x, 0.0, z), raohe.core.v3(0.0, -0.156, 0.0), temple_one(1.0))
+    temple_detail(mut scene, TEMPLE_FORECOURT, 0)
+    raohe.geometry.add_lathe(mut scene, raohe.core.Vec3 {}, [
+        raohe.core.v2(0.0, 0.280), raohe.core.v2(0.12, 0.282), raohe.core.v2(0.329, 0.284), raohe.core.v2(0.378, 0.302), raohe.core.v2(0.417, 0.332), raohe.core.v2(0.474, 0.381),
+        raohe.core.v2(0.519, 0.435), raohe.core.v2(0.543, 0.492), raohe.core.v2(0.554, 0.551), raohe.core.v2(0.558, 0.618), raohe.core.v2(0.555, 0.690), raohe.core.v2(0.544, 0.758),
+        raohe.core.v2(0.520, 0.815), raohe.core.v2(0.486, 0.862), raohe.core.v2(0.462, 0.886), raohe.core.v2(0.452, 0.909), raohe.core.v2(0.456, 0.945), raohe.core.v2(0.471, 0.976),
+        raohe.core.v2(0.505, 0.986), raohe.core.v2(0.533, 0.995), raohe.core.v2(0.546, 1.020), raohe.core.v2(0.533, 1.046), raohe.core.v2(0.497, 1.053), raohe.core.v2(0.458, 1.040),
+        raohe.core.v2(0.440, 1.012), raohe.core.v2(0.430, 0.940), raohe.core.v2(0.38, 0.878), raohe.core.v2(0.0, 0.878)
+    ], 48, k.bronze)
+    raohe.geometry.add_cylinder(mut scene, tv3(0.0, 0.962, 0.0), 0.436, 0.048, 32, k.ash)
+    temple_detail(mut scene, TEMPLE_FORECOURT, 1)
+    for (height, radius, rim) in TEMPLE_RIMS { temple_collar(mut scene, tv3(0.0, height, 0.0), radius, rim, 48, k.gold) }
+    for i in 0..3 {
+        // Each leg swells out of a beast mask and ends in a paw.
+        scene.push_trs(raohe.core.Vec3 {}, raohe.core.v3(0.0, i.to_f32() * raohe.core.TAU / 3.0, 0.0), temple_one(1.0))
+        let leg = temple_spine([tv3(0.0, 0.46, 0.36), tv3(0.0, 0.352, 0.462), tv3(0.0, 0.205, 0.438), tv3(0.0, 0.106, 0.405), tv3(0.0, 0.092, 0.455)], 4, tv3(0.0, 0.0, 1.0), .None)
+        temple_skin(mut scene, leg, 10, k.bronze) { _, t => 0.092 - 0.034 * raohe.core.smoothstep(0.1, 0.62, t) + 0.022 * raohe.core.smoothstep(0.75, 1.0, t) }
+        temple_ellipsoid(mut scene, tv3(0.0, 0.056, 0.450), tv3(0.105, 0.058, 0.115), raohe.core.Vec3 {}, 12, 7, k.bronze)
+        for j in 0..4 {
+            let u = (j.to_f32() - 1.5) * 0.052
+            temple_ellipsoid(mut scene, tv3(u, 0.038, 0.545 - 1.6 * u * u), tv3(0.026, 0.036, 0.040), raohe.core.Vec3 {}, 8, 5, k.bronze)
+        }
+        temple_rosette(mut scene, tv3(0.0, 0.395, 0.520), 0.085, 6, 0.045, k.gold)
+        for s in TEMPLE_SIDES { temple_cloud(mut scene, tv3(0.115 * s, 0.425, 0.498), 0.060, s, k.brass) }
+        scene.pop_mat()
+    }
+    for s in TEMPLE_SIDES {
+        let ear: [raohe.core.Vec3; 6] = [
+            tv3(0.458 * s, 0.554, 0.0), tv3(0.693 * s, 0.882, 0.0), tv3(0.723 * s, 1.204, 0.0), tv3(0.592 * s, 1.271, 0.0), tv3(0.536 * s, 1.13, 0.0), tv3(0.607 * s, 1.11, 0.0)
+        ]
+        temple_taper(mut scene, ear, 0.066, 0.046, 10, 4, k.bronze)
+        raohe.geometry.add_sphere(mut scene, ear[5], 0.056, 10, 8, k.bronze)
+        for p in mut ear { p.z += 0.054 }
+        temple_taper(mut scene, ear, 0.016, 0.012, 5, 4, k.gold)
+        temple_ellipsoid(mut scene, tv3(0.679 * s, 0.953, 0.0), tv3(0.100, 0.115, 0.105), raohe.core.Vec3 {}, 14, 9, k.bronze)
+        temple_taper(mut scene, [tv3(0.700 * s, 0.97, 0.0), tv3(0.800 * s, 1.08, 0.0), tv3(0.821 * s, 1.216, 0.0)], 0.032, 0.002, 8, 4, k.gold)
+    }
+    // A cast belt of 21 clouds and studs.
+    temple_detail(mut scene, TEMPLE_FORECOURT, 2)
+    for j in 0..21 {
+        scene.push_trs(raohe.core.Vec3 {}, raohe.core.v3(0.0, j.to_f32() * raohe.core.TAU / 21.0, 0.0), temple_one(1.0))
+        temple_stud(mut scene, tv3(0.0, 0.611, 0.549), 0.030, 0.030, 10, k.gold)
+        scene.pop_mat()
+        scene.push_trs(raohe.core.Vec3 {}, raohe.core.v3(0.0, (j.to_f32() + 0.5) * raohe.core.TAU / 21.0, 0.0), temple_one(1.0))
+        temple_cloud(mut scene, tv3(0.0, 0.611, 0.560), 0.050, if j % 2 == 0 { 1.0 } else { -1.0 }, k.gold)
+        scene.pop_mat()
+    }
+    temple_detail(mut scene, TEMPLE_FORECOURT, 2)
+    for j in 0..57 {
+        let theta = j.to_f32() * 2.39996
+        let r = 0.396 * rng.next_f32().sqrt()
+        let u = theta.cos() * r
+        let v = theta.sin() * r
+        let h = rng.range(1.074, 1.583)
+        let end = tv3(u + rng.range(-0.055, 0.055), h, v + rng.range(-0.065, 0.065))
+        temple_incense(mut scene, k, tv3(u, 0.972, v), end, 0.0046, j % 4 != 0)
+    }
+    scene.pop_mat()
+    scene.heat_sources.push(raohe.geometry.HeatSource { x, y: 1.42, z, radius: 0.124, strength: 0.235, kind: .Smoke })
+    scene.contacts.push(raohe.geometry.ContactShadow { x, z, w: 1.392, d: 1.412, alpha: 0.92 })
+    scene.blocks.push(raohe.geometry.Block { x, z, w: 1.421, d: 1.061 })
+    scene.occluders.push(raohe.core.Aabb { min: tv3(x - 0.45, 0.28, z - 0.45), max: tv3(x + 0.45, 1.0, z + 0.45) })
+    temple_lamp(mut scene, x, 1.661, z + 0.406, 0xff9c52, 0.82, 1.932)
+}
+
+priv const TEMPLE_RIMS: [(f32, f32, f32); 5] = [
+    (0.324, 0.400, 0.031), (0.436, 0.519, 0.019), (0.779, 0.542, 0.019), (0.882, 0.478, 0.023), (1.022, 0.535, 0.029)
+]
+
+// Lady palm in a clay pot: canes, then fans of folded leaflets.
+priv fn temple_palm(mut scene: raohe.geometry.SceneBuilder, k: TempleKit, zone: i32, at: raohe.core.Vec3, seed: u32) {
+    let rng = raohe.core.Rng.new(seed)
+    scene.push_trs(at, raohe.core.v3(0.0, rng.range(0.0, 6.0), 0.0), temple_one(1.0))
+    temple_detail(mut scene, zone, 1)
+    raohe.geometry.add_lathe(mut scene, raohe.core.Vec3 {}, [
+        raohe.core.v2(0.0, 0.0), raohe.core.v2(0.105, 0.0), raohe.core.v2(0.112, 0.012), raohe.core.v2(0.142, 0.150), raohe.core.v2(0.156, 0.215), raohe.core.v2(0.172, 0.222),
+        raohe.core.v2(0.174, 0.252), raohe.core.v2(0.164, 0.258), raohe.core.v2(0.150, 0.250), raohe.core.v2(0.146, 0.226), raohe.core.v2(0.0, 0.232)
+    ], 24, k.clay)
+    for i in 0..9 {
+        let a = i.to_f32() * 2.39996
+        let lean = rng.range(0.06, 0.17)
+        let height = rng.range(0.50, 1.02)
+        let top = tv3(lean * a.cos(), height, lean * a.sin())
+        raohe.geometry.add_tube(mut scene, [tv3(0.06 * a.cos(), 0.22, 0.06 * a.sin()), tv3(0.55 * lean * a.cos(), 0.55 * height + 0.05, 0.55 * lean * a.sin()), top], 0.0075, 6, 3, k.leaf)
+        for j in 0..8 {
+            let b = a + (j.to_f32() - 3.5) * 0.48
+            let reach = rng.range(0.17, 0.25)
+            temple_leaflet(mut scene, top, tv3(b.cos(), 0.0, b.sin()), reach, rng.range(0.02, 0.09), 0.019, k.leaf)
+        }
+    }
+    scene.pop_mat()
+    scene.contacts.push(raohe.geometry.ContactShadow { x: TEMPLE_ORIGIN.x + at.x, z: TEMPLE_ORIGIN.z + at.z, w: 0.44, d: 0.44, alpha: 0.6 })
+}
+
+// Two strips folded along the midrib, arching out and down.
+priv fn temple_leaflet(mut scene: raohe.geometry.SceneBuilder, root: raohe.core.Vec3, out: raohe.core.Vec3, reach: f32, rise: f32, half: f32, mat: u16) {
+    let across = tv3(-out.z, 0.0, out.x)
+    temple_patch(mut scene, 2, 5, mat) { u, v =>
+        let side = (u - 0.5) * 2.0
+        let blade = half * (raohe.core.PI * (0.08 + 0.90 * v)).sin().max(0.04)
+        let drop = rise * 4.0 * v * (1.0 - 0.95 * v) - 0.30 * reach * v * v
+        TempleVertex { p: root.add(out.scaled(reach * v)).add(across.scaled(side * blade)).add(tv3(0.0, drop + 0.35 * blade * side.abs(), 0.0)), u, v }
+    }
+}
+
+/// Build the temple, its forecourt censer and the lions' pedestals. Call with
+/// no transform pushed. `seed` varies incense, palms and nothing structural.
+/// The lions themselves arrive later through `parse_guardians_bin`.
+pub fn build_temple(mut scene: raohe.geometry.SceneBuilder, protos: raohe.geometry.PrototypeIds, seed: u32) {
+    let (key, ao, tint) = (scene.key, scene.ao, scene.tint)
+    scene.ao = 255
+    scene.tint = 255
+    let k = TempleKit.new(mut scene, protos)
+    scene.push_mat(raohe.core.translate(TEMPLE_ORIGIN))
+    temple_hall(mut scene, k, seed)
+    for i in 0..8 { temple_tier(mut scene, k, i) }
+    scene.pop_mat()
+    temple_censer(mut scene, k)
+    let _ = build_guardians(mut scene)
+    scene.key = key
+    scene.ao = ao
+    scene.tint = tint
+
+    let x = TEMPLE_ORIGIN.x
+    scene.blocks.push(raohe.geometry.Block { x, z: -4.3, w: 17.0, d: 7.8 })
+    scene.blocks.push(raohe.geometry.Block { x, z: 0.25, w: 16.8, d: 1.487 })
+    scene.roofs.push(raohe.geometry.Roof { x, z: -3.25, w: 17.5, d: 8.1, y: 6.1 })
+    // Main hall, porch lintel, plinth and the two end walls, for bounced light.
+    for (cx, cy, cz, w, h, d) in TEMPLE_SOLIDS {
+        let c = TEMPLE_ORIGIN.add(tv3(cx, cy, cz))
+        let half = tv3(0.5 * w, 0.5 * h, 0.5 * d)
+        scene.occluders.push(raohe.core.Aabb { min: c.sub(half), max: c.add(half) })
+    }
+}
+
+priv const TEMPLE_SOLIDS: [(f32, f32, f32, f32, f32, f32); 5] = [
+    (0.0, 3.0, -3.62, 17.0, 6.0, 4.798), (0.0, 4.044, -1.0, 16.78, 1.858, 4.8), (0.0, 0.255, 0.10, 16.77, 0.505, 3.7),
+    (-8.16, 2.218, -0.283, 0.66, 4.42, 3.014), (8.16, 2.218, -0.283, 0.66, 4.42, 3.014)
+]

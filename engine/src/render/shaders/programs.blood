@@ -1,0 +1,141 @@
+// The complete list of programs, and the texture unit of every sampler.
+// A host links each entry once, then assigns units by walking the program's
+// active uniforms: GLSL ES 3.00 has no layout(binding = n).
+//
+// Units 0 to 15 are the frozen scene bindings and can stay bound all frame.
+// Post passes read units 16 and up, so they never disturb them. WebGL2
+// guarantees 32 combined units and 16 per stage; no program here exceeds
+// either.
+namespace raohe.shaders
+
+pub const FRAME_UBO_BINDING: u32 = 0
+pub const PASS_UBO_BINDING: u32 = 1
+
+/// Sampler name to texture unit.
+pub const SAMPLER_UNITS: [(str, u32); 32] = [
+    ("uMatTable", 0),
+    ("uProcAlbedoH", 1),
+    ("uProcNormRM", 2),
+    ("uPhotoAtlas", 3),
+    ("uSignAtlas", 4),
+    ("uRoofContact", 5),
+    ("uGiShR", 6),
+    ("uGiShG", 7),
+    ("uGiShB", 8),
+    ("uGiSky", 9),
+    ("uLightIds", 10),
+    ("uLightTable", 11),
+    ("uShadowCmp", 12),
+    ("uShadowRaw", 13),
+    ("uEnvCube", 14),
+    ("uScreenAux", 15),
+    ("uSceneColor", 16),
+    ("uSceneDepth", 17),
+    ("uSceneNormal", 18),
+    ("uHalfZ", 19),
+    ("uAoRaw", 20),
+    ("uHistory", 21),
+    ("uBloomSrc", 22),
+    ("uBloomHigh", 23),
+    ("uBloomTex", 24),
+    ("uHalationTex", 25),
+    ("uAirTex", 26),
+    ("uExposureTex", 27),
+    ("uExposurePrev", 28),
+    ("uMeterTex", 29),
+    ("uSrcCube", 30),
+    ("uSteamNoise", 31)
+]
+
+pub const PROGRAM_COUNT: u32 = 31
+
+pub const PROG_PREPASS: u32 = 0
+pub const PROG_PREPASS_INSTANCED: u32 = 1
+pub const PROG_SHADOW: u32 = 2
+pub const PROG_SHADOW_INSTANCED: u32 = 3
+pub const PROG_SURFACE: u32 = 4
+pub const PROG_SURFACE_INSTANCED: u32 = 5
+pub const PROG_SURFACE_BLEND: u32 = 6
+pub const PROG_SURFACE_BLEND_INSTANCED: u32 = 7
+pub const PROG_BULB: u32 = 8
+pub const PROG_PAVEMENT: u32 = 9
+pub const PROG_PVC: u32 = 10
+pub const PROG_PVC_INSTANCED: u32 = 11
+pub const PROG_STEAM: u32 = 12
+pub const PROG_SKY: u32 = 13
+pub const PROG_AIR: u32 = 14
+pub const PROG_AIR_APPLY: u32 = 15
+pub const PROG_PREFILTER: u32 = 16
+pub const PROG_RAIN: u32 = 17
+pub const PROG_SPLASH: u32 = 18
+pub const PROG_DRIP: u32 = 19
+pub const PROG_HALFZ: u32 = 20
+pub const PROG_GTAO: u32 = 21
+pub const PROG_GTAO_DEPTH: u32 = 22
+pub const PROG_GTAO_BLUR: u32 = 23
+pub const PROG_TAA: u32 = 24
+pub const PROG_BLOOM_DOWN_FIRST: u32 = 25
+pub const PROG_BLOOM_DOWN: u32 = 26
+pub const PROG_BLOOM_UP: u32 = 27
+pub const PROG_EXPOSURE_METER: u32 = 28
+pub const PROG_EXPOSURE_ADAPT: u32 = 29
+pub const PROG_COMPOSITE: u32 = 30
+
+/// Both stages of one program.
+pub struct ShaderSource {
+    pub name: str
+    pub vertex: str
+    pub fragment: str
+}
+
+/// Source for one of the `PROG_*` ids. An unknown id gives empty stages.
+pub fn program_source(id: u32) -> ShaderSource {
+    match id {
+        PROG_PREPASS => source("prepass", prepass_vs(false), prepass_fs())
+        PROG_PREPASS_INSTANCED => source("prepass_instanced", prepass_vs(true), prepass_fs())
+        PROG_SHADOW => source("shadow", shadow_vs(false), shadow_fs())
+        PROG_SHADOW_INSTANCED => source("shadow_instanced", shadow_vs(true), shadow_fs())
+        PROG_SURFACE => source("surface", surface_vs(false), surface_fs(false))
+        PROG_SURFACE_INSTANCED => source("surface_instanced", surface_vs(true), surface_fs(false))
+        PROG_SURFACE_BLEND => source("surface_blend", surface_vs(false), surface_fs(true))
+        PROG_SURFACE_BLEND_INSTANCED => source("surface_blend_instanced", surface_vs(true), surface_fs(true))
+        PROG_BULB => source("bulb", bulb_vs(), bulb_fs())
+        PROG_PAVEMENT => source("pavement", pavement_vs(), pavement_fs())
+        PROG_PVC => source("pvc", pvc_vs(false), pvc_fs())
+        PROG_PVC_INSTANCED => source("pvc_instanced", pvc_vs(true), pvc_fs())
+        PROG_STEAM => source("steam", steam_vs(), steam_fs())
+        PROG_SKY => source("sky", sky_vs(), sky_fs())
+        PROG_AIR => source("air", fullscreen_vs(), air_fs())
+        PROG_AIR_APPLY => source("air_apply", fullscreen_vs(), air_apply_fs())
+        PROG_PREFILTER => source("prefilter", fullscreen_vs(), prefilter_fs())
+        PROG_RAIN => source("rain", rain_vs(), rain_fs())
+        PROG_SPLASH => source("splash", splash_vs(), splash_fs())
+        PROG_DRIP => source("drip", drip_vs(), drip_fs())
+        PROG_HALFZ => source("halfz", fullscreen_vs(), halfz_fs())
+        PROG_GTAO => source("gtao", fullscreen_vs(), gtao_fs(false))
+        PROG_GTAO_DEPTH => source("gtao_depth", fullscreen_vs(), gtao_fs(true))
+        PROG_GTAO_BLUR => source("gtao_blur", fullscreen_vs(), gtao_blur_fs())
+        PROG_TAA => source("taa", fullscreen_vs(), taa_fs())
+        PROG_BLOOM_DOWN_FIRST => source("bloom_down_first", fullscreen_vs(), bloom_down_fs(true))
+        PROG_BLOOM_DOWN => source("bloom_down", fullscreen_vs(), bloom_down_fs(false))
+        PROG_BLOOM_UP => source("bloom_up", fullscreen_vs(), bloom_up_fs())
+        PROG_EXPOSURE_METER => source("exposure_meter", fullscreen_vs(), exposure_meter_fs())
+        PROG_EXPOSURE_ADAPT => source("exposure_adapt", fullscreen_vs(), exposure_adapt_fs())
+        PROG_COMPOSITE => source("composite", fullscreen_vs(), composite_fs())
+        _ => source("", "", "")
+    }
+}
+
+priv fn source(name: str, move vertex: str, move fragment: str) -> ShaderSource {
+    ShaderSource { name: name.clone(), vertex, fragment }
+}
+
+/// Texture unit for a sampler uniform, or `.None` if no shader declares it.
+pub fn sampler_unit(name: str) -> Option<u32> {
+    for i in 0..SAMPLER_UNITS.len() {
+        if SAMPLER_UNITS[i].0 == name {
+            return .Some(SAMPLER_UNITS[i].1)
+        }
+    }
+    .None
+}

@@ -1,0 +1,194 @@
+// Rain, splashes and dripping awnings. All three draw after TAA, into a copy
+// of the resolved image: the history itself must stay free of them, or it
+// smears them. They test against uSceneDepth themselves, need culling off and
+// blend with (ONE, ONE_MINUS_SRC_ALPHA, ZERO, ONE).
+//
+// Rain and splashes use no vertex buffers. Call drawArrays(TRIANGLES, 0, 6*n)
+// or drawArraysInstanced(TRIANGLES, 0, 6, n); both give the same drops.
+// Good counts: 19400 / 12000 / 6800 drops and 2600 / 1800 / 850 splashes.
+//
+// Drips draw the unit quad (UVs 0 to 1) once per point on an awning's edge:
+//   aRow0 = edge point.xyz, seed   aRow1 = height above the landing, rate, 0, 0
+namespace raohe.shaders
+
+priv const RAIN_COMMON_VS: str = r#"
+uniform usampler3D uLightIds;
+uniform sampler2D uLightTable;
+vec4 seed4(int n){uvec4 v=uvec4(uint(n),uint(n)+0x9E3779B9u,uint(n)*3u+1u,uint(n)^0x85EBCA77u)*1664525u+1013904223u;v.x+=v.y*v.w;v.y+=v.z*v.x;v.z+=v.x*v.y;v.w+=v.y*v.z;v^=v>>16;v.x+=v.y*v.w;v.y+=v.z*v.x;v.z+=v.x*v.y;v.w+=v.y*v.z;return vec4(v>>8)/16777216.;}
+vec2 corner(){int c=gl_VertexID%6;return vec2(c==1||c==2||c==4?1.:0.,c==2||c==4||c==5?1.:0.);}
+int dropId(){return gl_InstanceID+gl_VertexID/6;}
+vec4 unjitter(vec4 c,vec2 j){c.xy-=j*2.*uViewport.zw*c.w;return c;}
+// Drops are lenses: they flare when a lamp is behind them.
+vec3 dropLight(vec3 p,vec3 V){vec3 u=gridUvw(p),E=shBacklight(textureLod(uGiShR,u,0.),textureLod(uGiShG,u,0.),textureLod(uGiShB,u,0.),V)*.9+vec3(.006,.008,.014);
+  ivec3 g=textureSize(uLightIds,0);uvec4 ids=texelFetch(uLightIds,clamp(ivec3(u*vec3(g)),ivec3(0),g-1),0);
+  for(int j=0;j<2;j++){int id=int(ids[j]);if(id==0)break;vec4 l=texelFetch(uLightTable,ivec2(0,id),0);vec3 I=texelFetch(uLightTable,ivec2(1,id),0).rgb,d=l.xyz-p;float d2=dot(d,d),mu=-dot(d,V)*inversesqrt(d2+1e-5);
+    E+=I*sq(sat(1.-d2/(l.w*l.w)))/(d2+.08)*(.02+.30*pow(sat(mu),9.));}
+  return E;}
+"#
+
+priv const RAIN_VS: str = r#"
+out vec2 vQ;
+out vec4 vC;
+flat out float vZ;
+void main(){
+  vec4 s=seed4(dropId());vec2 k=corner();vQ=k*2.-1.;vC=vec4(0.);vZ=0.;gl_Position=vec4(2.,2.,2.,1.);
+  if(s.w>uParams.w)return;
+  float pick=fract(s.w*37.7),L=pick<.55?7.:pick<.85?18.:42.;vec3 box=vec3(L,14.,L),eye=eyePos();
+  // Atlas-Ulbrich terminal speed for a .9 to 2.8 mm drop.
+  float dia=mix(.0009,.0028,s.x*s.x),vy=9.58*(1.-exp(-pow(dia*1000./1.77,1.147)));
+  vec3 vel=vec3(WIND.x*vy*(1.+.35*sin(uTime*.7+s.z*6.)),-vy,WIND.y*vy),p=mod(s.xyz*box+vel*uTime-eye+box*.5,box)+eye-box*.5;
+  if(p.y<0.||p.y<roofMap(p.xz).r*20.)return;
+  // The tail goes through LAST frame's camera: turning your head slants the
+  // near layer hard and barely moves the far one.
+  const float shutter=1./75.;
+  vec4 a=unjitter(uViewProj*vec4(p,1.),uJitter.xy),b=unjitter(uPrevViewProj*vec4(p-vel*shutter,1.),uJitter.zw);
+  if(a.w<.25||b.w<.25)return;
+  float asp=uViewport.x*uViewport.w;vec2 A=a.xy/a.w,B=b.xy/b.w,d=(A-B)*vec2(asp,1.);float l=length(d);d*=min(1.,.5/max(l,1e-5));l=min(l,.5)+1e-5;
+  vec2 n=vec2(-d.y,d.x)/l;float w=dia*uProj[1][1]/a.w,mn=1.1*uViewport.w,cov=min(1.,w/mn);w=max(w,mn);
+  vec2 q=A*vec2(asp,1.)-d*(1.-k.y)+n*vQ.x*w;gl_Position=vec4(q/vec2(asp,1.),a.z/a.w,1.);vZ=a.w;
+  // A streak spreads the drop's light over its length.
+  float smear=min(1.,dia*3.2/(length(vel)*shutter*.1));
+  vC=vec4(dropLight(p,normalize(eye-p)),cov*smear*smoothstep(.25,1.2,a.w));
+}
+"#
+
+priv const RAIN_FS: str = r#"
+in vec2 vQ;
+in vec4 vC;
+flat in float vZ;
+uniform sampler2D uSceneDepth;
+layout(location=0) out vec4 oColor;
+void main(){
+  float z=linearZ(texelFetch(uSceneDepth,ivec2(gl_FragCoord.xy),0).r);if(z<vZ)discard;
+  float x=1.-vQ.x*vQ.x,a=vC.a*x*(1.-vQ.y*vQ.y*vQ.y*vQ.y)*smoothstep(0.,.25,z-vZ);
+  oColor=vec4(vC.rgb*a,a*.16);
+}
+"#
+
+priv const SPLASH_VS: str = r#"
+out vec2 vQ;
+out vec4 vC;
+flat out vec3 vK;
+void main(){
+  int id=dropId();vec4 s=seed4(id+77031);vec2 k=corner();vQ=k*2.-1.;vC=vec4(0.);vK=vec3(0.);gl_Position=vec4(2.,2.,2.,1.);
+  if(s.w>uParams.w)return;
+  float T=uTime*(2.1+s.z)+s.x*31.,age=fract(T);vec4 r=seed4(id*131+int(mod(floor(T),8192.))*7919);vec3 eye=eyePos();
+  vec2 xz=mod(r.xy*15.-eye.xz+7.5,15.)+eye.xz-7.5;float roof=roofMap(xz).r*20.;
+  if(roof>eye.y+.03)return;
+  vec3 p=vec3(xz.x,max(roof,0.)+.003,xz.y);float dist=distance(p,eye);if(dist>7.4)return;
+  float size=.5+.8*r.z,kind=float(id%3);vec4 c;
+  if(kind<.5){ // crown: a thin wall of water thrown up and out
+    if(age>.42)return;age/=.42;float h=.030*size*(1.-sq(2.*age-1.)),w=(.007+.028*sqrt(age))*size;vec3 rt=normalize(vec3(uView[0].x,0.,uView[2].x)+1e-5);
+    p+=rt*vQ.x*w*1.25+vec3(0.,k.y*(h+.004),0.);c=uViewProj*vec4(p,1.);
+  }else{ // droplets on ballistic arcs
+    if(age>.62)return;float f=6.2832*r.w,tt=age/(2.1+s.z);vec3 v=vec3(cos(f)*.42,.75+.75*r.z,sin(f)*.42)*(.6+.5*size);p+=v*tt-vec3(0.,4.9*tt*tt,0.);if(p.y<max(roof,0.))return;
+    c=uViewProj*vec4(p,1.);float w=max(.0011*size*uProj[1][1]/c.w,1.1*uViewport.w);c.xy+=vQ*w*vec2(uViewport.y*uViewport.z,1.25)*c.w;}
+  if(c.w<.12)return;
+  gl_Position=unjitter(c,uJitter.xy);vK=vec3(kind,age,c.w);float thin=kind<.5?1.:min(1.,.0011*size*uProj[1][1]/c.w/(1.1*uViewport.w));
+  vC=vec4(dropLight(p+vec3(0.,.05,0.),normalize(eye-p))*1.15,thin*smoothstep(7.4,4.5,dist)*smoothstep(.12,.4,c.w));
+}
+"#
+
+priv const SPLASH_FS: str = r#"
+in vec2 vQ;
+in vec4 vC;
+flat in vec3 vK;
+uniform sampler2D uSceneDepth;
+layout(location=0) out vec4 oColor;
+void main(){
+  if(linearZ(texelFetch(uSceneDepth,ivec2(gl_FragCoord.xy),0).r)<vK.z-.015)discard;
+  float a;
+  if(vK.x<.5){float y=vQ.y*.5+.5,x=vQ.x,wall=smoothstep(.34,.02,abs(abs(x)-(.55+.35*y))),spikes=.62+.38*sin(x*17.+vK.y*5.);
+    a=wall*smoothstep(1.,.55,y/spikes)+.5*smoothstep(.12,0.,abs(y-.12-.05*x*x))*step(abs(x),.7);a*=.55*(1.-vK.y)*(1.-vK.y*.4);
+  }else{float r2=dot(vQ,vQ);if(r2>1.)discard;a=(1.-r2)*.35+smoothstep(.30,.05,length(vQ-vec2(.25,.35)))*.9;a*=1.-smoothstep(.45,.62,vK.y);}
+  oColor=vec4(vC.rgb*a*vC.a,a*vC.a*.22);
+}
+"#
+
+priv const DRIP_VS: str = r#"
+layout(location=2) in vec2 aUv;
+layout(location=5) in vec4 aRow0;
+layout(location=6) in vec4 aRow1;
+out vec2 vQ;
+flat out vec4 vC;
+flat out vec3 vK;
+flat out vec3 vL;
+void main(){
+  vQ=aUv*2.-1.;vC=vec4(0.);vK=vec3(0.);vL=vec3(0,1,0);gl_Position=vec4(2.,2.,2.,1.);
+  vec3 eye=eyePos(),p=aRow0.xyz;if(distance(p.xz,eye.xz)>16.||uParams.w<.02)return;
+  float seed=aRow0.w,rate=max(aRow1.y,.05)*uParams.w,T=uTime*rate*(.75+.5*fract(seed*7.3))+seed*19.,a=fract(T),hang=.62,H=max(aRow1.x,.05),R=.0026+.0012*fract(seed*31.);vec2 half2=vec2(R);
+  if(a<hang){float g=a/hang;R*=.25+.75*pow(g,.6);half2=vec2(R,R*(1.+.45*smoothstep(.75,1.,g)));p.y-=half2.y*(.55+.5*g);} // swelling bead
+  else{float t=(a-hang)/rate/(.75+.5*fract(seed*7.3)),y=4.9*t*t;if(y>H)return;p.y-=y;p.x+=WIND.x*y*.4;half2.y=R+9.8*t*.5/75.;} // released
+  vec3 w=p-eye,rt=normalize(vec3(-w.z,0.,w.x)+1e-6);vec4 c=uViewProj*vec4(p,1.);if(c.w<.12)return;
+  float mn=1.1*uViewport.w*c.w/uProj[1][1],cov=min(1.,half2.x/mn);half2=max(half2,vec2(mn));
+  gl_Position=unjitter(uViewProj*vec4(p+rt*vQ.x*half2.x+vec3(0.,vQ.y*half2.y,0.),1.),uJitter.xy);
+  vec3 u=gridUvw(p),d=textureLod(uGiShR,u,0.).xyz+textureLod(uGiShG,u,0.).xyz+textureLod(uGiShB,u,0.).xyz;
+  vL=normalize(vec3(dot(d,rt),d.y,-dot(d,normalize(w)))+vec3(0,1e-4,0));vK=vec3(a<hang?0.:1.,half2.y/max(half2.x,1e-5),c.w);vC=vec4(dropLight(p,-normalize(w)),cov);
+}
+"#
+
+priv const DRIP_FS: str = r#"
+in vec2 vQ;
+flat in vec4 vC;
+flat in vec3 vK;
+flat in vec3 vL;
+uniform sampler2D uSceneDepth;
+layout(location=0) out vec4 oColor;
+void main(){
+  if(linearZ(texelFetch(uSceneDepth,ivec2(gl_FragCoord.xy),0).r)<vK.z-.01)discard;
+  float r2=dot(vQ,vQ);if(r2>1.)discard;
+  vec3 N=vec3(vQ,sqrt(1.-r2));
+  // Inside a bead the world hangs upside down: bright street at the top,
+  // black awning at the bottom, and a pin-sharp image of the lamp.
+  float inv=smoothstep(-.7,.8,vQ.y),rim=smoothstep(1.,.72,r2),spec=pow(sat(dot(N,normalize(vL+vec3(0,0,1)))),90.),caustic=pow(sat(dot(vec3(-vQ,N.z),vL)),24.);
+  vec3 c=vC.rgb*(.10+.42*inv*rim+3.2*spec+1.1*caustic);float a=mix(.5,.22,vK.x)*rim+.12;
+  oColor=vec4(c,a)*vC.a;
+}
+"#
+
+/// Three depth layers of falling drops, vertex stage. No attributes.
+pub fn rain_vs() -> str {
+    let s = rain_stage()
+    s.push(RAIN_VS)
+    s
+}
+
+pub fn rain_fs() -> str {
+    let s = begin()
+    s.push(RAIN_FS)
+    s
+}
+
+/// Crowns and droplets where rain lands, vertex stage. No attributes.
+pub fn splash_vs() -> str {
+    let s = rain_stage()
+    s.push(SPLASH_VS)
+    s
+}
+
+pub fn splash_fs() -> str {
+    let s = begin()
+    s.push(SPLASH_FS)
+    s
+}
+
+/// Beads that swell on an awning's edge and let go, vertex stage.
+pub fn drip_vs() -> str {
+    let s = rain_stage()
+    s.push(DRIP_VS)
+    s
+}
+
+pub fn drip_fs() -> str {
+    let s = begin()
+    s.push(DRIP_FS)
+    s
+}
+
+priv fn rain_stage() -> str {
+    let s = begin()
+    s.push(GLSL_GI)
+    s.push(GLSL_RAIN_MASK)
+    s.push(RAIN_COMMON_VS)
+    s
+}

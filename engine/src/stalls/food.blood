@@ -1,0 +1,113 @@
+namespace raohe.stalls
+
+// Lumps in -1..1, roughly one every two units. Folded sines never line up
+// into a grid and cost less than hashing.
+priv fn lumps(p: raohe.core.Vec3) -> f32 {
+    let a = (p.x * 3.1 + 1.9 * (p.y * 2.3 + p.z * 1.1).sin()).sin()
+    let b = (p.y * 3.7 + 1.7 * (p.z * 2.9 - p.x * 1.3).sin()).sin()
+    let c = (p.z * 3.3 + 1.8 * (p.x * 2.1 + p.y * 1.7).sin()).sin()
+    (a + b + c) / 3.0
+}
+
+// A heap seen from above. `shape` places a point of the unit disc; the
+// photograph is laid flat over it, so a grain keeps its size to the edge.
+priv fn mound(mut s: raohe.geometry.SceneBuilder, m: u16, lines: u64, sides: u64, zoom: f32, shape: (f32, f32) -> raohe.core.Vec3) {
+    let rows = if s.reduced { std.num.max(lines / 2, 3) } else { lines }
+    let cols = if s.reduced { std.num.max(sides / 2, 8) } else { sides }
+    let e = 0.5 / rows.to_f32()
+    let (index, surf) = s.chunk_for(shape(0.0, 0.0), m)
+    for j in 0..=rows {
+        for i in 0..=cols {
+            let a = TAU * i.to_f32() / cols.to_f32()
+            let d = j.to_f32() / rows.to_f32()
+            let x = d * a.cos()
+            let z = d * a.sin()
+            let dx = shape(x + e, z).sub(shape(x - e, z))
+            let dz = shape(x, z + e).sub(shape(x, z - e))
+            let c = s.chunks[index].vertex(surf, shape(x, z), raohe.core.cross(dz, dx), q(1.5 + 0.5 * zoom * x, 1.5 - 0.5 * zoom * z))
+            if i == 0 || j == 0 { continue }
+            let b = c - cols.to_u32() - 2
+            if j > 1 { s.chunks[index].triangle(surf, b, b + 1, c) }
+            s.chunks[index].triangle(surf, b, c, c - 1)
+        }
+    }
+}
+
+// Hand-painted peonies round a rim, from (r0, y0) up to (r1, y1). The motif is
+// 3.5 times as long as it is high. Every second repeat is mirrored, so the
+// brushwork always meets.
+priv fn china_band(mut s: raohe.geometry.SceneBuilder, k: Kit, r0: f32, y0: f32, r1: f32, y1: f32) {
+    let high = (r1 - r0).hypot(y1 - y0)
+    let pairs = (0.5 * PI * (r0 + r1) / (3.5 * high)).round().max(1.0)
+    let cols = pairs.to_u64() * 10
+    let (index, surf) = s.chunk_for(v(0.0, y0, 0.0), k.china)
+    for j in 0..2 {
+        let r = if j == 0 { r0 } else { r1 }
+        let y = if j == 0 { y0 } else { y1 }
+        for i in 0..=cols {
+            let a = TAU * i.to_f32() / cols.to_f32()
+            let fold = (i % 10).to_f32() / 5.0
+            let normal = v(a.cos() * (y1 - y0), r0 - r1, a.sin() * (y1 - y0))
+            let c = s.chunks[index].vertex(surf, v(r * a.cos(), y, r * a.sin()), normal,
+                q(1.0 - (1.0 - fold).abs(), if j == 0 { 0.366 } else { 0.660 }))
+            if i == 0 || j == 0 { continue }
+            let b = c - cols.to_u32() - 2
+            s.chunks[index].triangle(surf, b, c - 1, c)
+            s.chunks[index].triangle(surf, b, c, b + 1)
+        }
+    }
+}
+
+// Tofu from the fryer: swollen sides, blistered skin, and the hole the cook
+// pokes in the top for garlic water and chilli.
+priv fn fried_tofu(mut s: raohe.geometry.SceneBuilder, k: Kit, half: raohe.core.Vec3, seed: f32, hole: f32) {
+    let at = v(seed * 7.3, seed * 1.9, seed * 4.1)
+    raohe.geometry.add_solid(mut s, v(0.0, 0.0, 0.0), if hole > 0.0 { k.tofu } else { k.fried }, k.fried, 12, 0.64, seed) { c =>
+        let d = raohe.geometry.rounded(c, 5.0)
+        let p = v(d.x * half.x, d.y * half.y, d.z * half.z)
+        let swell = 1.0 + 0.09 * lumps(p.scaled(30.0).add(at))
+        let blister = 0.0013 * lumps(p.scaled(155.0).add(at))
+        let poke = if d.y > 0.0 { hole * d.y * (-(p.x * p.x + p.z * p.z) / 0.00016).exp() } else { 0.0 }
+        p.scaled(swell).add(d.scaled(blister)).sub(v(0.0, poke, 0.0))
+    }
+}
+
+// A slice of braised shank: soft corners, and grooves between the fibres.
+priv fn braised_beef(mut s: raohe.geometry.SceneBuilder, k: Kit, half: raohe.core.Vec3, seed: f32) {
+    let at = v(seed * 3.7, seed * 8.3, seed * 5.9)
+    raohe.geometry.add_solid(mut s, v(0.0, 0.0, 0.0), k.beef, k.beef, 12, 0.56, seed) { c =>
+        let d = raohe.geometry.rounded(c, 3.6)
+        let p = v(d.x * half.x, d.y * half.y, d.z * half.z)
+        let grain = lumps(v(p.x * 24.0, p.y * 190.0, p.z * 210.0).add(at))
+        let body = 1.0 + 0.15 * lumps(p.scaled(27.0).add(at))
+        let sag = -4.2 * p.x * p.x
+        p.scaled(body).add(d.scaled(0.0017 * grain)).add(v(0.0, sag, 0.0))
+    }
+}
+
+// Half a soy egg, cut face up: stained rim, set white, soft yolk.
+priv fn tea_egg(mut s: raohe.geometry.SceneBuilder, k: Kit, p: raohe.core.Vec3, yaw: f32) {
+    s.push_trs(p, v(0.26, yaw, 0.237), v(1.0, 1.0, 1.36))
+    vessel(mut s, k.tea, v(0.0, 0.0, 0.0), [q(0.0, -0.0195), q(0.008, -0.018), q(0.0145, -0.0135), q(0.0188, -0.0075), q(0.0207, 0.0), q(0.0203, 0.0011), q(0.0192, 0.0014)], 28)
+    mound(mut s, k.egg, 4, 28, 1.0) { x, z => v(0.0198 * x, 0.0013 + 0.0004 * (1.0 - x * x - z * z), 0.0198 * z) }
+    mound(mut s, k.yolk, 6, 24, 1.0) { x, z =>
+        let d = x * x + z * z
+        v(0.0128 * x, 0.0011 + 0.0021 * (1.0 - d * d) + 0.0002 * lumps(v(x * 3.0, 0.0, z * 3.0)), 0.0012 + 0.0115 * z)
+    }
+    mound(mut s, k.orange, 5, 18, 1.0) { x, z => v(0.0082 * x, 0.0027 + 0.0009 * (1.0 - x * x - z * z), 0.0012 + 0.0072 * z) }
+    s.pop_mat()
+}
+
+// The flat-bottomed soup spoon every noodle shop has, leaning on the rim.
+priv fn soup_spoon(mut s: raohe.geometry.SceneBuilder, k: Kit, a: raohe.core.Vec3, b: raohe.core.Vec3) {
+    let run = b.sub(a)
+    let len = (run.x * run.x + run.y * run.y + run.z * run.z).sqrt()
+    pose(mut s, a, run.x.atan2(run.z), -(run.y / len).asin())
+    raohe.geometry.add_solid(mut s, v(0.0, 0.0, 0.0), k.porcelain, k.porcelain, 10, 1.0, 0.0) { c =>
+        let d = raohe.geometry.rounded(c, 5.0)
+        let t = 0.5 * d.z + 0.5
+        let wide = 0.0088 - 0.0030 * (t * PI).sin()
+        v(d.x * wide, d.y * 0.0020 + 0.0021 * d.x * d.x + 0.010 * t * (1.0 - t), t * len)
+    }
+    s.pop_mat()
+}

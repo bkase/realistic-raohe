@@ -1,2 +1,3 @@
 import { defineConfig } from 'vite'
-export default defineConfig({base:'./',build:{chunkSizeWarningLimit:800}})
+import { bloodPlugin } from './tools/blood.mjs'
+export default defineConfig({base:'./',plugins:[bloodPlugin()]})

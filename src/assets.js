@@ -1,20 +1,51 @@
-// The standalone build embeds the same local assets as data URLs.
-export function asset(path) {
-  return globalThis.RAOHE_ASSETS?.[path] ?? import.meta.env.BASE_URL + path
+const embedded = globalThis.RAOHE_ASSETS
+const url = name => embedded?.[name] || './' + name
+
+async function bytes(name) {
+  const response = await fetch(url(name))
+  if (!response.ok) throw Error(name + ' ' + response.status)
+  return response.arrayBuffer()
 }
 
-// Downsample large photographic or painted surfaces once, before the first
-// GPU upload. Material maps sharing a canvas keep the same UV coordinates.
-export function surfaceImage(ctx,image,limit=896){
-  if(!ctx.mobile && !ctx.compact)return image
-  const ratio=Math.min(1,limit/Math.max(image.width,image.height))
-  if(ratio===1)return image
-  const small=document.createElement('canvas')
-  small.width=Math.max(1,Math.round(image.width*ratio))
-  small.height=Math.max(1,Math.round(image.height*ratio))
-  const c=small.getContext('2d')
-  c.imageSmoothingQuality='high'
-  c.drawImage(image,0,0,small.width,small.height)
-  if(image instanceof HTMLCanvasElement)image.width=image.height=1
-  return small
+async function image(name) {
+  const img = new Image()
+  img.src = url(name)
+  await img.decode()
+  return img
+}
+
+export function canvas(w,h=w,read=false) {
+  const c = document.createElement('canvas')
+  c.width = w
+  c.height = h
+  return c.getContext('2d',{willReadFrequently:read})
+}
+
+// The photographs are four times the layer's size. The browser's default
+// two-tap reduction aliases the stones and tilts the normals by up to 6.4
+// degrees, so ask for a proper filter.
+async function ground(size) {
+  const images = await Promise.all([image('ground/diff.webp'),image('ground/nr.webp')])
+  const ctx = canvas(size,size,true)
+  ctx.imageSmoothingQuality = 'high'
+  ctx.translate(0,size)
+  ctx.scale(1,-1)
+  const data = new Uint8Array(size*size*8)
+  for (const [i,img] of images.entries()) {
+    ctx.drawImage(img,0,0,size,size)
+    data.set(ctx.getImageData(0,0,size,size).data,i*size*size*4)
+  }
+  return data
+}
+
+export async function loadAssets(small) {
+  const [module,photos,road,lions] = await Promise.all([
+    bytes('raohe.wasm').then(data=>WebAssembly.compile(data)),
+    Promise.all(['food','cooking','cooking-produce','dining','architecture/shops'].map(name=>image(name+'.webp'))),
+    ground(small?256:512),
+    bytes('architecture/guardians.bin'),
+    document.fonts.load('700 36px Market'),
+    document.fonts.load('700 36px Brush')
+  ])
+  return {module,photos,data:[null,road,new Uint8Array(lions)]}
 }

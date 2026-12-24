@@ -1,0 +1,85 @@
+// Depth + normal prepass and the shadow-atlas depth pass.
+//
+// Prepass target: RG8 octahedral world normal + depth.
+// Forward detail can still write closer depth, and
+// GTAO reads this normal instead of rebuilding one from depth.
+//
+// Shadow tiles draw with the light's matrix in uViewProj and pass mode 3.
+namespace raohe.shaders
+
+priv const PREPASS_VS: str = r#"
+out vec3 vP;
+out vec3 vN;
+out vec2 vUv;
+flat out uint vMat;
+flat out uint vFlags;
+void main(){Vtx v=fetchVtx();vP=v.P;vN=v.N;vUv=aUv;vMat=v.mat;vFlags=uint(v.aux.w+.5);gl_Position=uViewProj*vec4(v.P,1.);}
+"#
+
+priv const PREPASS_FS: str = r#"
+in vec3 vP;
+in vec3 vN;
+in vec2 vUv;
+flat in uint vMat;
+flat in uint vFlags;
+layout(location=0) out vec2 oNormal;
+void main(){
+  Mat m=fetchMat(vMat,vFlags);
+  if((m.flags&F_TEST)!=0u&&alphaAt(m,vUv)<.5)discard;
+  vec3 N=normalize(vN);
+  if((m.flags&F_DOUBLE)!=0u&&dot(N,eyePos()-vP)<0.)N=-N;
+  oNormal=octE(N);
+}
+"#
+
+priv const SHADOW_VS: str = r#"
+out vec2 vUv;
+flat out uint vMat;
+void main(){Vtx v=fetchVtx();vUv=aUv;vMat=v.mat;gl_Position=uViewProj*vec4(v.P,1.);}
+"#
+
+priv const SHADOW_FS: str = r#"
+in vec2 vUv;
+flat in uint vMat;
+void main(){
+  Mat m=fetchMat(vMat,0u);
+  if((m.flags&F_BLEND)!=0u)discard;
+  if((m.flags&F_TEST)!=0u&&alphaAt(m,vUv)<.5)discard;
+}
+"#
+
+priv fn vertex_stage(instanced: bool) -> str {
+    let s = begin()
+    s.push(if instanced { GLSL_VERTEX_INSTANCED } else { GLSL_VERTEX_STATIC })
+    s
+}
+
+/// Depth and normal prepass, vertex stage.
+pub fn prepass_vs(instanced: bool) -> str {
+    let s = vertex_stage(instanced)
+    s.push(PREPASS_VS)
+    s
+}
+
+/// Depth and normal prepass, fragment stage.
+pub fn prepass_fs() -> str {
+    let s = begin()
+    s.push(GLSL_MATERIAL)
+    s.push(PREPASS_FS)
+    s
+}
+
+/// Depth-only shadow tile, vertex stage.
+pub fn shadow_vs(instanced: bool) -> str {
+    let s = vertex_stage(instanced)
+    s.push(SHADOW_VS)
+    s
+}
+
+/// Depth-only shadow tile, fragment stage. Writes no colour.
+pub fn shadow_fs() -> str {
+    let s = begin()
+    s.push(GLSL_MATERIAL)
+    s.push(SHADOW_FS)
+    s
+}

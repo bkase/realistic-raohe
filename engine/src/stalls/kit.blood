@@ -1,0 +1,544 @@
+namespace raohe.stalls
+
+priv const PI: f32 = raohe.core.PI
+priv const TAU: f32 = raohe.core.TAU
+priv const SIDES: [f32; 2] = [-1.0, 1.0]
+
+priv fn v(x: f32, y: f32, z: f32) -> raohe.core.Vec3 { raohe.core.v3(x, y, z) }
+priv fn q(r: f32, h: f32) -> raohe.core.Vec2 { raohe.core.v2(r, h) }
+
+priv fn post(mut s: raohe.geometry.SceneBuilder, m: u16, p: raohe.core.Vec3, r: f32, h: f32, n: u32 = 12) {
+    let sides = if s.reduced { std.num.max(n / 2, 6) } else { n }
+    raohe.geometry.add_cylinder(mut s, p, r, h, sides, m)
+}
+
+// Local +Z faces the customer. Use the same transform for light and physics
+// records as for the mesh, including when a prop has its own nested frame.
+priv fn pose(mut s: raohe.geometry.SceneBuilder, p: raohe.core.Vec3, yaw: f32 = 0.0, pitch: f32 = 0.0, roll: f32 = 0.0) {
+    s.push_trs(p, v(pitch, yaw, roll), v(1.0, 1.0, 1.0))
+}
+
+priv fn world(s: raohe.geometry.SceneBuilder, p: raohe.core.Vec3) -> raohe.core.Vec3 { raohe.core.mul_point(s.current_mat(), p) }
+
+priv fn lamp(mut s: raohe.geometry.SceneBuilder, p: raohe.core.Vec3, color: u32, power: f32, radius: f32, fixture: bool = false) {
+    let a = world(s, p)
+    s.add_lamp(raohe.geometry.Lamp { x: a.x, y: a.y, z: a.z, color, power, radius, fixture })
+}
+
+priv fn heat(mut s: raohe.geometry.SceneBuilder, p: raohe.core.Vec3, radius: f32, strength: f32, kind: raohe.geometry.HeatKind = .Steam) {
+    let a = world(s, p)
+    s.heat_sources.push(raohe.geometry.HeatSource { x: a.x, y: a.y, z: a.z, kind, radius, strength })
+}
+
+priv fn bounds(s: raohe.geometry.SceneBuilder, p: raohe.core.Vec3, size: raohe.core.Vec3) -> raohe.core.Aabb {
+    let box = raohe.core.Aabb.empty()
+    for x in SIDES {
+        for y in SIDES {
+            for z in SIDES {
+                box.include(world(s, p.add(v(x * size.x, y * size.y, z * size.z).scaled(0.5))))
+            }
+        }
+    }
+    box
+}
+
+priv fn contact(mut s: raohe.geometry.SceneBuilder, x: f32, z: f32, w: f32, d: f32, alpha: f32) {
+    let a = world(s, v(x, 0.0, z))
+    let b = bounds(s, v(x, 0.0, z), v(w, 0.0, d))
+    s.contacts.push(raohe.geometry.ContactShadow { x: a.x, z: a.z, w: b.max.x - b.min.x, d: b.max.z - b.min.z, alpha })
+}
+
+priv fn block(mut s: raohe.geometry.SceneBuilder, x: f32, z: f32, w: f32, d: f32) {
+    let a = world(s, v(x, 0.0, z))
+    let b = bounds(s, v(x, 0.0, z), v(w, 0.0, d))
+    s.blocks.push(raohe.geometry.Block { x: a.x, z: a.z, w: b.max.x - b.min.x, d: b.max.z - b.min.z })
+}
+
+priv fn shelter(mut s: raohe.geometry.SceneBuilder, center: raohe.core.Vec3, w: f32, d: f32, parasol: bool = false) {
+    let a = world(s, center)
+    let b = bounds(s, center, v(w, 0.0, d))
+    s.roofs.push(raohe.geometry.Roof { x: a.x, y: a.y, z: a.z, w: b.max.x - b.min.x, d: b.max.z - b.min.z, parasol })
+}
+
+priv fn slab(mut s: raohe.geometry.SceneBuilder, m: u16, p: raohe.core.Vec3, w: f32, h: f32, d: f32, bevel: f32 = 0.0) {
+    raohe.geometry.add_chamfer_box(mut s, p, v(w, h, d), bevel, m)
+}
+
+priv fn rod(mut s: raohe.geometry.SceneBuilder, m: u16, a: raohe.core.Vec3, b: raohe.core.Vec3, radius: f32, sides: u32 = 5) {
+    let n = if s.reduced { std.num.min(sides, 4) } else { sides }
+    raohe.geometry.add_tube(mut s, [a, b], radius, n, 1, m)
+}
+
+priv fn bend(mut s: raohe.geometry.SceneBuilder, m: u16, points: [raohe.core.Vec3], radius: f32, sides: u32 = 5, steps: u32 = 3) {
+    let n = if s.reduced { std.num.min(sides, 4) } else { sides }
+    let cuts = if s.reduced { 1u32 } else { steps }
+    raohe.geometry.add_tube(mut s, points, radius, n, cuts, m)
+}
+
+priv fn vessel(mut s: raohe.geometry.SceneBuilder, m: u16, p: raohe.core.Vec3, profile: [raohe.core.Vec2], n: u32 = 24) {
+    let sides = if s.reduced { std.num.max(6, n / 2) } else { n }
+    raohe.geometry.add_lathe(mut s, p, profile, sides, m)
+}
+
+priv fn hoop(mut s: raohe.geometry.SceneBuilder, m: u16, p: raohe.core.Vec3, r: f32, t: f32, n: u32 = 20) {
+    vessel(mut s, m, p, [q(r, -t), q(r + t, 0.0), q(r, t), q(r - t, 0.0), q(r, -t)], n)
+}
+
+priv fn oval(mut s: raohe.geometry.SceneBuilder, m: u16, p: raohe.core.Vec3, rx: f32, ry: f32, rz: f32, n: u32 = 12) {
+    s.push_trs(p, v(0.0, 0.0, 0.0), v(rx, ry, rz))
+    let sides = if s.reduced { std.num.max(6, n / 2) } else { n }
+    raohe.geometry.add_sphere(mut s, v(0.0, 0.0, 0.0), 1.0, sides, sides / 2, m)
+    s.pop_mat()
+}
+
+priv fn prop(mut s: raohe.geometry.SceneBuilder, id: u32, m: u16, p: raohe.core.Vec3, size: raohe.core.Vec3, yaw: f32 = 0.0, roll: f32 = 0.0) {
+    s.add_instance(id, raohe.core.from_trs(p, v(0.0, yaw, roll), size), m, 1.0, 1.0, 0)
+}
+
+priv fn fleck(mut s: raohe.geometry.SceneBuilder, ids: raohe.geometry.PrototypeIds, m: u16, p: raohe.core.Vec3, radii: raohe.core.Vec3, angle: f32 = 0.0) {
+    prop(mut s, ids.pebble, m, p, radii.scaled(2.0), angle, angle * 0.17)
+}
+
+// Broken, sharp-edged pieces: charcoal and ice.
+priv fn chip(mut s: raohe.geometry.SceneBuilder, ids: raohe.geometry.PrototypeIds, m: u16, p: raohe.core.Vec3, radii: raohe.core.Vec3, angle: f32 = 0.0) {
+    prop(mut s, ids.icosahedron, m, p, radii.scaled(2.0), angle, angle * 0.17)
+}
+
+priv fn face(mut s: raohe.geometry.SceneBuilder, mat: u16, p: raohe.core.Vec3, w: f32, h: f32) {
+    let u = v(w * 0.5, 0.0, 0.0)
+    let a = v(0.0, h * 0.5, 0.0)
+    raohe.geometry.add_quad(mut s, p.sub(u).sub(a), p.add(u).sub(a), p.add(u).add(a), p.sub(u).add(a), mat)
+}
+
+priv fn transparent(mut s: raohe.geometry.SceneBuilder, refract: bool) {
+    s.key.render_bucket = if refract { raohe.geometry.BUCKET_REFRACT } else { raohe.geometry.BUCKET_BLEND }
+    s.key.pass_mask = raohe.geometry.PASS_MAIN | raohe.geometry.PASS_MIRROR
+}
+
+priv fn rgb(color: u32) -> raohe.core.Vec3 { raohe.core.hex_to_linear_rgb(color) }
+
+priv fn painted(mut s: raohe.geometry.SceneBuilder, color: u32, layer: u32 = 8) -> u16 {
+    let m = raohe.MaterialDef { base_color: rgb(color), tex_layer: layer, roughness: 0.42, metallic: 0.31,
+        wet_coat_strength: 0.76, porosity: 0.08 }
+    if layer == 14 { m.flags = 1; m.roughness = 0.35; m.metallic = 0.06; m.wet_coat_strength = 0.85 }
+    if layer == 7 { m.roughness = 0.29; m.metallic = 0.95; m.shader_mode = 4; m.porosity = 0.01 }
+    if layer == 15 { m.flags = 1 }
+    if layer == 6 { m.roughness = 0.26; m.metallic = 0.92 }
+    if layer == 19 || layer == 15 || layer == 16 || layer == 3 {
+        m.roughness = if layer == 3 { 0.89 } else { 0.61 }
+        m.metallic = 0.0
+        m.porosity = if layer == 19 { 0.46 } else { 0.79 }
+        m.wet_coat_strength = 0.39
+    }
+    s.materials.add(m)
+}
+
+priv fn glow(mut s: raohe.geometry.SceneBuilder, color: u32, intensity: f32) -> u16 {
+    s.materials.add(raohe.MaterialDef { base_color: rgb(color), tex_layer: 255, shader_mode: 6,
+        roughness: 0.19, emissive: rgb(color).scaled(intensity), emissive_mirror_scale: 1.35 })
+}
+
+priv fn fabric(mut s: raohe.geometry.SceneBuilder, color: u32, layer: u32 = 11) -> u16 {
+    s.materials.add(raohe.MaterialDef { base_color: rgb(color), tex_layer: layer, shader_mode: 2, flags: 1,
+        wet_coat_strength: 0.81, porosity: 0.29, roughness: 0.49, sss_tint: rgb(color).scaled(0.95).add(v(0.045, 0.018, 0.006)),
+        extra_param: 0.63 })
+}
+
+priv fn pvc(mut s: raohe.geometry.SceneBuilder, color: u32, opacity: f32) -> u16 {
+    s.materials.add(raohe.MaterialDef { base_color: rgb(color), tex_layer: 20, shader_mode: 7, flags: 13,
+        opacity, roughness: 0.13, wet_coat_strength: 0.97, porosity: 0.02 })
+}
+
+priv fn food_material(color: u32, rough: f32) -> raohe.MaterialDef {
+    raohe.MaterialDef { base_color: rgb(color), tex_layer: 22, shader_mode: 3,
+        wet_coat_strength: 0.87, porosity: 0.26, roughness: rough, sss_tint: v(0.94, 0.34, 0.086) }
+}
+
+priv fn food(mut s: raohe.geometry.SceneBuilder, color: u32, rough: f32 = 0.29) -> u16 {
+    s.materials.add(food_material(color, rough))
+}
+
+// Smooth flesh, sauce and liquid. The crumb texture would make tea look hairy.
+priv fn glaze(mut s: raohe.geometry.SceneBuilder, color: u32, rough: f32 = 0.24) -> u16 {
+    s.materials.add(raohe.MaterialDef { tex_layer: 255, ..food_material(color, rough) })
+}
+
+// Assets are laid out from top left. Inset each crop for filtered sampling.
+priv fn crop(mut m: raohe.MaterialDef, page: u32, cell: u32) {
+    let n: u32 = if page == 0 { 4 } else { 3 }
+    let inset: f32 = if page == 0 { 0.012 } else { 0.022 }
+    let scale = (1.0 - inset * 2.0) / n.to_f32()
+    m.tex_source = 2
+    m.tex_layer = page
+    m.uv_scale = q(scale, scale)
+    m.uv_bias = q(((cell % n).to_f32() + inset) / n.to_f32(), ((n - 1 - cell / n).to_f32() + inset) / n.to_f32())
+}
+
+// `print` is a backlit menu photograph, whichever sheet it is cut from.
+priv fn photo(mut s: raohe.geometry.SceneBuilder, page: u32, cell: u32, print: bool = false) -> u16 {
+    let m = food_material(0xffffff, 0.28)
+    // Frying oil in these shots is far more orange than the crust it leaves.
+    let crust = (page == 1 && (cell == 6 || cell == 7)) || (page == 3 && cell == 6)
+    m.base_color = if page == 1 && cell == 7 { v(1.16, 1.22, 1.24) } else if crust { v(1.30, 1.62, 2.10) } else { v(1.22, 1.20, 1.16) }
+    if page == 0 || print {
+        m = raohe.MaterialDef { roughness: 0.51, emissive: v(0.34, 0.32, 0.29) }
+    } else if (page == 1 || page == 3) && cell <= 2 {
+        let steel = cell == 0 || (page == 1 && cell == 1)
+        m = raohe.MaterialDef { roughness: if cell == 2 && page == 1 { 0.58 } else { 0.29 },
+            shader_mode: if steel { 4 } else { 0 }, metallic: if steel { 0.87 } else { 0.04 },
+            porosity: if steel { 0.04 } else { 0.22 }, wet_coat_strength: 0.89 }
+    } else if page == 1 && (cell == 3 || cell == 5) {
+        m.roughness = 0.11
+        m.extra_param = 0.29
+        m.wet_coat_strength = 1.0
+    } else if page == 3 && cell == 5 {
+        m.flags = 1
+    } else if page == 2 && cell == 8 {
+        m.flags = 1
+        m.sss_tint = v(0.31, 0.56, 0.068)
+    }
+    crop(mut m, page, cell)
+    s.materials.add(m)
+}
+
+priv struct Kit {
+    ids: raohe.geometry.PrototypeIds
+    steel: u16, dark: u16, brass: u16, ink: u16, bamboo: u16, cane: u16, paper: u16
+    clay: u16, red: u16, blue: u16, teal: u16, gold: u16
+    silk: u16, bulb: u16, cool: u16, tube: u16, warm_tube: u16, glass: u16, cream: u16
+    coal: u16, ember: u16, flame: u16
+    clean: u16, pot: u16, cast: u16, broth: u16, beef: u16, oil: u16, fried: u16, bread: u16, squid: u16
+    greens: u16, china: u16, porcelain: u16, cobalt: u16, rice: u16, mince: u16, pickle: u16, tofu: u16, chili: u16, noodles: u16
+    white: u16, crust: u16, garlic: u16, onion: u16, dark_leaf: u16, orange: u16, sauce: u16
+    yolk: u16, tea: u16, milk: u16, pearl: u16, syrup: u16, berry: u16
+    egg: u16, noodle: u16
+}
+
+priv fn kit(mut s: raohe.geometry.SceneBuilder, ids: raohe.geometry.PrototypeIds) -> Kit {
+    let silk = s.materials.add(raohe.MaterialDef { tex_layer: 13, shader_mode: 1, flags: 1,
+        base_color: v(0.46, 0.018, 0.010), emissive: v(0.50, 0.0165, 0.0035), emissive_mirror_scale: 5.0, roughness: 0.54, porosity: 0.44,
+        wet_coat_strength: 0.55, extra_param: 12.0 })
+    Kit {
+        ids, steel: painted(mut s, 0xffffff, 7), dark: painted(mut s, 0x969b9c, 7),
+        brass: painted(mut s, 0xffecb7, 6), ink: painted(mut s, 0x24201f), bamboo: painted(mut s, 0xffecbc, 19),
+        cane: painted(mut s, 0xc48d54, 19), paper: painted(mut s, 0xfff6e0, 15), clay: painted(mut s, 0x86644a, 16),
+        red: painted(mut s, 0xa8140e, 14), blue: painted(mut s, 0x0d55a3, 14),
+        teal: painted(mut s, 0x1c7371, 14), gold: painted(mut s, 0xe8ad21, 14),
+        silk, bulb: glow(mut s, 0xffc88e, 16.0), cool: glow(mut s, 0xc8ddff, 16.0),
+        tube: glow(mut s, 0xcde4ff, 15.0), warm_tube: glow(mut s, 0xffe7c5, 15.0),
+        glass: pvc(mut s, 0xc9e1e4, 0.19), cream: fabric(mut s, 0xf7e8c9),
+        coal: glow(mut s, 0xeb3406, 2.3), ember: glow(mut s, 0xff8a0c, 3.5), flame: glow(mut s, 0x2477ff, 3.0),
+        clean: photo(mut s, 1, 0), pot: photo(mut s, 1, 1), cast: photo(mut s, 1, 2),
+        broth: photo(mut s, 1, 3), beef: photo(mut s, 1, 4), oil: photo(mut s, 1, 5),
+        fried: photo(mut s, 1, 6), bread: photo(mut s, 1, 7), squid: photo(mut s, 1, 8),
+        greens: photo(mut s, 2, 8), china: photo(mut s, 3, 2),
+        porcelain: s.materials.add(raohe.MaterialDef { tex_layer: 255, base_color: rgb(0xfdf8eb), roughness: 0.17, wet_coat_strength: 0.88 }),
+        cobalt: s.materials.add(raohe.MaterialDef { tex_layer: 255, base_color: rgb(0x123d73), roughness: 0.17, wet_coat_strength: 0.88 }),
+        rice: photo(mut s, 3, 3),
+        mince: photo(mut s, 3, 4), pickle: photo(mut s, 3, 5), tofu: photo(mut s, 3, 6),
+        chili: photo(mut s, 3, 7), noodles: photo(mut s, 3, 8),
+        white: food(mut s, 0xfff6e5, 0.17), crust: food(mut s, 0xf6b760),
+        garlic: food(mut s, 0xffe6a4), onion: glaze(mut s, 0x9ccb45), dark_leaf: glaze(mut s, 0x3f7d1c),
+        orange: glaze(mut s, 0xee6f12), sauce: glaze(mut s, 0xaa280c, 0.18), yolk: glaze(mut s, 0xf79a12, 0.16),
+        tea: glaze(mut s, 0x74290e, 0.14), milk: glaze(mut s, 0xe1a970, 0.17), pearl: glaze(mut s, 0x301717, 0.12),
+        syrup: glaze(mut s, 0xcf7a1c, 0.14), berry: glaze(mut s, 0xe61719, 0.106),
+        egg: glaze(mut s, 0xf4dfba, 0.22), noodle: glaze(mut s, 0xefcf8c, 0.2)
+    }
+}
+
+priv fn chassis(mut s: raohe.geometry.SceneBuilder, k: Kit, st: raohe.world.Stall, h: f32, apron: u16) {
+    let w = st.w
+    let front = st.d * 0.5
+    let mid = front - 0.378
+    let center = v(0.0, 0.488, mid)
+    slab(mut s, k.dark, center, w - 0.157, 0.635, 0.711, 0.017)
+    let body = bounds(s, center, v(w - 0.157, 0.635, 0.711))
+    s.occluders.push(body)
+    slab(mut s, k.clean, v(0.0, h - 0.044, mid), w - 0.075, 0.088, 0.764, 0.012)
+    slab(mut s, k.steel, v(0.0, h - 0.091, front - 0.021), w - 0.143, 0.024, 0.047, 0.006)
+    slab(mut s, k.steel, v(0.0, h - 0.121, front - 0.017), w - 0.143, 0.031, 0.034)
+    slab(mut s, apron, v(0.0, 0.465, front - 0.019), w - 0.188, 0.551, 0.024, 0.006)
+    slab(mut s, k.steel, v(0.0, 0.184, front - 0.003), w - 0.143, 0.04, 0.039)
+    let rear = -front + 0.164
+    if st.center {
+        slab(mut s, k.dark, v(0.0, 0.458, rear), w - 0.206, 0.638, 0.303, 0.009)
+        slab(mut s, k.clean, v(0.0, 0.817, rear), w - 0.118, 0.079, 0.358, 0.012)
+        slab(mut s, apron, v(0.0, 0.475, -front + 0.005), w - 0.224, 0.502, 0.034)
+        let back = bounds(s, v(0.0, 0.458, rear), v(w - 0.206, 0.638, 0.303))
+        s.occluders.push(back)
+        contact(mut s, 0.0, rear, w, 0.66, 0.61)
+    } else {
+        slab(mut s, k.dark, v(0.0, 0.786, -front + 0.211), w - 0.115, 0.081, 0.44, 0.009)
+        for i in 0..4 {
+            slab(mut s, k.dark, v((i.to_f32() - 1.5) * (w - 0.221) / 3.0, 0.384, -front + 0.04), 0.048, 0.768, 0.047)
+        }
+    }
+    contact(mut s, 0.0, mid, w + 0.28, 1.316, 0.69)
+    s.key.lod_tier = 1
+    for i in 0..9 {
+        fleck(mut s, k.ids, k.dark, v((i.to_f32() - 4.0) * w * 0.109, h - 0.089, front + 0.004), v(0.006, 0.006, 0.003))
+    }
+    for side in SIDES {
+        let x = side * (w * 0.5 - 0.139)
+        slab(mut s, k.steel, v(x, 0.461, front - 0.004), 0.07, 0.536, 0.036)
+        for dir in SIDES { caster(mut s, k, x, mid + 0.282 * dir) }
+        if st.center {
+            caster(mut s, k, x, rear)
+            slab(mut s, apron, v(side * (w * 0.5 - 0.047), 0.466, -0.268), 0.044, 0.462, 0.827)
+        }
+        let edge = side * (w * 0.5 - 0.072)
+        slab(mut s, k.steel, v(edge, 0.456, mid), 0.033, 0.512, 0.647)
+        for j in 0..8 {
+            let y = 0.316 + j.to_f32() * 0.034
+            slab(mut s, k.ink, v(edge + side * 0.018, y, mid), 0.018, 0.014, 0.322)
+            slab(mut s, k.dark, v(edge + side * 0.026, y + 0.007, mid), 0.022, 0.005, 0.328)
+            if st.index % 3 != 0 {
+                slab(mut s, k.dark, v(side * (w * 0.5 - 0.339), y, front + 0.004), 0.264, 0.013, 0.021)
+            }
+        }
+        bend(mut s, k.steel, [v(edge, 0.734, mid - 0.21), v(edge + side * 0.072, 0.734, mid - 0.21),
+            v(edge + side * 0.072, 0.734, mid + 0.21), v(edge, 0.734, mid + 0.21)], 0.014, 7)
+        // Drawer pulls and seams on the cook's side.
+        let dx = side * w * 0.234
+        for j in 0..2 {
+            let y = 0.34 + j.to_f32() * 0.265
+            slab(mut s, k.steel, v(dx, y, mid - 0.36), w * 0.457, 0.258, 0.011)
+            slab(mut s, k.ink, v(dx, y + 0.054, mid - 0.373), 0.223, 0.035, 0.021)
+        }
+    }
+}
+
+priv fn caster(mut s: raohe.geometry.SceneBuilder, k: Kit, x: f32, z: f32) {
+    pose(mut s, v(x, 0.082, z), 0.0, 0.0, PI * 0.5)
+    post(mut s, k.ink, v(0.0, 0.0, 0.0), 0.082, 0.06, 16)
+    post(mut s, k.steel, v(0.0, 0.0, 0.0), 0.052, 0.066)
+    s.pop_mat()
+    slab(mut s, k.steel, v(x, 0.142, z), 0.091, 0.116, 0.054)
+    contact(mut s, x, z, 0.174, 0.28, 0.84)
+}
+
+priv fn casework(mut s: raohe.geometry.SceneBuilder, k: Kit, st: raohe.world.Stall, h: f32, height: f32) {
+    let x = -st.w * 0.5 + 0.575
+    let z = st.d * 0.5 - 0.375
+    let lid = h + height
+    let y = h + height * 0.5
+    s.key.lod_tier = 1
+    for a in SIDES {
+        for b in SIDES { slab(mut s, k.steel, v(x + a * 0.414, y, z + b * 0.298), 0.029, height, 0.027) }
+        slab(mut s, k.steel, v(x, lid - 0.034, z + 0.305 * a), 0.882, 0.048, 0.029)
+    }
+    slab(mut s, k.clean, v(x, lid, z), 0.894, 0.031, 0.658, 0.007)
+    slab(mut s, k.dark, v(x, h + 0.022, z + 0.304), 0.848, 0.045, 0.035)
+    let old = s.key
+    transparent(mut s, true)
+    for a in SIDES {
+        pose(mut s, v(x + a * 0.414, y, z), a * PI * 0.5)
+        face(mut s, k.glass, v(0.0, 0.0, 0.0), 0.591, height)
+        s.pop_mat()
+    }
+    face(mut s, k.glass, v(x, y, z + 0.297), 0.828, height - 0.033)
+    s.key = old
+    let cold = st.menu == 5 || st.menu == 6 || st.menu == 7 || st.menu == 12
+    slab(mut s, if cold { k.tube } else { k.warm_tube }, v(x, lid - 0.039, z + 0.264), 0.788, 0.016, 0.024)
+    lamp(mut s, v(x, lid - 0.09, z + 0.139), if cold { 0xeaeeff } else { 0xffc575 }, 0.84, 1.51)
+    s.key.lod_tier = 2
+    if st.index % 3 == 1 {
+        for a in SIDES {
+            for j in 0..6 {
+                let y0 = lid + 0.042 + j.to_f32() * 0.021
+                slab(mut s, k.paper, v(x + a * 0.149, y0, z), 0.243, 0.049, 0.149)
+                slab(mut s, k.white, v(x + a * 0.149, y0 + 0.022, z), 0.251, 0.008, 0.156)
+            }
+        }
+    } else if st.index % 3 == 0 {
+        for j in 0..3 {
+            let dx = x + (j.to_f32() - 1.0) * 0.193
+            post(mut s, k.steel, v(dx, lid + 0.105, z), 0.078, 0.185)
+            post(mut s, k.dark, v(dx, lid + 0.208, z), 0.079, 0.021)
+            post(mut s, k.ink, v(dx, lid + 0.226, z), 0.017, 0.016)
+        }
+    }
+}
+
+priv fn bottle(mut s: raohe.geometry.SceneBuilder, k: Kit, p: raohe.core.Vec3, sauce: u16, cap: u16, scale: f32 = 1.0) {
+    s.push_trs(p, v(0.0, 0.0, 0.0), v(scale, scale, scale))
+    prop(mut s, k.ids.bottle, sauce, v(0.0, 0.102, 0.0), v(0.249, 0.204, 0.249))
+    post(mut s, k.paper, v(0.0, 0.084, 0.0), 0.038, 0.061, 18)
+    post(mut s, cap, v(0.0, 0.084, 0.0), 0.0385, 0.034, 18)
+    vessel(mut s, cap, v(0.0, 0.0, 0.0), [q(0.019, 0.18), q(0.019, 0.209), q(0.012, 0.215), q(0.004, 0.252), q(0.0, 0.252)], 12)
+    s.pop_mat()
+}
+
+priv fn sticks(mut s: raohe.geometry.SceneBuilder, k: Kit, p: raohe.core.Vec3, straws: bool, count: u64, mut r: raohe.core.Rng) {
+    let holder = if straws { k.teal } else { k.steel }
+    vessel(mut s, holder, p, [q(0.048, 0.0), q(0.053, 0.133), q(0.056, 0.136), q(0.056, 0.14),
+        q(0.046, 0.14), q(0.044, 0.024)], 18)
+    post(mut s, k.ink, p.add(v(0.0, 0.127, 0.0)), 0.046, 0.004)
+    for i in 0..count {
+        let a = i.to_f32() * 2.4
+        let d = 0.039 * (i.to_f32() / count.to_f32()).sqrt()
+        let dx = a.sin() * d
+        let dz = a.cos() * d
+        let m = if straws { [k.red, k.gold, k.white][i % 3] } else if i % 3 == 0 { k.cane } else { k.bamboo }
+        rod(mut s, m, p.add(v(dx, 0.119, dz)), p.add(v(dx * 1.37, r.range(0.23, 0.28), dz * 1.37)),
+            if straws { 0.0046 } else { 0.0032 })
+    }
+}
+
+priv fn steamer(mut s: raohe.geometry.SceneBuilder, k: Kit, p: raohe.core.Vec3, count: u64) {
+    pose(mut s, p)
+    let h = count.to_f32() * 0.091
+    for j in 0..count {
+        let y = 0.045 + j.to_f32() * 0.091
+        post(mut s, k.bamboo, v(0.0, y, 0.0), 0.161, 0.089, 24)
+        for a in SIDES { hoop(mut s, k.cane, v(0.0, y + a * 0.033, 0.0), 0.161, 0.005, 24) }
+    }
+    post(mut s, k.bamboo, v(0.0, h + 0.014, 0.0), 0.165, 0.027, 24)
+    for i in 0..13 {
+        let z = (i.to_f32() - 6.0) * 0.023
+        slab(mut s, k.cane, v(0.0, h + 0.029, z), (0.0256 - z * z).sqrt() * 1.91, 0.003, 0.008)
+    }
+    bend(mut s, k.cane, [v(-0.046, h + 0.029, 0.0), v(0.0, h + 0.059, 0.0), v(0.046, h + 0.029, 0.0)], 0.01)
+    s.pop_mat()
+}
+
+priv fn lpg(mut s: raohe.geometry.SceneBuilder, k: Kit, x: f32, side: f32, front: f32) {
+    let z: f32 = -0.112
+    let p = v(x, 0.0, z)
+    let tank = if side > 0.0 { k.teal } else { k.dark }
+    vessel(mut s, tank, p, [q(0.11, 0.05), q(0.156, 0.09), q(0.156, 0.539), q(0.148, 0.579),
+        q(0.123, 0.612), q(0.067, 0.64), q(0.038, 0.642)], 20)
+    post(mut s, k.dark, v(x, 0.046, z), 0.146, 0.088)
+    post(mut s, k.brass, v(x, 0.653, z), 0.043, 0.078)
+    hoop(mut s, tank, v(x, 0.708, z), 0.098, 0.012)
+    post(mut s, k.red, v(x, 0.711, z), 0.034, 0.027)
+    for i in 0..3 {
+        let a = TAU * i.to_f32() / 3.0
+        rod(mut s, tank, v(x + 0.109 * a.cos(), 0.605, z + 0.109 * a.sin()),
+            v(x + 0.098 * a.cos(), 0.708, z + 0.098 * a.sin()), 0.012)
+    }
+    bend(mut s, k.ink, [v(x, 0.661, z), v(x - side * 0.16, 0.701, z - 0.04),
+        v(x - side * 0.24, 0.106, z), v(x - side * 0.32, 0.231, front - 0.703)], 0.012, 6, 5)
+    contact(mut s, x, z, 0.53, 0.51, 0.47)
+}
+
+priv fn hanging_tools(mut s: raohe.geometry.SceneBuilder, k: Kit, st: raohe.world.Stall) {
+    let x = st.w * 0.5 - 0.525
+    let z = st.d * 0.5 - 0.663
+    let y: f32 = 1.989
+    rod(mut s, k.dark, v(x - 0.367, y, z), v(x + 0.382, y, z), 0.012)
+    for a in SIDES { rod(mut s, k.ink, v(x + a * 0.303, y, z), v(x + a * 0.303, 2.321, z + 0.064), 0.007) }
+    for i in 0..4 {
+        let dx = x - 0.24 + 0.155 * i.to_f32()
+        pose(mut s, v(dx, y, z), 0.0, PI * 0.5)
+        hoop(mut s, k.steel, v(0.0, 0.0, 0.02), 0.026, 0.003, 10)
+        if i == 0 {
+            hoop(mut s, k.steel, v(0.0, 0.0, 0.359), 0.061, 0.006, 16)
+            for j in 0..7 {
+                let u = -0.042 + j.to_f32() * 0.014
+                rod(mut s, k.dark, v(u, 0.0, 0.403), v(u, 0.0, 0.314), 0.002)
+            }
+        } else if i == 1 {
+            slab(mut s, k.steel, v(0.0, 0.0, 0.347), 0.079, 0.005, 0.084)
+        } else {
+            vessel(mut s, k.steel, v(0.0, 0.0, 0.352),
+                [q(0.0, -0.029), q(0.035, -0.022), q(0.052, 0.0), q(0.049, 0.001), q(0.029, -0.019), q(0.0, -0.025)], 14)
+        }
+        s.pop_mat()
+        rod(mut s, if i % 2 == 0 { k.ink } else { k.bamboo }, v(dx, y - 0.041, z), v(dx, y - 0.201, z), 0.011)
+        rod(mut s, k.steel, v(dx, y - 0.18, z), v(dx, y - 0.315, z), 0.006)
+    }
+}
+
+// One rigid rotor per instance. The three blades share a pivot and a
+// conservative swept bound, so changing the angle needs no culling rebuild.
+priv const ROTOR: str = "stalls.exhaust_rotor"
+
+pub struct AnimPart {
+    pub prototype: u32
+    pub instance: u64
+    pub pivot: raohe.core.Mat4
+    pub radians_per_second: f32 = 35.0
+}
+
+priv fn rotor_id(mut s: raohe.geometry.SceneBuilder) -> u32 {
+    if s.find_prototype(ROTOR) is .Some(id) { return id }
+    let model = raohe.geometry.SceneBuilder.new()
+    model.key.zone_z_bucket = 0
+    for j in 0..3 {
+        pose(mut model, v(0.0, 0.0, 0.0), 0.0, 0.0, TAU * j.to_f32() / 3.0)
+        pose(mut model, v(0.073, 0.0, 0.0), 0.0, 0.27)
+        slab(mut model, 0, v(0.0, 0.0, 0.0), 0.113, 0.064, 0.01, 0.004)
+        model.pop_mat()
+        model.pop_mat()
+    }
+    let mesh = model.chunks.pop() ?? raohe.geometry.MeshChunk.new(model.key)
+    mesh.key.lod_tier = 2
+    mesh.bounds = raohe.core.Aabb { min: v(-0.135, -0.135, -0.015), max: v(0.135, 0.135, 0.015) }
+    s.register_prototype(ROTOR.clone(), move mesh)
+}
+
+/// Read once at scene creation. Wave 1 stores the pivot matrices in the
+/// rotor instance stream, so the regular build entrypoint retains them too.
+pub fn fan_parts(scene: raohe.geometry.SceneBuilder) -> Vec<AnimPart> {
+    let parts: Vec<AnimPart> = []
+    let .Some(id) = scene.find_prototype(ROTOR) else { return parts }
+    let stream = scene.prototypes[id.to_u64()].instances.view_of()
+    for i in 0..stream.len() / raohe.core.INSTANCE_BYTES {
+        let pivot = raohe.core.identity()
+        for row in 0..3 {
+            for col in 0..4 {
+                let at = i * raohe.core.INSTANCE_BYTES + (row * 4 + col) * 4
+                pivot.m[col * 4 + row] = std.f32.from_bits(std.bytes.load_u32_le(stream, at))
+            }
+        }
+        parts.push(AnimPart { prototype: id, instance: i, pivot })
+    }
+    parts
+}
+
+/// Update the three affine rows only. Material metadata follows at byte 48.
+pub fn animate_fans(mut scene: raohe.geometry.SceneBuilder, parts: [AnimPart], seconds: f32) {
+    for part in parts {
+        let m = raohe.core.mul(part.pivot, raohe.core.rotate_z(seconds * part.radians_per_second))
+        for row in 0..3 {
+            for col in 0..3 {
+                let at = part.instance * raohe.core.INSTANCE_BYTES + (row * 4 + col) * 4
+                scene.prototypes[part.prototype.to_u64()].instances.put_u32_le(at, m.m[col * 4 + row].to_bits())
+            }
+        }
+    }
+}
+
+priv fn exhaust(mut s: raohe.geometry.SceneBuilder, k: Kit, st: raohe.world.Stall) {
+    if st.menu != 5 && st.menu != 6 && st.menu != 7 && st.menu != 12 {
+        let z = st.d * 0.5 - 0.635
+        slab(mut s, k.dark, v(0.0, 1.967, z), 1.09, 0.047, 0.395, 0.009)
+        slab(mut s, k.steel, v(0.0, 2.023, z), 0.89, 0.083, 0.32, 0.02)
+        post(mut s, k.dark, v(0.0, 2.232, z), 0.123, 0.356, 18)
+        for i in 0..13 {
+            slab(mut s, k.ink, v((i.to_f32() - 6.0) * 0.072, 1.943, z), 0.047, 0.005, 0.302)
+        }
+    }
+    if st.index % 3 == 0 { return }
+    let x = -st.w * 0.5 + 0.247
+    let y: f32 = 1.794
+    let z: f32 = -0.242
+    slab(mut s, k.dark, v(x, y - 0.206, z), 0.224, 0.048, 0.183)
+    rod(mut s, k.steel, v(x, y - 0.206, z), v(x - 0.162, y - 0.206, st.d * 0.5 - 0.118), 0.014)
+    rod(mut s, k.teal, v(x, y - 0.193, z), v(x, y, z - 0.043), 0.021)
+    let rotor = rotor_id(mut s)
+    prop(mut s, rotor, k.teal, v(x, y, z + 0.038), v(1.0, 1.0, 1.0), 0.0, st.index.to_f32() * 1.31)
+    pose(mut s, v(x, y, z), 0.0, PI * 0.5)
+    post(mut s, k.teal, v(0.0, -0.046, 0.0), 0.061, 0.126)
+    for j in 1..5 { hoop(mut s, k.dark, v(0.0, 0.071, 0.0), j.to_f32() * 0.037, 0.0036, 16) }
+    hoop(mut s, k.teal, v(0.0, -0.027, 0.0), 0.149, 0.009)
+    for i in 0..12 {
+        let a = TAU * i.to_f32() / 12.0
+        let p = v(a.cos() * 0.149, 0.07, a.sin() * 0.149)
+        rod(mut s, k.dark, v(0.0, 0.077, 0.0), p, 0.003)
+        rod(mut s, k.dark, p, p.sub(v(0.0, 0.097, 0.0)), 0.003)
+    }
+    post(mut s, k.ink, v(0.0, 0.079, 0.0), 0.035, 0.019)
+    s.pop_mat()
+}

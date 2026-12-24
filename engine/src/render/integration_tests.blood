@@ -1,0 +1,135 @@
+namespace raohe
+
+test "atlas packing keeps sign jobs, padded rectangles and material UVs in sync at both sizes" {
+    for small in [false, true] {
+        let s = raohe.geometry.SceneBuilder.new()
+        let width: u32 = if small { 2048 } else { 4096 }
+        for i in 0..172 {
+            let id = i.to_u32()
+            s.sign_jobs.push(raohe.geometry.SignJob {
+                id, width: 144 + (id % 7) * 80, height: 100 + (id % 5) * 54, background: 0
+            })
+            let _ = s.materials.add(MaterialDef { tex_source: 1, tex_layer: id })
+        }
+        let _ = s.materials.add(MaterialDef { tex_source: 2, tex_layer: 3 })
+        let out = Vec.filled<u32>(16384, 0)
+        let w = CommandWriter.new(1, 0, 256)
+        materials(mut w, mut out, mut s, small)
+        assert w.finish(mut out, STATUS_OK) == STATUS_OK
+        for i in 0..172 {
+            let k = HEADER_WORDS + (i + 1) * COMMAND_WORDS
+            assert out[k] == CMD_RASTER_SIGN && out[k + 7] == i
+            let x = out[k + 3]
+            let y = out[k + 4]
+            let dx = out[k + 5]
+            let dy = out[k + 6]
+            assert x >= 2 && x + dx + 2 <= width && y >= 2 && y + dy + 2 <= width / 2
+            for j in 0..i {
+                let p = HEADER_WORDS + (j + 1) * COMMAND_WORDS
+                assert x + dx + 4 <= out[p + 3] || out[p + 3] + out[p + 5] + 4 <= x
+                    || y + dy + 4 <= out[p + 4] || out[p + 4] + out[p + 6] + 4 <= y
+            }
+            let m = s.materials.rows[i]
+            assert m.tex_layer == 0 && m.uv_bias.x * width.to_f32() == x.to_f32() + 0.5
+            assert (1.0 - m.uv_bias.y) * (width / 2).to_f32() == (y + dy).to_f32() - 0.5
+            assert m.uv_scale.x * width.to_f32() == (dx - 1).to_f32()
+            assert m.uv_scale.y * (width / 2).to_f32() == (dy - 1).to_f32()
+        }
+        assert s.materials.rows[172].tex_layer == 3
+    }
+}
+
+test "render ticks reuse scratch, filter six startup faces, and keep precipitation out of history" {
+    let s = EngineState.new(0, 71461)
+    let pos = raohe.core.v3(0.0, 1.0, 9.0)
+    raohe.geometry.add_box(mut s.scene, pos, raohe.core.v3(1.0, 1.0, 1.0), 0)
+    s.scene.add_instance(s.ids.box_id, raohe.core.translate(pos), 0, 1.0, 1.0, 0)
+    s.scene.add_lamp(raohe.geometry.Lamp { x: 0.0, y: 3.0, z: 6.0, color: 0xffffff, power: 1.0, fixture: true })
+    s.shadows = raohe.lighting.ShadowAtlas.new(false, s.scene.lamps, s.scene.fixtures)
+    s.batches = raohe.geometry.compile_batches(mut s.scene)
+    s.ranges = Vec.with_capacity(s.batches.len())
+    s.visible = Vec.filled(s.scene.prototypes.len() * 2, InstanceCount {})
+    s.stage = 37
+    s.ready = true
+    let h = std.hot.box_new<EngineState>(move s)
+    let input = [0u32; 22]
+    input[9] = 801
+    input[10] = 601
+    input[11] = 1.0f32.to_bits()
+    let out = Vec.filled<u32>(5 * 1024 * 1024, 0)
+    assert rm_tick(h, 0.0, input, mut out) == STATUS_OK
+    let filters: u32 = 0
+    let faces = [0u32; 8]
+    let tiles: u32 = 0
+    for i in 0..out[7].to_u64() {
+        let k = HEADER_WORDS + i * COMMAND_WORDS
+        if out[k] == CMD_DRAW_ARRAYS && out[k + 2] == raohe.shaders.PROG_PREFILTER { filters += 1 }
+        if out[k] == CMD_CREATE_FBO && out[k + 1] == FILTER_FBO {
+            let first = out[k + 4]
+            assert (first == 0 || first == 3) && out[k + 6] == 3
+            faces[out[k + 5].to_u64()] |= 7u32 << first
+        }
+        if out[k] == CMD_BEGIN_PASS && out[k + 7] == 1 { tiles += 1 }
+    }
+    // Two draws of three faces per mip, filtered once and then copied to the visible cube.
+    assert filters == 2 * 2 * 8 && tiles == 1
+    for mask in faces { assert mask == 0x3f }
+    assert out[out[10].to_u64() / 4 + 11] == 0
+    assert rm_tick(h, 16.7, input, mut out) == STATUS_OK
+    assert out[out[10].to_u64() / 4 + 11] == 1 && out[13] == 16
+    let order = [raohe.shaders.PROG_PREPASS_INSTANCED, raohe.shaders.PROG_HALFZ,
+        raohe.shaders.PROG_GTAO, raohe.shaders.PROG_GTAO_BLUR, raohe.shaders.PROG_SURFACE_INSTANCED,
+        raohe.shaders.PROG_PAVEMENT, raohe.shaders.PROG_AIR, raohe.shaders.PROG_AIR_APPLY,
+        raohe.shaders.PROG_TAA, raohe.shaders.PROG_RAIN, raohe.shaders.PROG_SPLASH,
+        raohe.shaders.PROG_BLOOM_DOWN_FIRST, raohe.shaders.PROG_BLOOM_UP,
+        raohe.shaders.PROG_EXPOSURE_METER, raohe.shaders.PROG_EXPOSURE_ADAPT, raohe.shaders.PROG_COMPOSITE]
+    let next: u64 = 0
+    let blits: u32 = 0
+    for i in 0..out[7].to_u64() {
+        let k = HEADER_WORDS + i * COMMAND_WORDS
+        if out[k] == CMD_BLIT { blits += 1 }
+        if out[k] < CMD_DRAW_INDEXED || out[k] > CMD_DRAW_ARRAYS { continue }
+        let program = out[k + 2]
+        assert program != raohe.shaders.PROG_PREFILTER
+        if program == raohe.shaders.PROG_RAIN { assert blits == 2 }
+        if next < order.len() && program == order[next] { next += 1 }
+    }
+    assert next == order.len() && blits == 2
+    assert rm_close(h)
+}
+
+test "stream culling skips whole clusters, packs the near prefix and keeps mirrored offsets" {
+    let s = EngineState.new(0, 71461)
+    let id = s.ids.box_id
+    let k = 2 * id.to_u64()
+    for i in 0..raohe.geometry.CLUSTER_ROWS {
+        s.scene.add_instance(id, raohe.core.translate(raohe.core.v3(0.0, 0.0, -50.0)), 0, 1.0, 1.0, 0)
+    }
+    for z in [-7.0f32, 2.0, -2.0, -20.0] {
+        s.scene.add_instance(id, raohe.core.translate(raohe.core.v3(0.0, 0.0, z)), 0, 1.0, 1.0, 0)
+    }
+    let reflected = raohe.core.from_trs(raohe.core.v3(0.0, 0.0, -3.0), raohe.core.Vec3 {}, raohe.core.v3(-1.0, 1.0, 1.0))
+    s.scene.add_instance(id, reflected, 0, 1.0, 1.0, 0)
+    assert s.scene.prototypes[id.to_u64()].clusters.len() == 2
+    assert s.scene.prototypes[id.to_u64()].mirrored_clusters.len() == 1
+    s.visible = Vec.filled(s.scene.prototypes.len() * 2, InstanceCount {})
+    let out = Vec.filled<u32>(1024, 0)
+    let w = CommandWriter.new(1, 0, 8)
+    let vp = raohe.core.perspective(std.f32.HALF_PI, 1.6, 0.07, 96.0)
+    let eye = raohe.core.Vec3 {}
+    let _ = prepare(mut s, mut w, mut out, vp, eye, raohe.geometry.PASS_MAIN)
+    assert s.visible[k].total == 2 && s.visible[k].depth == 1
+    assert s.visible[k + 1].total == 1 && s.visible[k + 1].depth == 1
+    for mask in [raohe.geometry.PASS_MIRROR, raohe.geometry.PASS_SHADOW, raohe.geometry.PASS_PROBE] {
+        let _ = prepare(mut s, mut w, mut out, vp, eye, mask)
+        assert s.visible[k].total == 0 && s.visible[k + 1].total == 0
+    }
+    assert w.finish(mut out, STATUS_OK) == STATUS_OK && out[7] == 2
+    let first = HEADER_WORDS
+    let second = first + COMMAND_WORDS
+    assert out[first] == CMD_UPLOAD_BUFFER && out[first + 3] == 128 && out[first + 4] == 0
+    assert out[second] == CMD_UPLOAD_BUFFER && out[second + 4] == (raohe.geometry.CLUSTER_ROWS + 4) * 64
+    let at = out[first + 2].to_u64() / 4
+    assert std.f32.from_bits(out[at + 11]) == -2.0 && std.f32.from_bits(out[at + 27]) == -7.0
+    assert std.f32.from_bits(out[out[second + 2].to_u64() / 4 + 11]) == -3.0
+}

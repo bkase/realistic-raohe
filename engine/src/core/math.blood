@@ -1,0 +1,73 @@
+namespace raohe.core
+
+pub const PI: f32 = std.f32.PI
+pub const TAU: f32 = std.f32.TAU
+
+@repr(C) @derive(Copy)
+pub struct Vec2 {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+@repr(C) @derive(Copy)
+pub struct Vec3 {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub z: f32 = 0.0
+}
+
+@repr(C) @derive(Copy)
+pub struct Vec4 {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub z: f32 = 0.0
+    pub w: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct Aabb {
+    pub min: Vec3
+    pub max: Vec3
+}
+
+pub fn v2(x: f32, y: f32) -> Vec2 { Vec2 { x, y } }
+pub fn v3(x: f32, y: f32, z: f32) -> Vec3 { Vec3 { x, y, z } }
+pub fn v4(x: f32, y: f32, z: f32, w: f32) -> Vec4 { Vec4 { x, y, z, w } }
+
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 { v3(a.x + b.x, a.y + b.y, a.z + b.z) }
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 { v3(a.x - b.x, a.y - b.y, a.z - b.z) }
+pub fn Vec3.scaled(a: Vec3, k: f32) -> Vec3 { v3(a.x * k, a.y * k, a.z * k) }
+pub fn dot(a: Vec3, b: Vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn cross(a: Vec3, b: Vec3) -> Vec3 {
+    v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+pub fn len(a: Vec3) -> f32 { dot(a, a).sqrt() }
+pub fn normalize(a: Vec3) -> Vec3 {
+    let n = len(a)
+    if n > 0.0 { a.scaled(1.0 / n) } else { Vec3 {} }
+}
+
+pub fn Aabb.empty() -> Aabb {
+    let m = std.f32.MAX
+    Aabb { min: v3(m, m, m), max: v3(-m, -m, -m) }
+}
+
+pub fn Aabb.include(mut b: Aabb, p: Vec3) {
+    b.min = v3(b.min.x.min(p.x), b.min.y.min(p.y), b.min.z.min(p.z))
+    b.max = v3(b.max.x.max(p.x), b.max.y.max(p.y), b.max.z.max(p.z))
+}
+
+pub fn lerp(a: f32, b: f32, t: f32) -> f32 { std.f32.lerp(a, b, t) }
+pub fn clamp(x: f32, lo: f32, hi: f32) -> f32 { std.f32.clamp(x, lo, hi) }
+pub fn smoothstep(lo: f32, hi: f32, x: f32) -> f32 { std.f32.smoothstep(lo, hi, x) }
+pub fn deg_to_rad(deg: f32) -> f32 { deg * (PI / 180.0) }
+
+pub fn srgb_to_linear(x: f32) -> f32 {
+    if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).pow(2.4) }
+}
+
+pub fn hex_to_linear_rgb(rgb: u32) -> Vec3 {
+    v3(srgb_to_linear(((rgb >> 16) & 255).to_f32() / 255.0),
+       srgb_to_linear(((rgb >> 8) & 255).to_f32() / 255.0),
+       srgb_to_linear((rgb & 255).to_f32() / 255.0))
+}

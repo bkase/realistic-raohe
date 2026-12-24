@@ -1,0 +1,133 @@
+namespace raohe.lighting
+
+/// X is contiguous, followed by Y, then Z. Smaller test grids may override
+/// both the dimensions and the world bounds to keep the same cell size.
+@derive(Copy)
+pub struct Grid {
+    pub width: u64
+    pub height: u64
+    pub depth: u64
+    pub origin: raohe.core.Vec3 = raohe.core.Vec3 { x: -18.8, y: -0.4, z: -75.2 }
+    pub extent: raohe.core.Vec3 = raohe.core.Vec3 { x: 37.6, y: 17.6, z: 97.6 }
+}
+
+pub fn Grid.desktop() -> Grid { Grid { width: 94, height: 44, depth: 244 } }
+pub fn Grid.mobile() -> Grid { Grid { width: 70, height: 33, depth: 183 } }
+pub fn Grid.cells(g: Grid) -> u64 { g.width * g.height * g.depth }
+pub fn Grid.index(g: Grid, x: u64, y: u64, z: u64) -> u64 { (z * g.height + y) * g.width + x }
+
+pub fn Grid.spacing(g: Grid) -> raohe.core.Vec3 {
+    raohe.core.v3(g.extent.x / g.width.to_f32(), g.extent.y / g.height.to_f32(), g.extent.z / g.depth.to_f32())
+}
+
+/// Scalar diffuse reflectance. Wave 1 AABBs have no material binding.
+pub struct Voxels {
+    pub grid: Grid
+    pub opacity: Vec<u8>
+    pub albedo: Vec<f32>
+    pub sky: Vec<u8>
+}
+
+// Conservative half-open overlap. A sheet exactly on a voxel boundary
+// still occupies one cell, without growing a one-cell wall to two cells.
+priv fn box_range(lo: f32, hi: f32, start: f32, step: f32, n: u64) -> (u64, u64) {
+    let a = (lo - start) / step
+    let b = (hi - start) / step
+    if b < 0.0 || a >= n.to_f32() || hi < lo { return (0, 0) }
+    let (first, end) = interval(a, b, n)
+    (first, std.num.max(first + 1, end))
+}
+
+priv fn add_box_voxels(mut field: Voxels, bounds: raohe.core.Aabb, diffuse: f32) {
+    let g = field.grid
+    let d = g.spacing()
+    let (x0, x1) = box_range(bounds.min.x, bounds.max.x, g.origin.x, d.x, g.width)
+    let (y0, y1) = box_range(bounds.min.y, bounds.max.y, g.origin.y, d.y, g.height)
+    let (z0, z1) = box_range(bounds.min.z, bounds.max.z, g.origin.z, d.z, g.depth)
+    for z in z0..z1 {
+        for y in y0..y1 {
+            let row = g.index(0, y, z)
+            for x in x0..x1 {
+                field.opacity[row + x] = 255
+                field.albedo[row + x] = diffuse
+            }
+        }
+    }
+}
+
+priv fn add_canopy(mut field: Voxels, r: raohe.geometry.Roof) {
+    let g = field.grid
+    let d = g.spacing()
+    let (x0, x1) = box_range(r.x - 0.5 * r.w, r.x + 0.5 * r.w, g.origin.x, d.x, g.width)
+    let (z0, z1) = box_range(r.z - 0.5 * r.d, r.z + 0.5 * r.d, g.origin.z, d.z, g.depth)
+    for z in z0..z1 {
+        let wz = g.origin.z + d.z * (z.to_f32() + 0.5)
+        for x in x0..x1 {
+            let wx = g.origin.x + d.x * (x.to_f32() + 0.5)
+            let h = canopy_height(r, wx, wz)
+            let y = (h - g.origin.y) / d.y
+            if h <= 0.0 || y < 0.0 || y >= g.height.to_f32() { continue }
+            let i = g.index(x, y.to_u64(), z)
+            let strength: u8 = if r.parasol { 210 } else { 240 }
+            if field.opacity[i] >= strength { continue }
+            field.opacity[i] = strength
+            field.albedo[i] = 0.46
+        }
+    }
+}
+
+// Follow five sky rays from the top of the grid. The four diagonal rays
+// advance one column per layer. Exiting the volume sees the unobstructed sky.
+priv fn trace_sky(g: Grid, opacity: [u8]) -> Vec<u8> {
+    let sky = Vec.zeroed_u8(4 * g.cells())
+    let above = Vec.filled<[f32; 5]>(g.width * g.depth, [1.0; 5])
+    let row = Vec.filled<[f32; 5]>(g.width * g.depth, [1.0; 5])
+    let step = g.spacing()
+    let sx = raohe.core.normalize(raohe.core.v3(step.x, step.y, 0.0))
+    let sz = raohe.core.normalize(raohe.core.v3(0.0, step.y, step.z))
+    for level in 0..g.height {
+        let y = g.height - level - 1
+        for z in 0..g.depth {
+            for x in 0..g.width {
+                let i = g.index(x, y, z)
+                let k = z * g.width + x
+                let up = above[k][0]
+                let west: f32 = if x > 0 { above[k - 1][1] } else { 1.0 }
+                let east: f32 = if x + 1 < g.width { above[k + 1][2] } else { 1.0 }
+                let north: f32 = if z > 0 { above[k - g.width][3] } else { 1.0 }
+                let south: f32 = if z + 1 < g.depth { above[k + g.width][4] } else { 1.0 }
+                let dir = raohe.core.normalize(raohe.core.v3(
+                    (east - west) * sx.x, up + (west + east) * sx.y + (north + south) * sz.y + 0.0001,
+                    (south - north) * sz.z))
+                sky[i * 4] = raohe.core.pack_u8_norm(0.5 + 0.5 * dir.x)
+                sky[i * 4 + 1] = raohe.core.pack_u8_norm(0.5 + 0.5 * dir.y)
+                sky[i * 4 + 2] = raohe.core.pack_u8_norm(0.5 + 0.5 * dir.z)
+                sky[i * 4 + 3] = raohe.core.pack_u8_norm(0.5 * up + 0.125 * (west + east + north + south))
+                let t = 1.0 - opacity[i].to_f32() / 255.0
+                row[k] = [up * t, west * t, east * t, north * t, south * t]
+            }
+        }
+        std.mem.swap(mut above, mut row)
+    }
+    sky
+}
+
+pub fn voxelize(grid: Grid, occluders: [raohe.core.Aabb], roofs: [raohe.geometry.Roof]) -> Voxels {
+    assert grid.width > 0 && grid.height > 0 && grid.depth > 0
+    assert grid.extent.x > 0.0 && grid.extent.y > 0.0 && grid.extent.z > 0.0
+    let field = Voxels {
+        grid, opacity: Vec.zeroed_u8(grid.cells()), albedo: Vec.filled(grid.cells(), 0.0), sky: []
+    }
+    // The pavement is an absorber and a dim secondary emitter.
+    if grid.origin.y < 0.0 && grid.origin.y + grid.extent.y >= 0.0 {
+        let road = raohe.core.Aabb {
+            min: raohe.core.v3(grid.origin.x, -0.2, grid.origin.z),
+            max: raohe.core.v3(grid.origin.x + grid.extent.x, -0.01, grid.origin.z + grid.extent.z)
+        }
+        add_box_voxels(mut field, road, 0.17)
+    }
+    for box in occluders { add_box_voxels(mut field, box, 0.38) }
+    for roof in roofs { add_canopy(mut field, roof) }
+    field.sky = trace_sky(grid, field.opacity)
+    field
+}

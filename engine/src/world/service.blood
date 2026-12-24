@@ -1,0 +1,560 @@
+// The working side of the street: condensers, alley doors, meters, crates,
+// hand trucks, gas bottles, bins and the ironwork set into the paving.
+//
+// Anything that repeats is modelled once as a prototype with its own
+// materials and placed as an instance.
+namespace raohe.world
+
+priv const ARCH_QUARTER: f32 = raohe.core.PI * 0.5
+pub const ARCH_ALLEYS: [f32; 2] = [-21.5, -44.9]
+
+/// Outdoor condenser on slotted brackets, its back against the wall.
+pub fn ArchKit.condenser(mut k: ArchKit) -> u32 {
+    let m = k.m
+    let guard = k.paint(0xb8b4a8, 0.44, 0.35)
+    let blade = k.paint(0x5b534b, 0.5, 0.1)
+    let brand = k.paint(0x175180, 0.4, 0.0)
+    let energy = k.paint(0xb98145, 0.5, 0.0)
+    k.part("arch_condenser") { k =>
+        k.eased(m.dirty, 0.0, 0.0, 0.185, 0.875, 0.589, 0.376, 0.016)
+        k.slat(m.rusty, 0.0, -0.283, 0.376, 0.86, 0.022, 0.006)
+        // The well: a dark disc, four pitched blades and a wire guard.
+        k.ring(m.black, -0.148, 0.0, 0.3745, 0.0, 0.247, 28)
+        for i in 0..4 {
+            let a = i.to_f32() * ARCH_QUARTER + 0.4
+            let (s, c) = a.sin_cos()
+            let (t, d) = (a + 0.85).sin_cos()
+            k.quad(blade, raohe.core.v3(-0.148 + 0.05 * c, 0.05 * s, 0.377), raohe.core.v3(-0.148 + 0.222 * c, 0.222 * s, 0.376),
+                   raohe.core.v3(-0.148 + 0.222 * d, 0.222 * t, 0.386), raohe.core.v3(-0.148 + 0.05 * d, 0.05 * t, 0.384), 0.0, 0.0, 1.0, 1.0)
+        }
+        k.stud(guard, -0.148, 0.0, 0.392, 0.045, 0.014)
+        for i in 0..7 { k.ring(guard, -0.148, 0.0, 0.397, 0.068 + 0.03 * i.to_f32(), 0.0725 + 0.03 * i.to_f32(), 24) }
+        k.ring(guard, -0.148, 0.0, 0.395, 0.247, 0.263, 28)
+        for i in 0..8 {
+            let (s, c) = (i.to_f32() * raohe.core.PI * 0.25 + 0.2).sin_cos()
+            k.beam(guard, raohe.core.v3(-0.148 + 0.045 * c, 0.045 * s, 0.393), raohe.core.v3(-0.148 + 0.255 * c, 0.255 * s, 0.393), 0.006)
+        }
+        k.slat(m.zinc, 0.148, 0.0, 0.374, 0.008, 0.575, 0.006)
+        k.panel(brand, 0.289, 0.212, 0.3745, 0.2, 0.046)
+        k.panel(energy, 0.249, 0.147, 0.3745, 0.12, 0.022)
+        for i in 0..8 { k.slat(m.black, 0.285, 0.03 - 0.034 * i.to_f32(), 0.3745, 0.18, 0.012, 0.004) }
+        for s in ARCH_SIDES {
+            let u = s * 0.324
+            for t in ARCH_SIDES { k.stud(m.zinc, s * 0.41, t * 0.268, 0.374, 0.01, 0.005) }
+            k.box(m.rusty, u, -0.32, 0.2, 0.054, 0.049, 0.469)
+            k.box(m.rusty, u, -0.47, 0.012, 0.05, 0.31, 0.022)
+            k.beam(m.cast, raohe.core.v3(u, -0.341, 0.362), raohe.core.v3(u, -0.613, 0.012), 0.034)
+        }
+        // Lagged refrigerant line back into the wall, and the drain.
+        k.pipe(m.faded, [raohe.core.v3(0.43, -0.13, 0.12), raohe.core.v3(0.54, -0.13, 0.08), raohe.core.v3(0.564, -0.67, 0.075),
+                         raohe.core.v3(0.152, -0.72, 0.07), raohe.core.v3(0.142, -0.569, 0.0)], 0.026, 7, 4)
+        k.pipe(m.cable, [raohe.core.v3(0.43, -0.18, 0.14), raohe.core.v3(0.5, -0.2, 0.09), raohe.core.v3(0.51, -0.78, 0.05)], 0.009, 5, 3)
+    }
+}
+
+// ---- Alley frontages -------------------------------------------------------
+
+/// Intercom, mail flap, pull bar and conduit around a street door.
+priv fn ArchKit.door_fittings(mut k: ArchKit, num: u64, side: f32) {
+    let m = k.m
+    let t = side * (0.83 + 0.06 * num.to_f32())
+    k.eased(m.zinc, t, 1.463, -0.045, 0.192, 0.338, 0.092, 0.01)
+    k.slat(m.black, t, 1.476, 0.002, 0.156, 0.275, 0.012)
+    for j in 0..6 { k.slat(m.zinc, t, 1.53 + j.to_f32() * 0.011, 0.01, 0.123, 0.004, 0.008) }
+    for i in 0..3 {
+        let y = 1.38 + i.to_f32() * 0.049
+        k.slat(m.paper, t - 0.027, y, 0.01, 0.062, 0.025, 0.006)
+        k.stud(m.stainless, t + 0.038, y, 0.009, 0.014, 0.009)
+    }
+    k.eased(m.zinc, 0.0, 0.697, 0.115, 0.416, 0.092, 0.04, 0.008)
+    k.box(m.black, 0.0, 0.709, 0.137, 0.367, 0.018, 0.012)
+    k.pipe(m.stainless, [raohe.core.v3(0.434, 0.82, 0.1), raohe.core.v3(0.434, 0.825, 0.18), raohe.core.v3(0.434, 0.87, 0.19),
+                         raohe.core.v3(0.434, 1.181, 0.19), raohe.core.v3(0.434, 1.226, 0.18), raohe.core.v3(0.434, 1.231, 0.1)], 0.016, 7, 3)
+    k.notice(if num % 2 == 1 { 3 } else { 7 }, 0.0, 1.61, 0.112, 0.391)
+    k.pipe(m.zinc, [raohe.core.v3(t, 1.612, -0.045), raohe.core.v3(t, 2.241, -0.045), raohe.core.v3(t * 0.92, 2.613, -0.045), raohe.core.v3(0.0, 2.68, -0.02)], 0.012, 6, 4)
+    for y in [1.8f32, 2.15] { k.slat(m.zinc, t, y, -0.032, 0.05, 0.016, 0.03) }
+}
+
+/// One wall of a service road: a street door between two shuttered shops,
+/// caged windows above and a line of condensers.
+pub fn ArchKit.alley_front(mut k: ArchKit, side: f32, z: f32, n: u64, dir: f32, walls: [u16; 9]) {
+    let m = k.m
+    let u = side * 11.949
+    let edge = z - dir * 2.053
+    let leaf = k.paint(0x394643, 0.46, 0.35)
+    let relief = k.paint(0x2f3a38, 0.5, 0.35)
+    k.push(u, 0.0, edge, if dir == 1.0 { 0.0 } else { raohe.core.PI })
+    let wall = k.choose(walls)
+    k.s.tint = 214
+    k.box(wall, 0.0, 6.0, -0.285, 12.28, 12.0, 0.414)
+    k.s.tint = 255
+    k.occlude(0.0, 6.0, -0.285, 12.28, 12.0, 0.414)
+    k.eased(m.concrete, 0.0, 0.16, -0.06, 12.28, 0.32, 0.09, 0.02)
+    k.eased(m.concrete, 0.0, 3.62, -0.04, 12.28, 0.14, 0.18, 0.016)
+    for j in 0..3 {
+        let x = (j.to_f32() - 1.0) * 3.811
+        if j == 1 {
+            k.eased(m.black, x, 1.152, -0.005, 1.389, 2.296, 0.135, 0.012)
+            k.eased(leaf, x, 1.077, 0.077, 1.107, 2.056, 0.044, 0.006)
+            for s in ARCH_SIDES {
+                k.eased(relief, x + s * 0.265, 0.36, 0.1, 0.42, 0.44, 0.012, 0.005)
+                for h in [0.32f32, 1.86] { k.post(m.zinc, x - 0.56, h + s * 0.03, 0.1, 0.013, 0.05) }
+                k.slat(m.rusty, x + s * 0.573, 1.093, 0.08, 0.052, 2.144, 0.03)
+            }
+            for i in 0..7 { k.box(m.cast, x + (i.to_f32() - 3.0) * 0.135, 1.488, 0.118, 0.018, 0.922, 0.022) }
+            for h in [1.04f32, 1.94] { k.box(m.cast, x, h, 0.118, 0.87, 0.022, 0.026) }
+            k.eased(m.concrete, x, 0.055, 0.2, 1.5, 0.11, 0.42, 0.018)
+            // Batten fitting over the door.
+            k.eased(m.sheet, x, 2.548, 0.2, 0.74, 0.046, 0.15, 0.006)
+            k.box(m.sheet, x, 2.548, 0.07, 0.08, 0.05, 0.16)
+            k.box(m.tube, x, 2.505, 0.233, 0.657, 0.034, 0.034)
+            k.door_fittings(n * 2 + (if side == dir { 1 } else { 0 }), dir)
+            k.fixture(u, 2.384, edge + dir * 0.551, if n == 0 { 0x81ceb9 } else { 0xffaa65 }, 1.77, 5.44)
+        } else {
+            k.eased(m.rusty, x, 1.313, -0.006, 3.3, 2.634, 0.152, 0.01)
+            k.roller(x, 1.323, 0.075, 3.16, 2.546, .None)
+            let unit = k.condenser()
+            k.place(unit, x + 0.84, 3.226, -0.078, 0.0, 1.0, ARCH_OWN_MATERIALS)
+        }
+        k.post(m.cast, x - 1.688, 4.3, 0.04, 0.07, 8.59)
+        for i in 0..5 { k.slat(m.zinc, x - 1.688, 0.8 + 1.85 * i.to_f32(), 0.03, 0.2, 0.04, 0.17) }
+        for i in 0..2 {
+            k.push(0.0, 0.0, -0.078, 0.0)
+            k.window_bay(ArchBay { x, y: 4.95 + 2.765 * i.to_f32(), w: 2.018, bars: true })
+            k.pop()
+        }
+    }
+    k.pipe(m.cable, [raohe.core.v3(-5.843, 3.846, 0.344), raohe.core.v3(-3.147, 3.548, 0.216), raohe.core.v3(0.98, 3.296, 0.485),
+                     raohe.core.v3(5.94, 4.366, 0.139)], 0.031, 6, 6)
+    k.pop()
+    k.block(u, edge - dir * 0.186, 12.266, 0.34)
+}
+
+// ---- Goods -----------------------------------------------------------------
+
+/// Slatted polypropylene crate; the instance's material colours it.
+priv fn ArchKit.plastic_crate(mut k: ArchKit) -> u32 {
+    let m = k.m
+    k.part("arch_crate") { k =>
+        k.box(m.black, 0.0, 0.016, 0.0, 0.52, 0.026, 0.365)
+        for s in ARCH_SIDES {
+            for y in [0.03f32, 0.123, 0.206] {
+                k.box(m.black, 0.0, y, 0.175 * s, 0.5, 0.015, 0.012)
+                k.box(m.black, 0.252 * s, y, 0.0, 0.012, 0.015, 0.35)
+            }
+            // Moulded rim, turned out so that crates stack.
+            k.eased(m.black, 0.0, 0.262, 0.177 * s, 0.536, 0.026, 0.026, 0.005)
+            k.eased(m.black, 0.255 * s, 0.262, 0.0, 0.026, 0.026, 0.38, 0.005)
+            for i in 0..11 { k.box(m.black, (i.to_f32() - 5.0) * 0.046, 0.14, 0.173 * s, 0.013, 0.235, 0.008) }
+            for i in 0..7 { k.box(m.black, 0.25 * s, 0.14, (i.to_f32() - 3.0) * 0.05, 0.008, 0.235, 0.013) }
+            for t in ARCH_SIDES { k.eased(m.black, 0.247 * s, 0.137, 0.169 * t, 0.034, 0.252, 0.034, 0.006) }
+        }
+    }
+}
+
+/// Taped fruit carton with its printed stamp and a courier label.
+priv fn ArchKit.carton(mut k: ArchKit) -> u32 {
+    if k.s.find_prototype("arch_carton") is .Some(id) { return id }
+    let m = k.m
+    let tape = k.mat(raohe.MaterialDef { tex_layer: ARCH_UNTEXTURED, ..arch_paint(0xbc9058, 0.24, 0.0) })
+    let slot = k.mat(raohe.MaterialDef { tex_layer: ARCH_UNTEXTURED, ..arch_paint(0x3c2a1e, 0.9, 0.0) })
+    let stamp = k.sign_job(256, 128, 0xaf7645, 0x572619, [arch_glyph("台灣鮮果", 128.0, 48.0, 46.0, 0x56251b), arch_glyph("產地直送 請勿重壓", 128.0, 95.0, 20.0, 0x56251b)])
+    let parcel = k.parcel_job()
+    let stamped = k.printed(stamp, 0.82, 0.7)
+    let label = k.printed(parcel, 0.6, 0.4)
+    k.part("arch_carton") { k =>
+        k.eased(m.paper, 0.0, 0.14, 0.0, 0.48, 0.28, 0.342, 0.005)
+        k.slat(slot, 0.0, 0.2805, 0.0, 0.47, 0.001, 0.003)
+        k.floor(tape, 0.0, 0.2812, 0.0, 0.48, 0.055)
+        for s in ARCH_SIDES {
+            k.push(0.0, 0.0, 0.0, if s > 0.0 { 0.0 } else { raohe.core.PI })
+            k.panel(stamped, 0.0, 0.119, 0.1722, 0.33, 0.165)
+            k.pop()
+            k.push(0.0, 0.0, 0.0, s * ARCH_QUARTER)
+            k.panel(tape, 0.0, 0.238, 0.2412, 0.055, 0.086)
+            k.panel(label, 0.02, 0.112, 0.2413, 0.16, 0.093)
+            k.panel(slot, 0.0, 0.2, 0.2411, 0.088, 0.026)
+            k.pop()
+        }
+        k.tilt(-0.105, 0.2816, 0.096, -ARCH_QUARTER, 0.0, 0.128)
+        k.panel(label, 0.0, 0.0, 0.0, 0.178, 0.104)
+        k.pop()
+    }
+}
+
+priv fn ArchKit.parcel_job(mut k: ArchKit) -> u32 {
+    let slot = ARCH_SLOT_PAINTED + 3
+    if k.signs[slot] == std.u32.MAX {
+        k.signs[slot] = k.sign_job(192, 112, 0xd4cdb8, 0x30261f, [
+            arch_glyph("松山 饒河街", 118.0, 17.0, 20.0, 0x30261f), arch_glyph("105", 28.0, 17.0, 22.0, 0x211c18),
+            arch_glyph("台北市 松山區 105", 90.0, 46.0, 15.0, 0x30261f), arch_glyph("||| || |||| | ||| || ||| |", 94.0, 72.0, 26.0, 0x211c18),
+            arch_glyph("043 5927 1841 63", 94.0, 99.0, 13.0, 0x30261f)
+        ])
+    }
+    k.signs[slot]
+}
+
+/// `paint` is none for a cardboard carton.
+priv fn ArchKit.crate(mut k: ArchKit, x: f32, y: f32, z: f32, paint: Option<u16>) {
+    let yaw = k.random(-0.07, 0.07)
+    if paint is .Some(mat) {
+        let id = k.plastic_crate()
+        k.place(id, x, y, z, yaw, 1.0, mat)
+    } else {
+        let id = k.carton()
+        k.place(id, x, y, z, yaw, 1.0, ARCH_OWN_MATERIALS)
+    }
+}
+
+/// Folding platform truck loaded with two crates and a carton.
+pub fn ArchKit.trolley(mut k: ArchKit, x: f32, z: f32, yaw: f32) {
+    let m = k.m
+    let deck = k.paint(0x236080, 0.5, 0.2)
+    let truck = k.part("arch_trolley") { k =>
+        k.eased(deck, 0.0, 0.135, 0.0, 0.581, 0.05, 0.912, 0.014)
+        k.eased(m.rubber, 0.0, 0.134, 0.0, 0.602, 0.026, 0.934, 0.01)
+        for i in 0..7 { k.box(m.rubber, (i.to_f32() - 3.0) * 0.07, 0.162, 0.0, 0.012, 0.004, 0.82) }
+        for s in ARCH_SIDES {
+            for t in ARCH_SIDES {
+                k.push(s * 0.241, 0.061, 0.362 * t, 0.0)
+                k.tilt(0.0, 0.0, 0.0, 0.0, 0.0, ARCH_QUARTER)
+                k.post(m.rubber, 0.0, 0.0, 0.0, 0.061, 0.032)
+                k.post(m.stainless, 0.0, 0.0, 0.0, 0.032, 0.04)
+                k.pop()
+                for u in ARCH_SIDES { k.box(m.zinc, u * 0.025, 0.025, 0.0, 0.005, 0.075, 0.05) }
+                k.pop()
+            }
+        }
+        k.pipe(m.stainless, [raohe.core.v3(-0.235, 0.15, -0.42), raohe.core.v3(-0.235, 0.82, -0.484), raohe.core.v3(-0.21, 0.885, -0.489),
+                             raohe.core.v3(-0.15, 0.9, -0.489), raohe.core.v3(0.15, 0.9, -0.489), raohe.core.v3(0.21, 0.885, -0.489),
+                             raohe.core.v3(0.235, 0.82, -0.484), raohe.core.v3(0.235, 0.15, -0.42)], 0.015, 8, 3)
+        k.rod(m.stainless, raohe.core.v3(-0.235, 0.46, -0.45), raohe.core.v3(0.235, 0.46, -0.45), 0.011)
+        k.pipe(m.rubber, [raohe.core.v3(-0.14, 0.9, -0.489), raohe.core.v3(0.14, 0.9, -0.489)], 0.021, 8, 1)
+    }
+    let blue = k.paint(0x245a9e, 0.42, 0.0)
+    let green = k.paint(0x2f6350, 0.42, 0.0)
+    k.push(x, 0.0, z, yaw)
+    k.place(truck, 0.0, 0.0, 0.0, 0.0, 1.0, ARCH_OWN_MATERIALS)
+    k.crate(0.0, 0.167, 0.219, .Some(blue))
+    k.crate(0.0, 0.167, -0.194, .Some(green))
+    k.crate(0.0, 0.45, 0.193, .None)
+    k.pop()
+    k.contact(x, z, 0.85, 1.0, 0.76)
+    k.block(x, z, 0.74, 0.92)
+}
+
+/// Twenty-kilo LPG bottle with collar, valve, regulator and foot ring.
+priv fn ArchKit.gas_bottle(mut k: ArchKit, x: f32, z: f32, yaw: f32) {
+    let m = k.m
+    let shell = k.paint(0x9aa09c, 0.42, 0.45)
+    let band = k.paint(0xb3261c, 0.4, 0.1)
+    let id = k.part("arch_gas_bottle") { k =>
+        k.grade(shell, 0.4, 0.4)
+        raohe.geometry.add_lathe(mut k.s, raohe.core.Vec3 {}, [
+            raohe.core.v2(0.0, 0.052), raohe.core.v2(0.09, 0.056), raohe.core.v2(0.142, 0.084), raohe.core.v2(0.16, 0.135),
+            raohe.core.v2(0.161, 0.32), raohe.core.v2(0.163, 0.328), raohe.core.v2(0.161, 0.336), raohe.core.v2(0.16, 0.56),
+            raohe.core.v2(0.146, 0.622), raohe.core.v2(0.106, 0.668), raohe.core.v2(0.044, 0.686), raohe.core.v2(0.0, 0.688)
+        ], 24, shell)
+        raohe.geometry.add_lathe(mut k.s, raohe.core.Vec3 {}, [
+            raohe.core.v2(0.118, 0.004), raohe.core.v2(0.13, 0.004), raohe.core.v2(0.13, 0.086), raohe.core.v2(0.118, 0.086)
+        ], 20, m.rusty)
+        k.grade(band, 0.17, 0.5)
+        raohe.geometry.add_lathe(mut k.s, raohe.core.Vec3 {}, [raohe.core.v2(0.1625, 0.45), raohe.core.v2(0.1625, 0.51)], 24, band)
+        // Guard collar with two hand slots, open towards the valve.
+        for side in ARCH_SIDES {
+            k.skin(shell, 14, 1, raohe.core.v2(1.0, 1.0)) { u, v =>
+                let a = (if side > 0.0 { u } else { 1.0 - u }) * 4.7 + 2.36
+                raohe.core.v3((0.098 + 0.002 * side) * a.sin(), 0.655 + 0.135 * v, (0.098 + 0.002 * side) * a.cos())
+            }
+        }
+        k.post(m.brass, 0.0, 0.715, 0.0, 0.021, 0.075)
+        k.post(m.brass, 0.0, 0.778, 0.0, 0.034, 0.02)
+        k.orb(m.zinc, 0.0, 0.725, 0.066, 0.035, 0.026, 0.035)
+        k.rod(m.brass, raohe.core.v3(0.0, 0.725, 0.02), raohe.core.v3(0.0, 0.725, 0.06), 0.011)
+        k.pipe(m.lacquer, [raohe.core.v3(0.0, 0.725, 0.1), raohe.core.v3(0.03, 0.7, 0.17), raohe.core.v3(0.08, 0.42, 0.2),
+                           raohe.core.v3(0.05, 0.12, 0.19), raohe.core.v3(-0.12, 0.02, 0.2), raohe.core.v3(-0.24, 0.03, 0.05)], 0.0095, 6, 5)
+    }
+    k.place(id, x, 0.0, z, yaw, 1.0, ARCH_OWN_MATERIALS)
+    k.block(x, z, 0.34, 0.34)
+    k.contact(x, z, 0.52, 0.52, 0.85)
+}
+
+/// Wheeled refuse bin; its moulded shell takes the instance's colour.
+priv fn ArchKit.wheelie_bin(mut k: ArchKit, x: f32, z: f32, yaw: f32, color: u32) {
+    let m = k.m
+    let shell = k.part("arch_bin_shell") { k =>
+        for i in 0..4 {
+            k.push(0.0, 0.0, 0.0, i.to_f32() * ARCH_QUARTER)
+            k.quad(m.black, raohe.core.v3(-0.205, 0.075, 0.215), raohe.core.v3(0.205, 0.075, 0.215),
+                   raohe.core.v3(0.262, 0.84, 0.276), raohe.core.v3(-0.262, 0.84, 0.276), 0.0, 0.0, 1.0, 1.0)
+            for s in ARCH_SIDES { k.beam(m.black, raohe.core.v3(s * 0.12, 0.1, 0.217), raohe.core.v3(s * 0.15, 0.78, 0.271), 0.016) }
+            k.eased(m.black, 0.0, 0.852, 0.276, 0.6, 0.044, 0.042, 0.01)
+            k.pop()
+        }
+        k.tilt(0.0, 0.905, -0.01, 0.035, 0.0, 0.0)
+        k.eased(m.black, 0.0, 0.0, 0.0, 0.61, 0.036, 0.62, 0.014)
+        k.eased(m.black, 0.0, 0.024, 0.0, 0.5, 0.03, 0.5, 0.014)
+        k.eased(m.black, 0.0, 0.0, 0.312, 0.24, 0.028, 0.04, 0.008)
+        k.pop()
+    }
+    let running = k.part("arch_bin_running") { k =>
+        k.rod(m.zinc, raohe.core.v3(-0.27, 0.1, -0.235), raohe.core.v3(0.27, 0.1, -0.235), 0.012)
+        k.pipe(m.black, [raohe.core.v3(-0.2, 0.85, -0.29), raohe.core.v3(-0.2, 0.885, -0.35), raohe.core.v3(0.2, 0.885, -0.35), raohe.core.v3(0.2, 0.85, -0.29)], 0.015, 7, 2)
+        for s in ARCH_SIDES {
+            k.tilt(s * 0.255, 0.1, -0.235, 0.0, 0.0, ARCH_QUARTER)
+            k.post(m.rubber, 0.0, 0.0, 0.0, 0.1, 0.045)
+            k.post(m.zinc, 0.0, 0.0, 0.0, 0.05, 0.052)
+            k.pop()
+        }
+        k.box(m.rubber, 0.0, 0.06, 0.0, 0.4, 0.03, 0.4)
+    }
+    let paint = k.paint(color, 0.46, 0.0)
+    k.place(shell, x, 0.0, z, yaw, 1.0, paint)
+    k.place(running, x, 0.0, z, yaw, 1.0, ARCH_OWN_MATERIALS)
+    k.block(x, z, 0.62, 0.66)
+    k.contact(x, z, 0.86, 0.88, 0.8)
+}
+
+// ---- Utilities -------------------------------------------------------------
+
+/// Kilowatt-hour meter in its glazed steel case.
+priv fn ArchKit.meter(mut k: ArchKit, x: f32, y: f32, z: f32, live: bool) {
+    let m = k.m
+    if k.s.find_prototype("arch_meter") is .None {
+        let dial = k.sign_job(288, 160, 0xe2dbb6, 0x2e2f28, [
+            arch_glyph("TAIPOWER", 78.0, 20.0, 24.0, 0x335456), arch_glyph("041268", 142.0, 80.0, 62.0, 0x2e2f28),
+            arch_glyph("60 Hz  220V  kWh", 144.0, 139.0, 24.0, 0x1b1e1b)
+        ])
+        let face = k.printed(dial, 0.24, 0.0)
+        let parcel = k.parcel_job()
+        let label = k.printed(parcel, 0.6, 0.4)
+        let _ = k.part("arch_meter") { k =>
+            k.eased(m.zinc, 0.0, 0.0, 0.0, 0.34, 0.272, 0.177, 0.012)
+            k.eased(m.black, 0.0, 0.035, 0.087, 0.176, 0.112, 0.014, 0.004)
+            k.panel(face, 0.0, 0.035, 0.0945, 0.147, 0.082)
+            k.panel(label, 0.021, -0.068, 0.0892, 0.089, 0.052)
+            k.eased(m.zinc, 0.0, 0.128, 0.1, 0.35, 0.012, 0.05, 0.003)
+            for s in ARCH_SIDES {
+                k.stud(m.stainless, s * 0.139, -0.085, 0.089, 0.009, 0.005)
+                k.post(m.rusty, 0.166 * s, 0.0, 0.089, 0.009, 0.079)
+                k.slat(m.stainless, s * 0.094, 0.035, 0.094, 0.01, 0.12, 0.012)
+            }
+        }
+    }
+    let id = k.s.find_prototype("arch_meter") ?? 0
+    k.place(id, x, y, z, 0.0, 1.0, ARCH_OWN_MATERIALS)
+    let lamp = k.mat(arch_bulb(if live { 0x71cb7c } else { 0xca3821 }, 5.0, 1.0))
+    k.bulb(lamp, x - 0.08, y - 0.061, z + 0.095, 0.007)
+}
+
+/// Riser, bollard bands and a rack of three meters by each alley mouth.
+priv fn ArchKit.utility_rack(mut k: ArchKit, side: f32) {
+    let m = k.m
+    let hazard = k.paint(0xdaa22c, 0.46, 0.1)
+    k.post(m.rusty, 0.0, 1.62, 0.0, 0.053, 3.22)
+    for h in [0.166f32, 0.461, 1.898, 2.901] {
+        k.post(m.stainless, 0.0, h, 0.0, 0.062, 0.027)
+        k.box(m.zinc, 0.0, h, -0.103, 0.069, 0.058, 0.166)
+    }
+    k.pipe(m.rubber, [raohe.core.v3(side * 0.584, 1.767, 0.062), raohe.core.v3(side * 0.585, 2.521, 0.072), raohe.core.v3(side * 0.494, 2.763, 0.065),
+                      raohe.core.v3(side * 0.157, 2.844, 0.077), raohe.core.v3(side * 0.136, 3.378, 0.038)], 0.019, 7, 4)
+    k.post(m.zinc, 0.164 * side, 0.128, 0.013, 0.052, 0.235)
+    // Standpipe tap with a wheel handle.
+    k.rod(m.brass, raohe.core.v3(0.164 * side, 0.3, 0.013), raohe.core.v3(0.164 * side, 0.3, 0.12), 0.014)
+    k.rod(m.brass, raohe.core.v3(0.164 * side, 0.3, 0.115), raohe.core.v3(0.164 * side, 0.25, 0.128), 0.012)
+    k.post(m.zinc, 0.164 * side, 0.27, 0.013, 0.016, 0.1)
+    k.box(m.lacquer, 0.164 * side, 0.334, 0.07, 0.08, 0.012, 0.018)
+    for n in 0..7 { k.post(if n % 2 == 0 { hazard } else { m.black }, 0.0, 0.14 + n.to_f32() * 0.179, 0.0, 0.057, 0.175) }
+    k.box(m.wood, side * 0.47, 1.435, -0.1, 0.46, 0.96, 0.02)
+    for n in 0..3 {
+        let f = n.to_f32()
+        let u = side * 0.47
+        let y = 1.15 + f * 0.285
+        k.meter(u, y, 0.011, n % 2 == 1)
+        let splice = u - side * (0.203 + f * 0.033)
+        k.pipe(m.rubber, [raohe.core.v3(u - 0.133 * side, y - 0.059, 0.112), raohe.core.v3(splice, y - 0.12, 0.143), raohe.core.v3(splice, 0.532, 0.127),
+                          raohe.core.v3(splice - 0.073 * side, 0.264, 0.071), raohe.core.v3(splice - 0.07 * side, 0.116, 0.0)], 0.01, 5, 4)
+    }
+}
+
+/// Stock, meters, truck and scooters around each alley mouth.
+pub fn ArchKit.alley_stock(mut k: ArchKit, side: f32, z: f32, w: f32) {
+    let m = k.m
+    let even = w < 0.0
+    let facing = if w > 0.0 { 0.0 } else { raohe.core.PI }
+    let slot = ARCH_SLOT_PAINTED + 4
+    if k.signs[slot] == std.u32.MAX {
+        k.signs[slot] = k.sign_job(320, 128, 0x2a644c, 0xc9d8c8, [
+            arch_glyph("饒 河 街", 160.0, 49.0, 56.0, 0xf5f6eb), arch_glyph("RAOHE ST.", 160.0, 99.0, 26.0, 0xf5f6eb)
+        ])
+    }
+    let print = k.printed(k.signs[slot], 0.36, 0.0)
+    k.push(6.92 * side, 2.32, z - w * 1.845, facing)
+    k.eased(m.zinc, 0.0, 0.0, -0.012, 1.036, 0.426, 0.018, 0.005)
+    k.panel(print, 0.0, 0.0, 0.0, 1.01, 0.4)
+    for s in ARCH_SIDES { k.beam(m.zinc, raohe.core.v3(s * 0.38, 0.1, -0.02), raohe.core.v3(s * 0.38, 0.1, -0.29), 0.03) }
+    k.pop()
+    // Enamel shade on a swan neck, which is where the light comes from.
+    let glow = k.glow(if even { 0xffae57 } else { 0xa1caff }, 12.0, 1.0)
+    let enamel = k.paint(0x2a4b43, 0.34, 0.1)
+    k.push(7.5 * side, 2.4, z - w * 1.39, facing)
+    k.pipe(m.cast, [raohe.core.v3(0.0, 0.05, -0.74), raohe.core.v3(0.0, 0.28, -0.6), raohe.core.v3(0.0, 0.31, -0.16), raohe.core.v3(0.0, 0.2, 0.0), raohe.core.v3(0.0, 0.1, 0.0)], 0.016, 7, 4)
+    k.grade(enamel, 0.2, 2.4)
+    raohe.geometry.add_lathe(mut k.s, raohe.core.v3(0.0, 0.0, 0.0), [
+        raohe.core.v2(0.0, 0.1), raohe.core.v2(0.05, 0.075), raohe.core.v2(0.165, 0.018), raohe.core.v2(0.193, -0.018), raohe.core.v2(0.2, -0.015), raohe.core.v2(0.175, 0.03), raohe.core.v2(0.07, 0.085), raohe.core.v2(0.04, 0.14), raohe.core.v2(0.0, 0.145)
+    ], 20, enamel)
+    k.orb(glow, 0.0, 0.01, 0.0, 0.055, 0.06, 0.055)
+    k.pop()
+    k.fixture(7.5 * side, 2.32, z - w * 1.39, if even { 0xffae57 } else { 0xa1caff }, 1.34, 5.0)
+
+    let colors: [u16; 3] = [k.paint(0x27537c, 0.42, 0.0), k.paint(0x146248, 0.42, 0.0), k.paint(0x882923, 0.42, 0.0)]
+    for n in 0..4 {
+        let x = side * (9.195 + n.to_f32() * 0.533)
+        let depth = z - w * 1.499
+        k.push(x, 0.0, depth, facing)
+        for j in 0..1 + n % 3 {
+            let pick = k.rng.pick_u64(5)
+            k.crate(0.0, j.to_f32() * 0.281, 0.0, if pick < 3 { .Some(colors[pick]) } else { .None })
+        }
+        k.pop()
+        k.contact(x, depth, 0.53, 0.48, 0.58)
+        k.block(x, depth, 0.48, 0.38)
+    }
+    k.push(5.83 * side, 0.0, z - w * 1.842, facing)
+    k.utility_rack(side)
+    k.pop()
+}
+
+/// Bottled gas and refuse, kept off the walking line of each alley.
+pub fn ArchKit.alley_refuse(mut k: ArchKit) {
+    for side in ARCH_SIDES {
+        for n in 0..2 {
+            let z = ARCH_ALLEYS[n]
+            let w: f32 = if n == 1 { -1.0 } else { 1.0 }
+            for j in 0..3 { k.gas_bottle(side * (13.62 + j.to_f32() * 0.375), z - w * 1.77, k.wear.range(-3.0, 3.0)) }
+            let shades: [u32; 2] = [0x2c5a3a, 0x37536e]
+            for j in 0..2 {
+                k.wheelie_bin(side * (16.1 + j.to_f32() * 0.72), z + w * 1.61, (if w > 0.0 { raohe.core.PI } else { 0.0 }) + k.wear.range(-0.12, 0.12), shades[j])
+            }
+        }
+    }
+}
+
+// ---- Ironwork --------------------------------------------------------------
+
+/// Rain-channel grate: inset slots below a raised cast-iron lip.
+pub fn ArchKit.grate(mut k: ArchKit, x: f32, z: f32, yaw: f32) {
+    let m = k.m
+    let iron = k.mat(arch_layer(7, 0x77716b, 3.0, 0.36, 0.55, 0.1, 0.9))
+    let pit = k.mat(raohe.MaterialDef { tex_layer: ARCH_UNTEXTURED, ..arch_paint(0x0b0d0e, 0.3, 0.0) })
+    let id = k.part("arch_grate") { k =>
+        k.floor(pit, 0.0, 0.0015, 0.0, 0.326, 0.582)
+        for s in ARCH_SIDES {
+            k.eased(iron, s * 0.156, 0.006, 0.0, 0.024, 0.018, 0.592, 0.004)
+            k.eased(iron, 0.0, 0.006, s * 0.283, 0.336, 0.018, 0.026, 0.004)
+        }
+        for i in 0..15 { k.eased(iron, 0.0, 0.005, (i.to_f32() - 7.0) * 0.036, 0.302, 0.015, 0.014, 0.003) }
+        k.eased(m.zinc, 0.0, 0.005, 0.0, 0.015, 0.0165, 0.554, 0.003)
+    }
+    k.place(id, x, 0.003, z, yaw, 1.0, ARCH_OWN_MATERIALS)
+    k.contact(x, z, 0.395, 0.602, 0.56)
+}
+
+/// Storm-drain cover, its tread and lettering cast in relief.
+pub fn ArchKit.manhole(mut k: ArchKit, x: f32, z: f32, yaw: f32) {
+    if k.s.find_prototype("arch_manhole") is .None {
+        let iron = k.mat(arch_layer(7, 0x565352, 2.4, 0.4, 0.66, 0.1, 0.9))
+        let worn = k.mat(arch_layer(7, 0x8b8783, 2.4, 0.3, 0.78, 0.0, 0.9))
+        let gap = k.mat(raohe.MaterialDef { tex_layer: ARCH_UNTEXTURED, ..arch_paint(0x0f0f10, 0.5, 0.0) })
+        let job = k.sign_job(256, 256, 0x4a4038, 0xb0a18f, [arch_glyph("臺北市", 128.0, 92.0, 62.0, 0xb0a18f), arch_glyph("雨水", 128.0, 172.0, 84.0, 0xb0a18f)])
+        let cast = k.mat(raohe.MaterialDef { roughness: 0.38, metallic: 0.6, wet_coat_strength: 0.9, tex_source: 1, tex_layer: job })
+        let _ = k.part("arch_manhole") { k =>
+            k.tilt(0.0, 0.0, 0.0, -ARCH_QUARTER, 0.0, 0.0)
+            k.ring(gap, 0.0, 0.0, 0.003, 0.0, 0.352, 48)
+            k.ring(iron, 0.0, 0.0, 0.0085, 0.352, 0.383, 48)
+            k.ring(iron, 0.0, 0.0, 0.0075, 0.0, 0.344, 48)
+            k.ring(worn, 0.0, 0.0, 0.0105, 0.318, 0.338, 48)
+            k.ring(worn, 0.0, 0.0, 0.0105, 0.121, 0.129, 32)
+            k.ring(cast, 0.0, 0.0, 0.009, 0.0, 0.121, 32)
+            for i in 0..19 {
+                for j in 0..17 {
+                    let u = (i.to_f32() - 9.0) * 0.0311
+                    let odd = (i + 1) % 2
+                    let v = (j.to_f32() - 8.0) * 0.0347 + odd.to_f32() * 0.0174
+                    let d = u.hypot(v)
+                    if d < 0.14 || d > 0.302 { continue }
+                    k.tilt(u, v, 0.0095, 0.0, 0.0, if odd == 1 { 0.62 } else { -0.62 })
+                    k.slat(worn, 0.0, 0.0, 0.0, 0.0125, 0.0245, 0.005)
+                    k.pop()
+                }
+            }
+            for s in ARCH_SIDES {
+                k.panel(gap, s * 0.245, 0.0, 0.0126, 0.034, 0.062)
+                k.eased(worn, s * 0.245, 0.0, 0.0126, 0.04, 0.009, 0.006, 0.002)
+            }
+            k.pop()
+        }
+    }
+    let id = k.s.find_prototype("arch_manhole") ?? 0
+    k.place(id, x, 0.0, z, yaw, 1.0, ARCH_OWN_MATERIALS)
+    k.contact(x, z, 0.88, 0.88, 0.63)
+}
+
+/// Grates, litter, road paint and access covers, in the original draw order.
+pub fn ArchKit.paving(mut k: ArchKit) {
+    for j in 0..10 {
+        for side in ARCH_SIDES { k.grate(side * 2.989, -(j.to_f32()) * 7.38 + 0.965 * side, 0.01) }
+    }
+    for x in [-7.6f32, -3.0, 0.87, 4.53, 8.19, 11.85, 15.51] { k.grate(x, 8.85, ARCH_QUARTER) }
+    for z in ARCH_ALLEYS {
+        for s in ARCH_SIDES { k.grate(s * 5.97, z, 1.57) }
+    }
+    k.litter()
+    let worn = k.mat(raohe.MaterialDef { ..arch_layer(3, 0xf4ecd4, 1.6, 0.5, 0.0, 0.3, 0.9) })
+    let red = k.mat(raohe.MaterialDef { ..arch_layer(3, 0xb0261e, 1.6, 0.5, 0.0, 0.3, 0.9) })
+    for j in 0..9 { k.floor(worn, -4.15, 0.004, 10.43 + j.to_f32() * 0.755, 3.54, 0.34) }
+    k.floor(red, -12.0, 0.004, 9.42, 11.71, 0.099)
+    k.floor(red, 9.0, 0.004, 9.42, 22.0, 0.099)
+    // The original spends 96,000 draws painting rust on the covers.
+    k.rng.seed = arch_skip(k.rng.seed, 96000)
+    let covers: [(f32, f32); 11] = [
+        (-1.12, 7.51), (1.78, 3.81), (-2.08, -8.37), (2.28, -16.05), (0.05, -21.66), (-1.84, -27.51),
+        (1.65, -36.95), (3.42, -44.35), (-1.95, -52.87), (1.95, -61.1), (9.89, 6.16)
+    ]
+    for c in covers {
+        let yaw = k.random(-1.2, 1.2)
+        k.manhole(c.0, c.1, yaw)
+    }
+}
+
+/// Wet leaves, bamboo sticks and receipts caught near the kerb.
+priv fn ArchKit.litter(mut k: ArchKit) {
+    let scrap: [u16; 4] = [k.paint(0x8f743c, 0.29, 0.0), k.paint(0x726831, 0.24, 0.0), k.paint(0x895737, 0.28, 0.0), k.paint(0xcab9ac, 0.69, 0.0)]
+    let stick = k.paint(0xbc9058, 0.42, 0.0)
+    for j in 0..240 {
+        let z = k.random(-65.0, 10.0)
+        let line: f32 = if z < 0.0 { 2.93 } else { 4.23 }
+        let side: f32 = if k.chance(0.5) { -1.0 } else { 1.0 }
+        let x = line * side + k.random(-0.45, 0.45)
+        if j % 6 == 0 {
+            k.rod(stick, raohe.core.v3(x, 0.006, z), raohe.core.v3(x + k.random(-0.112, 0.11), 0.006, z + 0.148), 0.0028)
+            continue
+        }
+        let mat = k.choose(scrap)
+        let w = k.random(0.016, 0.063)
+        let d = k.random(0.04, 0.122)
+        let yaw = k.random(-2.0, 2.0)
+        k.push(x, 0.005, z, yaw)
+        if mat == scrap[3] {
+            k.floor(mat, 0.0, 0.002, 0.0, w, d)
+        } else {
+            // A leaf folded along its midrib.
+            let tip = raohe.core.v3(0.0, 0.004, -d * 0.6)
+            let stem = raohe.core.v3(0.0, 0.001, d * 0.6)
+            let belly = raohe.core.v3(0.0, 0.009, 0.0)
+            k.quad(mat, stem, raohe.core.v3(w * 0.6, 0.001, d * 0.08), tip, belly, 0.0, 0.0, 1.0, 1.0)
+            k.quad(mat, stem, belly, tip, raohe.core.v3(-w * 0.6, 0.001, d * 0.08), 0.0, 0.0, 1.0, 1.0)
+        }
+        k.pop()
+    }
+}

@@ -1,0 +1,344 @@
+namespace raohe.geometry
+
+pub const PASS_MAIN: u32 = 1
+pub const PASS_MIRROR: u32 = 2
+pub const PASS_PROBE: u32 = 4
+pub const PASS_SHADOW: u32 = 8
+pub const PASS_ALL: u32 = 15
+pub const BUCKET_OPAQUE: u8 = 0
+pub const BUCKET_CUTOUT: u8 = 1
+pub const BUCKET_BLEND: u8 = 2
+pub const BUCKET_REFRACT: u8 = 3
+pub const AUTO_ZONE: i32 = std.i32.MIN
+
+// Declaration order is also the sort order for contiguous render ranges.
+@derive(Copy, Eq, Ord, Hash)
+pub struct BucketKey {
+    pub render_bucket: u8 = BUCKET_OPAQUE
+    pub pass_mask: u32 = PASS_ALL
+    pub lod_tier: u8 = 0
+    pub zone_z_bucket: i32 = AUTO_ZONE
+    /// Static features that read across a plaza can extend their tier's
+    /// range while keeping the same pass eligibility. Zero limits stay zero.
+    pub range_percent: u8 = 100
+}
+
+/// Keep the three rows of stalls and the upper storeys in separate cells.
+/// One oversized facade must not bring every dish across the street into
+/// the frustum. Explicit zones (e.g. temple roofs) keep their own keys.
+pub fn zone_z_bucket(p: raohe.core.Vec3, tier: u8) -> i32 {
+    if p.x.abs() > 6.0 {
+        let side: i32 = if p.x > 0.0 { 0 } else { 2 }
+        if (p.z + 21.5).abs() < 2.52 { return 40000 + side }
+        if (p.z + 44.9).abs() < 2.52 { return 40001 + side }
+    }
+    let width: f32 = if tier == 0 { 7.8 } else { 3.9 }
+    let row = (p.z / width).floor().to_i32()
+    let col = (p.x / 4.0).round().to_i32()
+    let level = (p.y / 4.0).floor().to_i32()
+    100000 + level * 4096 + col * 64 + row
+}
+
+@derive(Copy)
+pub struct Lamp {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub color: u32
+    pub power: f32
+    pub radius: f32 = 5.0
+    pub fixture: bool = false
+    /// Off for a light whose source is never on show, or its glow hangs in the
+    /// air by itself.
+    pub haze: bool = true
+}
+
+@derive(Copy)
+pub struct Fixture {
+    pub lamp_index: u32
+    pub slot: i32 = -1
+    pub age: u32 = 0
+}
+
+@derive(Copy)
+pub struct Block {
+    pub x: f32
+    pub z: f32
+    pub w: f32
+    pub d: f32
+}
+
+@derive(Copy)
+pub struct Roof {
+    pub x: f32
+    pub z: f32
+    pub w: f32
+    pub d: f32
+    pub y: f32
+    pub parasol: bool = false
+}
+
+@derive(Copy)
+pub struct ContactShadow {
+    pub x: f32
+    pub z: f32
+    pub w: f32
+    pub d: f32
+    pub alpha: f32 = 0.65
+}
+
+@derive(Copy, Eq)
+pub enum HeatKind { Steam, Smoke, Oil }
+
+@derive(Copy)
+pub struct HeatSource {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub radius: f32 = 0.25
+    pub strength: f32 = 1.0
+    pub kind: HeatKind = .Steam
+}
+
+/// Canvas coordinates in atlas-local pixels, colors as sRGB 0xRRGGBB.
+pub struct GlyphRun {
+    pub text: str
+    pub x: f32
+    pub y: f32
+    pub size: f32
+    pub color: u32
+    pub stroke_color: u32 = 0
+    pub stroke_width: f32 = 0.0
+    pub weight: u32 = 700
+    pub vertical: bool = false
+    pub rotation: f32 = 0.0
+}
+
+pub struct MenuRow {
+    pub label: str
+    pub price: str
+    pub detail: str = ""
+}
+
+pub struct SignJob {
+    pub id: u32
+    pub width: u32
+    pub height: u32
+    pub background: u32
+    pub foreground: u32 = 0xffffff
+    pub accent: u32 = 0
+    pub menu: Option<u32> = .None
+    pub glyphs: Vec<GlyphRun> = []
+    pub rows: Vec<MenuRow> = []
+    pub brush: bool = false
+    pub photo: Option<u32> = .None
+}
+
+pub struct Surface {
+    pub world: raohe.core.Mat4
+    pub normal: raohe.core.NormalMat3
+    pub mat_id: u16
+    pub ao: u8
+    pub tint: u8
+}
+
+pub struct MeshChunk {
+    pub key: BucketKey
+    pub vertices: std.bytes.Bytes
+    pub indices: Vec<u32>
+    pub bounds: raohe.core.Aabb
+}
+
+pub fn MeshChunk.new(key: BucketKey) -> MeshChunk {
+    MeshChunk { key, vertices: std.bytes.Bytes.new(), indices: [], bounds: raohe.core.Aabb.empty() }
+}
+
+pub fn MeshChunk.vertex_count(chunk: MeshChunk) -> u32 {
+    (chunk.vertices.len() / raohe.core.VERTEX_BYTES).to_u32()
+}
+
+/// Returns a chunk-local index. Oct encoding normalizes by the L1 norm, so
+/// there is no additional square root after the inverse-transpose transform.
+pub fn MeshChunk.vertex(mut chunk: MeshChunk, surface: Surface, position: raohe.core.Vec3,
+                        normal: raohe.core.Vec3, uv: raohe.core.Vec2) -> u32 {
+    let index = chunk.vertex_count()
+    let world = raohe.core.mul_point(surface.world, position)
+    chunk.bounds.include(world)
+    raohe.core.pack_vertex_24(world, surface.normal.apply(normal), uv, surface.mat_id, surface.ao, surface.tint, mut chunk.vertices)
+    index
+}
+
+pub fn MeshChunk.triangle(mut chunk: MeshChunk, surface: Surface, a: u32, b: u32, c: u32) {
+    chunk.indices.push(a)
+    if surface.normal.mirrored {
+        chunk.indices.push(c)
+        chunk.indices.push(b)
+    } else {
+        chunk.indices.push(b)
+        chunk.indices.push(c)
+    }
+}
+
+pub const CLUSTER_ROWS: u64 = 32
+
+/// Negative-determinant instances get a separate draw with reversed front
+/// face. Each 64-byte stream and its bounds array share the same ordering.
+pub struct Prototype {
+    pub name: str
+    pub mesh: MeshChunk
+    pub billboard: bool = false
+    pub instances: std.bytes.Bytes
+    pub instance_bounds: Vec<raohe.core.Aabb>
+    pub mirrored_instances: std.bytes.Bytes
+    pub mirrored_bounds: Vec<raohe.core.Aabb>
+    pub clusters: Vec<raohe.core.Aabb> = []
+    pub mirrored_clusters: Vec<raohe.core.Aabb> = []
+}
+
+priv struct Transform {
+    pub world: raohe.core.Mat4
+    pub normal: raohe.core.NormalMat3
+}
+
+pub struct SceneBuilder {
+    pub reduced: bool = false
+    pub materials: raohe.MaterialTable
+    pub key: BucketKey
+    pub ao: u8 = 255
+    pub tint: u8 = 255
+    pub chunks: Vec<MeshChunk>
+    pub prototypes: Vec<Prototype>
+    pub lamps: Vec<Lamp>
+    pub fixtures: Vec<Fixture>
+    pub blocks: Vec<Block>
+    pub roofs: Vec<Roof>
+    pub contacts: Vec<ContactShadow>
+    pub heat_sources: Vec<HeatSource>
+    pub occluders: Vec<raohe.core.Aabb>
+    pub sign_jobs: Vec<SignJob>
+    priv pose: Transform
+    priv stack: Vec<Transform>
+    priv lookup: Map<BucketKey, u64>
+}
+
+pub fn SceneBuilder.new() -> SceneBuilder {
+    let world = raohe.core.identity()
+    SceneBuilder {
+        materials: raohe.MaterialTable.new(), key: BucketKey {}, chunks: [], prototypes: [],
+        lamps: [], fixtures: [], blocks: [], roofs: [], contacts: [], heat_sources: [], occluders: [], sign_jobs: [],
+        pose: Transform { world, normal: raohe.core.normal_mat3(world) }, stack: [], lookup: []
+    }
+}
+
+pub fn SceneBuilder.current_mat(scene: SceneBuilder) -> raohe.core.Mat4 { scene.pose.world }
+
+pub fn SceneBuilder.push_mat(mut scene: SceneBuilder, local: raohe.core.Mat4) {
+    let world = raohe.core.mul(scene.pose.world, local)
+    let next = Transform { world, normal: raohe.core.normal_mat3(world) }
+    scene.stack.push(std.mem.replace(mut scene.pose, move next))
+}
+
+pub fn SceneBuilder.push_trs(mut scene: SceneBuilder, translation: raohe.core.Vec3,
+                            euler: raohe.core.Vec3, scale: raohe.core.Vec3) {
+    scene.push_mat(raohe.core.from_trs(translation, euler, scale))
+}
+
+pub fn SceneBuilder.pop_mat(mut scene: SceneBuilder) {
+    let .Some(prev) = (try scene.stack.pop()).ok() else {
+        assert false
+        return
+    }
+    scene.pose = prev
+}
+
+/// Select once at the primitive's transformed center. Custom mesh emitters
+/// may use the returned surface with chunk.vertex and chunk.triangle.
+pub fn SceneBuilder.chunk_for(mut scene: SceneBuilder, center: raohe.core.Vec3, mat_id: u16) -> (u64, Surface) {
+    let key = scene.key
+    assert key.lod_tier < 4
+    if key.zone_z_bucket == AUTO_ZONE {
+        key.zone_z_bucket = zone_z_bucket(raohe.core.mul_point(scene.pose.world, center), key.lod_tier)
+    }
+    let surface = Surface { world: scene.pose.world, normal: scene.pose.normal, mat_id, ao: scene.ao, tint: scene.tint }
+    if scene.lookup.lookup(key) is .Some(index) { return (index, surface) }
+    let index = scene.chunks.len()
+    scene.lookup.insert(key, index)
+    scene.chunks.push(MeshChunk.new(key))
+    (index, surface)
+}
+
+pub fn SceneBuilder.clear_chunks(mut scene: SceneBuilder) {
+    scene.lookup.clear()
+    scene.chunks.clear()
+}
+
+pub fn SceneBuilder.add_lamp(mut scene: SceneBuilder, lamp: Lamp) {
+    if lamp.fixture { scene.fixtures.push(Fixture { lamp_index: scene.lamps.len().to_u32() }) }
+    scene.lamps.push(lamp)
+}
+
+pub fn SceneBuilder.find_prototype(scene: SceneBuilder, name: str) -> Option<u32> {
+    for i in 0..scene.prototypes.len() {
+        if scene.prototypes[i].name == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+pub fn SceneBuilder.register_prototype(mut scene: SceneBuilder, move name: str, move mesh: MeshChunk) -> u32 {
+    assert !mesh.indices.is_empty() && scene.find_prototype(name).is_none()
+    let id = scene.prototypes.len().to_u32()
+    scene.prototypes.push(Prototype {
+        name, mesh, instances: std.bytes.Bytes.new(), instance_bounds: [],
+        mirrored_instances: std.bytes.Bytes.new(), mirrored_bounds: []
+    })
+    id
+}
+
+pub fn transformed_bounds(m: raohe.core.Mat4, b: raohe.core.Aabb) -> raohe.core.Aabb {
+    let center = raohe.core.mul_point(m, b.min.add(b.max).scaled(0.5))
+    let half = b.max.sub(b.min).scaled(0.5)
+    let extent = raohe.core.v3(
+        m.m[0].abs() * half.x + m.m[4].abs() * half.y + m.m[8].abs() * half.z,
+        m.m[1].abs() * half.x + m.m[5].abs() * half.y + m.m[9].abs() * half.z,
+        m.m[2].abs() * half.x + m.m[6].abs() * half.y + m.m[10].abs() * half.z
+    )
+    raohe.core.Aabb { min: center.sub(extent), max: center.add(extent) }
+}
+
+// Placement order already follows the stalls. Accumulate a conservative
+// bound for each run of 32, preserving instance indices (including fans).
+priv fn extend_cluster(mut clusters: Vec<raohe.core.Aabb>, row: u64, b: raohe.core.Aabb) {
+    if row % CLUSTER_ROWS == 0 {
+        clusters.push(b)
+    } else {
+        clusters[row / CLUSTER_ROWS].include(b.min)
+        clusters[row / CLUSTER_ROWS].include(b.max)
+    }
+}
+
+pub fn SceneBuilder.add_instance(mut scene: SceneBuilder, prototype: u32, local: raohe.core.Mat4,
+                                mat_id: u16, tint: f32, emissive_scale: f32, flags: u32) {
+    let m = raohe.core.mul(scene.pose.world, local)
+    let i = prototype.to_u64()
+    // The sphere-impostor shader expands the quad in camera space using
+    // the length of affine column X as its radius, independent of rotation.
+    let bounds = if scene.prototypes[i].billboard {
+        let center = raohe.core.v3(m.m[12], m.m[13], m.m[14])
+        let r = raohe.core.len(raohe.core.v3(m.m[0], m.m[1], m.m[2]))
+        let extent = raohe.core.v3(r, r, r)
+        raohe.core.Aabb { min: center.sub(extent), max: center.add(extent) }
+    } else {
+        transformed_bounds(m, scene.prototypes[i].mesh.bounds)
+    }
+    if raohe.core.normal_mat3(m).mirrored {
+        raohe.core.pack_instance_64(m, mat_id, tint, emissive_scale, flags, mut scene.prototypes[i].mirrored_instances)
+        let row = scene.prototypes[i].mirrored_bounds.len()
+        extend_cluster(mut scene.prototypes[i].mirrored_clusters, row, bounds)
+        scene.prototypes[i].mirrored_bounds.push(bounds)
+    } else {
+        raohe.core.pack_instance_64(m, mat_id, tint, emissive_scale, flags, mut scene.prototypes[i].instances)
+        let row = scene.prototypes[i].instance_bounds.len()
+        extend_cluster(mut scene.prototypes[i].clusters, row, bounds)
+        scene.prototypes[i].instance_bounds.push(bounds)
+    }
+}

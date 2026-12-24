@@ -1,0 +1,156 @@
+namespace raohe
+
+pub const ABI_VERSION: u32 = 1
+pub const PACKET_MAGIC: u32 = 0x52414f48
+pub const HEADER_WORDS: u64 = 16
+pub const HEADER_BYTES: u32 = 64
+pub const COMMAND_WORDS: u64 = 8
+pub const COMMAND_BYTES: u32 = 32
+pub const FRAME_UBO_WORDS: u64 = 148
+pub const FRAME_UBO_BYTES: u32 = 592
+pub const MATERIAL_TEXELS: u64 = 6
+
+pub const STATUS_OK: u32 = 0
+pub const STATUS_MORE: u32 = 1
+pub const STATUS_NEED_ASSET: u32 = 2
+pub const STATUS_READY: u32 = 3
+pub const STATUS_OVERFLOW: u32 = 4
+pub const STATUS_ERROR: u32 = 5
+
+pub const CMD_CREATE_BUFFER: u32 = 1
+pub const CMD_UPLOAD_BUFFER: u32 = 2
+pub const CMD_CREATE_VAO: u32 = 3
+pub const CMD_CREATE_TEXTURE: u32 = 4
+pub const CMD_UPLOAD_TEXTURE: u32 = 5
+/// FBO, colour, depth, first cube face, mip, number of consecutive
+/// colour attachments (zero means one, three for cube filtering).
+pub const CMD_CREATE_FBO: u32 = 6
+pub const CMD_CREATE_PROGRAM: u32 = 7
+pub const CMD_SET_PIPELINE: u32 = 8
+pub const CMD_BEGIN_PASS: u32 = 9
+pub const CMD_SET_VIEWPORT: u32 = 10
+pub const CMD_SET_SCISSOR: u32 = 11
+pub const CMD_BIND_UBO: u32 = 12
+pub const CMD_BIND_TEXTURES: u32 = 13
+pub const CMD_DRAW_INDEXED: u32 = 14
+pub const CMD_DRAW_INSTANCED: u32 = 15
+pub const CMD_DRAW_ARRAYS: u32 = 16
+pub const CMD_BLIT: u32 = 17
+pub const CMD_GEN_MIPS: u32 = 18
+pub const CMD_END_PASS: u32 = 19
+pub const CMD_DESTROY: u32 = 20
+pub const CMD_REQUEST_IMAGE: u32 = 21
+pub const CMD_RASTER_SIGN: u32 = 22
+pub const CMD_SET_HUD: u32 = 23
+pub const CMD_AUDIO_EVENT: u32 = 24
+
+/// Each row in the fragment shader's RGBA32F texture is six texels wide.
+/// Column 4 holds numeric integer values converted to floats on upload.
+@derive(Copy)
+pub struct MaterialDef {
+    pub base_color: raohe.core.Vec3 = raohe.core.Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub opacity: f32 = 1.0
+    pub emissive: raohe.core.Vec3 = raohe.core.Vec3 {}
+    pub emissive_mirror_scale: f32 = 1.0
+    pub roughness: f32 = 0.5
+    pub metallic: f32 = 0.0
+    pub porosity: f32 = 0.0
+    pub wet_coat_strength: f32 = 0.0
+    pub uv_scale: raohe.core.Vec2 = raohe.core.Vec2 { x: 1.0, y: 1.0 }
+    pub uv_bias: raohe.core.Vec2 = raohe.core.Vec2 {}
+    pub tex_source: u32 = 0
+    pub tex_layer: u32 = 0
+    pub shader_mode: u32 = 0
+    pub flags: u32 = 0
+    pub sss_tint: raohe.core.Vec3 = raohe.core.Vec3 {}
+    pub extra_param: f32 = 0.0
+}
+
+pub struct MaterialTable { pub rows: Vec<MaterialDef> }
+
+pub fn MaterialTable.new() -> MaterialTable { MaterialTable { rows: [] } }
+pub fn MaterialTable.add(mut table: MaterialTable, mat: MaterialDef) -> u16 {
+    let index = table.rows.len()
+    assert index <= std.u16.MAX
+    table.rows.push(mat)
+    index.to_u16()
+}
+
+pub fn MaterialTable.pack_f32(table: MaterialTable, mut out: Vec<f32>) {
+    out.clear()
+    out.reserve(table.rows.len() * MATERIAL_TEXELS * 4)
+    for m in table.rows {
+        let row: [f32; 24] = [
+            m.base_color.x, m.base_color.y, m.base_color.z, m.opacity,
+            m.emissive.x, m.emissive.y, m.emissive.z, m.emissive_mirror_scale,
+            m.roughness, m.metallic, m.porosity, m.wet_coat_strength,
+            m.uv_scale.x, m.uv_scale.y, m.uv_bias.x, m.uv_bias.y,
+            m.tex_source.to_f32(), m.tex_layer.to_f32(), m.shader_mode.to_f32(), m.flags.to_f32(),
+            m.sss_tint.x, m.sss_tint.y, m.sss_tint.z, m.extra_param
+        ]
+        for value in row { out.push(value) }
+    }
+}
+
+/// FrameUBO at binding 0. Six mat4, seven vec4, then five vec4 array elements.
+/// All fields naturally start on a std140 four-word boundary.
+@repr(C) @align(16) @derive(Copy)
+pub struct FrameUbo {
+    pub u_view: raohe.core.Mat4
+    pub u_proj: raohe.core.Mat4
+    pub u_view_proj: raohe.core.Mat4
+    pub u_inv_view_proj: raohe.core.Mat4
+    pub u_prev_view_proj: raohe.core.Mat4
+    pub u_mirror_view_proj: raohe.core.Mat4
+    pub u_cam_pos: raohe.core.Vec4
+    pub u_viewport: raohe.core.Vec4
+    pub u_jitter: raohe.core.Vec4
+    pub u_params: raohe.core.Vec4
+    pub u_player: raohe.core.Vec4
+    pub u_grid_origin: raohe.core.Vec4
+    pub u_grid_inv_extent: raohe.core.Vec4
+    pub u_footsteps: [raohe.core.Vec4; 5]
+    /// Centre of the environment cube bound for this pass.
+    pub u_probe: raohe.core.Vec4
+}
+
+pub fn FrameUbo.new() -> FrameUbo {
+    let m = raohe.core.identity()
+    let zero = raohe.core.Vec4 {}
+    FrameUbo {
+        u_view: m, u_proj: m, u_view_proj: m, u_inv_view_proj: m, u_prev_view_proj: m, u_mirror_view_proj: m,
+        u_cam_pos: zero, u_viewport: raohe.core.v4(1.0, 1.0, 1.0, 1.0),
+        u_jitter: zero, u_params: raohe.core.v4(1.0, 0.0, 0.0, 0.0), u_player: zero,
+        u_grid_origin: raohe.core.v4(-18.8, -0.4, -75.2, 0.0),
+        u_grid_inv_extent: raohe.core.v4(1.0 / 37.6, 1.0 / 17.6, 1.0 / 97.6, 0.0),
+        u_footsteps: [zero; 5], u_probe: zero
+    }
+}
+
+priv fn put_vec4(mut dst: [u32], at: u64, v: raohe.core.Vec4) {
+    dst[at] = v.x.to_bits()
+    dst[at + 1] = v.y.to_bits()
+    dst[at + 2] = v.z.to_bits()
+    dst[at + 3] = v.w.to_bits()
+}
+
+pub fn FrameUbo.pack_words(frame: FrameUbo, mut out: [u32]) {
+    assert out.len() >= FRAME_UBO_WORDS
+    for i in 0..16 {
+        out[i] = frame.u_view.m[i].to_bits()
+        out[16 + i] = frame.u_proj.m[i].to_bits()
+        out[32 + i] = frame.u_view_proj.m[i].to_bits()
+        out[48 + i] = frame.u_inv_view_proj.m[i].to_bits()
+        out[64 + i] = frame.u_prev_view_proj.m[i].to_bits()
+        out[80 + i] = frame.u_mirror_view_proj.m[i].to_bits()
+    }
+    put_vec4(mut out, 96, frame.u_cam_pos)
+    put_vec4(mut out, 100, frame.u_viewport)
+    put_vec4(mut out, 104, frame.u_jitter)
+    put_vec4(mut out, 108, frame.u_params)
+    put_vec4(mut out, 112, frame.u_player)
+    put_vec4(mut out, 116, frame.u_grid_origin)
+    put_vec4(mut out, 120, frame.u_grid_inv_extent)
+    for i in 0..5 { put_vec4(mut out, 124 + 4 * i, frame.u_footsteps[i]) }
+    put_vec4(mut out, 144, frame.u_probe)
+}

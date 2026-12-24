@@ -4,8 +4,7 @@
 export async function profile(page,width=1920){
   await page.setViewportSize({width,height:Math.round(width*9/16)})
   const result=await page.evaluate(async()=>{
-    const {walk,renderer}=market
-    const gl=renderer.getContext(),pixel=new Uint8Array(4)
+    const {gl,stats}=market, pixel=new Uint8Array(4)
     const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>{
       gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pixel)
       resolve()
@@ -19,19 +18,19 @@ export async function profile(page,width=1920){
     }
     const rows=[]
     for(const [route,pose] of Object.entries(routes)){
-      walk.jump(pose(0))
+      market.jump(pose(0))
       for(let i=0;i<38;i++)await frame()
       const times=[]
       let draws=0,triangles=0
       let last=performance.now()
       for(let i=0;i<148;i++){
-        walk.jump(pose(i/147))
+        market.jump(pose(i/147))
         await frame()
         const now=performance.now()
         times.push(now-last)
         last=now
-        draws+=renderer.info.render.calls
-        triangles+=renderer.info.render.triangles
+        draws+=stats.draws
+        triangles+=stats.triangles
       }
       times.sort((a,b)=>a-b)
       const n=times.length
@@ -44,38 +43,28 @@ export async function profile(page,width=1920){
   console.table(result)
 }
 
-// Feed a slow stretch followed by a clean 60 Hz stretch into the actual
-// controller. Keep rendering the real HDR targets, including MSAA changes.
+// Replay slow and fast frame intervals through QualityState in Blood.
+// Each transition ends the replay batch so we render every target size.
 export async function exerciseBudget(page){
   return page.evaluate(async()=>{
-    const {perf,renderer,camera,ctx}=market
-    if(ctx.compact)return null
-    const gl=renderer.getContext()
+    const {gl}=market, events=[]
     const initialWidth=gl.drawingBufferWidth
-    const atLion=Math.abs(camera.position.x-17.045)<.02
-    const record=perf.record
-    const events=[]
-    let time=performance.now()+30000,ms=38
-    perf.record=()=>{
-      for(let i=0;i<10;i++){
-        time+=ms
-        if(record(time,ms)){
-          events.push([perf.tier,perf.scale,perf.samples])
-          return true
-        }
+    const atLion=Math.abs(market.pose[0]-17.045)<.02
+    async function run(ms,frames) {
+      market.replay(ms,48)
+      for(let i=0;i<frames;i++) {
+        await new Promise(requestAnimationFrame)
+        const last=events.at(-1)
+        if (!last || last[0]!==market.tier || last[1]!==market.scale)
+          events.push([market.tier,market.scale,market.samples,gl.drawingBufferWidth])
       }
-      return false
-    }
-    const frames=async n=>{
-      for(let i=0;i<n;i++)await new Promise(resolve=>requestAnimationFrame(resolve))
     }
     try{
-      await frames(40)
+      await run(38,12)
       const reduced=gl.drawingBufferWidth
-      ms=1000/60
-      await frames(195)
+      await run(1000/60,48)
       return {events,atLion,initialWidth,reduced,final:gl.drawingBufferWidth,
-        error:gl.getError(),lost:gl.isContextLost(),restored:perf.tier===0 && perf.samples===2}
-    }finally{perf.record=record}
+        error:gl.getError(),lost:gl.isContextLost(),restored:market.tier===0 && market.samples===2}
+    }finally{market.replay(0,0)}
   })
 }

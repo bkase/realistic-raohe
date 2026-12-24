@@ -1,0 +1,261 @@
+namespace raohe.stalls
+
+@derive(Copy)
+priv struct Tarp {
+    back: f32, lip: f32, width: f32, eave: f32, rise: f32
+    tilt: f32, sag: f32, hem: f32, center: bool, phase: f32
+}
+
+priv fn canopy(a: Tarp, u: f32, t: f32) -> raohe.core.Vec3 {
+    let x = (u - 0.5) * a.width
+    let ridge = if a.center { 1.0 - (2.0 * t - 1.0).abs() } else { 1.0 - t }
+    let slack = (PI * u).sin() * (PI * t).sin()
+    let ripple = (9.0 * PI * u + t).sin() * 0.012 + (27.0 * PI * u + 0.81 * t).cos() * 0.009
+    v(x, a.eave + ridge * a.rise - a.tilt * x - a.sag * slack + ripple - 0.052 * (PI * u).sin(),
+        a.back + (a.lip - a.back) * t)
+}
+
+priv fn hem_point(a: Tarp, u: f32, t: f32, along: f32, drop: f32) -> raohe.core.Vec3 {
+    let wave = (u * 124.0 + (1.0 - drop) * 1.7 + a.phase).sin() + 0.46 * (u * 81.0 - (1.0 - drop) * 2.0).cos()
+    canopy(a, u, t).add(v(0.0, -drop * (a.hem + 0.035 * (along * PI).sin() + 0.013 * (17.0 * u + a.phase).sin()),
+        drop * (0.017 * wave + 0.024 * (u * 32.0).sin())))
+}
+
+priv fn tarp_mesh(mut s: raohe.geometry.SceneBuilder, k: Kit, a: Tarp, tint: u16, stripe: bool, water: u16) {
+    let count: u64 = if stripe { 14 } else { 10 }
+    let span = 1.0 / count.to_f32()
+    for i in 0..count {
+        let start = i.to_f32() * span
+        let m = if stripe && i % 2 == 0 { k.cream } else { tint }
+        s.key.lod_tier = 0
+        patch(mut s, m, 4, 10, true, start, span) { u, t => canopy(a, start + u * span, t) }
+        for t in [0.0f32, 1.0f32] {
+            if !a.center && t == 0.0 { continue }
+            patch(mut s, m, 8, 3, t > 0.0, start, span) { u, drop =>
+                hem_point(a, start + u * span, t, u, drop)
+            }
+            s.key.lod_tier = 2
+            let edge = [v(0.0, 0.0, 0.0); 9]
+            for j in 0..9 {
+                let u = j.to_f32() / 8.0
+                edge[j] = hem_point(a, start + u * span, t, u, 1.0)
+            }
+            bend(mut s, if stripe { k.cream } else { k.ink }, edge, 0.0038, 4, 1)
+            if i % 2 == 0 {
+                fleck(mut s, k.ids, k.steel, edge[4].sub(v(0.0, 0.006, 0.0)), v(0.004, 0.008, 0.004))
+            }
+            s.key.lod_tier = 0
+        }
+    }
+    for t in [0.0f32, 1.0f32] {
+        let offset = v(0.0, 0.08, 0.0)
+        rod(mut s, k.dark, canopy(a, 0.0, t).sub(offset), canopy(a, 1.0, t).sub(offset), 0.024, 10)
+    }
+    for u in [0.02f32, 0.35f32, 0.67f32, 0.98f32] {
+        let offset = v(0.0, 0.049, 0.0)
+        let mid = canopy(a, u, 0.5).sub(offset)
+        rod(mut s, k.dark, canopy(a, u, 0.0).sub(offset), mid, 0.014)
+        rod(mut s, k.dark, mid, canopy(a, u, 1.0).sub(offset), 0.014)
+    }
+    // Accumulation only in the slack of the unpitched middle, away from
+    // the high spine of the island stalls.
+    if !a.center && a.sag > 0.15 {
+        let t = 0.5 + (a.rise / (PI * a.sag)).min(1.0) * 0.32
+        rain_pool(mut s, water, canopy(a, 0.49, t).add(v(0.0, 0.027, 0.0)), 0.316, 0.159)
+    }
+    shelter(mut s, v(0.0, a.eave + 0.061, (a.back + a.lip) * 0.5), a.width, a.lip - a.back)
+}
+
+priv fn framing(mut s: raohe.geometry.SceneBuilder, k: Kit, a: Tarp, w: f32, front: f32) {
+    let top = if a.center { a.eave } else { a.eave + a.rise }
+    let rail = a.eave - 0.088
+    for side in SIDES {
+        let x = side * (w * 0.5 - 0.088)
+        let end = v(x, a.eave - 0.057, a.lip - 0.04)
+        rod(mut s, k.dark, v(x, 0.083, -front + 0.088), v(x, top - 0.054, -front + 0.088), 0.029, 8)
+        rod(mut s, k.steel, v(x, 0.067, front - 0.118), v(x, a.eave - 0.051, front - 0.118), 0.022, 8)
+        rod(mut s, k.dark, v(x, a.eave - 0.344, front - 0.118), end, 0.016)
+        rod(mut s, k.dark, v(x, a.eave - 0.301, front - 0.118), v(x, a.eave - 0.062, front - 0.601), 0.012)
+        rod(mut s, k.dark, v(x, top - 0.08, -front + 0.088), end, 0.015)
+        for j in 0..3 { post(mut s, k.dark, v(x, 0.651 + 0.644 * j.to_f32(), front - 0.118), 0.031, 0.055) }
+        let anchor = canopy(a, (side + 1.0) * 0.5, 1.0)
+        rod(mut s, k.ink, anchor, v(x, rail - 0.34, front - 0.118), 0.005)
+        hoop(mut s, k.brass, anchor, 0.022, 0.004, 10)
+    }
+    slab(mut s, k.dark, v(0.0, rail, front - 0.118), w - 0.103, 0.037, 0.045)
+    slab(mut s, k.dark, v(0.0, rail + 0.085, 0.032), w - 0.122, 0.04, 0.04)
+    if a.center { slab(mut s, k.dark, v(0.0, rail, -front + 0.088), w - 0.096, 0.051, 0.045) }
+    bend(mut s, k.ink, [v(-w * 0.46, rail, front - 0.118), v(-w * 0.316, rail - 0.133, front - 0.202),
+        v(0.021, rail + 0.069, front - 0.243), v(w * 0.332, rail - 0.026, front - 0.32),
+        v(w * 0.46, rail, front - 0.118)], 0.0065)
+}
+
+priv fn lantern(mut s: raohe.geometry.SceneBuilder, k: Kit, x: f32, top: f32, z: f32, rad: f32, mut r: raohe.core.Rng) {
+    let y = top - rad * 1.51 - r.range(0.0, 0.11)
+    rod(mut s, k.ink, v(x, top, z), v(x, y + rad * 1.15, z), 0.005)
+    let profile = [q(0.0, 0.0); 25]
+    for i in 0..25 {
+        let a = (i.to_f32() / 24.0 - 0.5) * PI * 0.78
+        profile[i] = q(rad * a.cos() * (if i % 2 == 1 { 0.966 } else { 1.0 }), 1.21 * rad * a.sin())
+    }
+    vessel(mut s, k.silk, v(x, y, z), profile, 18)
+    for side in SIDES { post(mut s, k.brass, v(x, y + side * rad * 1.133, z), rad * 0.392, 0.039) }
+    let knot = y - rad * 1.32
+    post(mut s, k.brass, v(x, knot, z), 0.027, 0.036)
+    vessel(mut s, k.red, v(x, knot, z), [q(0.026, -0.12), q(0.012, -0.026), q(0.013, -0.012)], 10)
+    lamp(mut s, v(x, y, z), 0xff420e, 0.9, 2.2)
+}
+
+priv fn pendant(mut s: raohe.geometry.SceneBuilder, k: Kit, p: raohe.core.Vec3, top: f32, warm: bool) {
+    pose(mut s, p)
+    rod(mut s, k.ink, v(0.0, top - p.y, 0.0), v(0.0, 0.077, 0.0), 0.006)
+    post(mut s, k.ink, v(0.0, 0.082, 0.0), 0.026, 0.071)
+    vessel(mut s, k.steel, v(0.0, 0.0, 0.0), [q(0.091, 0.032), q(0.091, 0.039), q(0.036, 0.074)], 16)
+    hoop(mut s, k.steel, v(0.0, 0.032, 0.0), 0.091, 0.005)
+    prop(mut s, k.ids.sphere_impostor_bulb, if warm { k.bulb } else { k.cool }, v(0.0, 0.004, 0.0), v(0.047, 0.061, 0.047))
+    lamp(mut s, v(0.0, -0.011, 0.0), if warm { 0xffc88e } else { 0xc8ddff }, 1.98, 3.36, true)
+    s.pop_mat()
+}
+
+priv fn fluorescent(mut s: raohe.geometry.SceneBuilder, k: Kit, x: f32, y: f32, front: f32, rail: f32, cool: bool) {
+    let z = front - 0.36
+    let color: u32 = if cool { 0xaed7ff } else { 0xffe7c5 }
+    slab(mut s, k.dark, v(x, y + 0.027, z), 1.408, 0.033, 0.099)
+    for a in SIDES {
+        let p = v(x, y, z + 0.023 * a)
+        pose(mut s, p, 0.0, 0.0, PI * 0.5)
+        post(mut s, if cool { k.tube } else { k.warm_tube }, v(0.0, 0.0, 0.0), 0.017, 1.355, 10)
+        s.pop_mat()
+        slab(mut s, k.paper, v(x + a * 0.683, y, z), 0.022, 0.046, 0.099)
+        rod(mut s, k.ink, v(x + 0.55 * a, y + 0.034, z), v(x + 0.55 * a, rail, front - 0.118), 0.009)
+    }
+    // Integrate the 1.355 m line with three samples on the point-lamp ABI.
+    // The middle one owns the downward shadow, total power stays at 3.34.
+    for a in SIDES { lamp(mut s, v(x + a * 0.5248, y - 0.024, z), color, 0.928, 3.61) }
+    lamp(mut s, v(x, y - 0.024, z), color, 1.484, 3.61, true)
+}
+
+priv fn price_card(mut s: raohe.geometry.SceneBuilder, k: Kit, mat: u16, p: raohe.core.Vec3, yaw: f32, roll: f32, w: f32, rail: f32) {
+    pose(mut s, p, yaw, -0.044, roll)
+    let h = w * 0.6
+    slab(mut s, k.paper, v(0.0, 0.0, 0.0), w + 0.009, h + 0.011, 0.009)
+    face(mut s, mat, v(0.0, 0.0, 0.0052), w, h)
+    for side in SIDES {
+        let x = side * w * 0.414
+        let y = h * 0.5 - 0.012
+        slab(mut s, k.dark, v(x, y, 0.006), 0.046, 0.031, 0.019)
+        bend(mut s, k.steel, [v(x - 0.017, y, 0.017), v(x - 0.011, y + 0.045, 0.009),
+            v(x + 0.011, y + 0.045, 0.009), v(x + 0.017, y, 0.017)], 0.002, 4)
+        rod(mut s, k.ink, v(x, y + 0.044, 0.01), v(x - 0.015, rail - p.y, -0.084), 0.0034)
+    }
+    s.pop_mat()
+}
+
+priv fn lightbox(mut s: raohe.geometry.SceneBuilder, k: Kit, mat: u16, p: raohe.core.Vec3, w: f32, h: f32, yaw: f32, color: u32, power: f32) {
+    pose(mut s, p, yaw)
+    slab(mut s, k.ink, v(0.0, 0.0, 0.0), w + 0.061, h + 0.055, 0.124, 0.012)
+    face(mut s, mat, v(0.0, 0.0, 0.064), w, h)
+    for side in SIDES {
+        slab(mut s, k.steel, v(0.0, side * (h * 0.5 + 0.016), 0.059), w + 0.043, 0.009, 0.012)
+        for dir in SIDES {
+            fleck(mut s, k.ids, k.brass, v(side * (w * 0.5 - 0.038), dir * (h * 0.5 + 0.015), 0.066),
+                v(0.008, 0.008, 0.005))
+        }
+    }
+    lamp(mut s, v(0.0, 0.0, 0.16), color, power, 3.23)
+    s.pop_mat()
+}
+
+priv fn marquees(mut s: raohe.geometry.SceneBuilder, k: Kit, st: raohe.world.Stall, a: Tarp, signs: Signs, title: u16, mut r: raohe.core.Rng) {
+    let w = st.w
+    let front = st.d * 0.5
+    let side = st.side.to_f32()
+    let pepper = st.menu == 0 && st.center
+    let high = pepper || st.index % 4 == 2 || (st.index % 4 == 0 && !st.center)
+    let sw = w * r.range(0.614, 0.825)
+    let sh = sw * r.range(0.171, 0.221)
+    let x = (w - sw - 0.222) * r.range(-0.5, 0.5)
+    let y = if high { a.eave + sh * 0.5 - 0.015 } else { a.eave - sh * 0.5 + 0.008 }
+    let z = if high { a.lip - 0.066 } else { front + 0.061 }
+    lightbox(mut s, k, title, v(x, y, z), sw, sh, 0.0, signs.light, 2.05)
+    for dir in SIDES {
+        let dx = x + dir * (sw * 0.5 - 0.038)
+        rod(mut s, k.dark, v(dx, y, z - 0.06), v(dx, a.eave - 0.097, if high { z - 0.483 } else { front - 0.118 }), 0.016)
+    }
+    if st.center {
+        lightbox(mut s, k, title, v(0.0, a.eave - 0.266, -front - 0.059), 2.405, r.range(0.388, 0.447), PI, signs.light, 1.39)
+        let sy = a.eave - 0.105 + (if pepper { 0.174 } else { 0.0 })
+        lightbox(mut s, k, title, v(side * (w * 0.5 - 0.053), sy, 0.0), if pepper { 2.44 } else { st.d },
+            if pepper { 0.586 } else { 0.443 }, side * PI * 0.5, signs.light, 1.37)
+        if pepper {
+            for dir in SIDES {
+                slab(mut s, k.steel, v(w * 0.5 - 0.068, 1.603, 0.851 * dir), 0.046, 1.724, 0.052)
+                rod(mut s, k.dark, v(w * 0.5 - 0.068, 2.411, dir * 0.853), v(w * 0.5 - 0.068, 2.58, dir * 1.202), 0.014)
+            }
+            slab(mut s, k.steel, v(w * 0.5 - 0.011, 2.35, 0.414), 0.047, 0.037, 1.01)
+            price_card(mut s, k, signs.price, v(w * 0.5 + 0.042, 2.044, 0.396), PI * 0.5, -0.014, 0.822, 2.35)
+            lamp(mut s, v(w * 0.5 + 0.39, 2.295, 0.442), 0xfff6e0, 0.67, 1.52)
+        }
+    } else if st.index % 3 != 0 || st.menu == 0 {
+        let cx = w * side * 0.237
+        let cy = a.eave - 0.519
+        price_card(mut s, k, signs.price, v(cx, cy, a.lip - 0.15), side * (0.72 + 0.13 * (st.menu % 3).to_f32()),
+            0.147 * (st.index.to_f32() * 5.2).sin(), 0.518 + 0.042 * (st.index % 3).to_f32(), a.eave - 0.088)
+        lamp(mut s, v(cx, cy + 0.02, a.lip + 0.2), 0xffeacf, 0.28, 1.12)
+    }
+}
+
+priv fn awning(mut s: raohe.geometry.SceneBuilder, k: Kit, st: raohe.world.Stall, signs: Signs, title: u16, colors: [u16], water: u16, mut r: raohe.core.Rng) {
+    let front = st.d * 0.5
+    let pepper = st.menu == 0 && st.center
+    let tint = if pepper { colors[9] } else { colors[r.pick_u64(9)] }
+    let striped = !pepper && r.next_f32() < 0.54
+    let width = st.w + r.range(0.052, 0.154)
+    let eave: f32 = if pepper { 2.75 } else { r.range(2.36, 2.766) - (if st.center { 0.044 } else { 0.0 }) }
+    let a = Tarp { width, eave, center: st.center, phase: st.index.to_f32(),
+        rise: if st.center { r.range(0.252, 0.478) } else { r.range(0.241, 0.605) },
+        lip: front + (if st.center { r.range(0.284, 0.589) } else { r.range(0.34, 0.934) }),
+        back: -front - (if st.center { r.range(0.22, 0.36) } else { 0.07 }),
+        tilt: r.range(-0.05, 0.045), sag: r.range(0.045, 0.201), hem: r.range(0.094, 0.199) }
+    s.key.lod_tier = 0
+    tarp_mesh(mut s, k, a, tint, striped, water)
+    framing(mut s, k, a, st.w, front)
+    marquees(mut s, k, st, a, signs, title, mut r)
+    let rail = eave - 0.088
+    let dir: f32 = if st.index % 2 == 1 { -1.0 } else { 1.0 }
+    let bx = dir * (st.w * 0.5 - 0.087)
+    if st.index % 4 != 2 || st.menu == 1 {
+        let p = v(bx, eave - 0.69, front + 0.082)
+        slab(mut s, if st.menu == 1 { k.blue } else { k.red }, p, 0.327, 0.932, 0.014)
+        face(mut s, signs.vertical, p.add(v(0.0, 0.0, 0.009)), 0.317, 0.903)
+        rod(mut s, k.ink, p.add(v(-0.19, 0.486, 0.0)), p.add(v(0.19, 0.486, 0.0)), 0.015)
+        rod(mut s, k.ink, p.add(v(0.0, 0.486, 0.0)), v(bx, rail, front - 0.118), 0.009)
+    }
+    if st.index % 3 == 1 || pepper || st.menu == 7 {
+        let x = -dir * (st.w * 0.5 - 0.222)
+        let rad = r.range(0.115, 0.145)
+        lantern(mut s, k, x, eave - 0.083, a.lip - 0.112, rad, mut r)
+        if pepper || st.index % 5 == 0 { lantern(mut s, k, -x, eave - 0.085, a.lip - 0.11, 0.137, mut r) }
+    }
+    if st.index % 4 == 0 || st.center || st.menu == 4 {
+        for i in 0..3 {
+            let p = v((i.to_f32() - 1.0) * 0.93, (eave - 0.14).min(2.21) + r.range(0.0, 0.141), front - 0.316)
+            pendant(mut s, k, p, rail + 0.059, i != 2 || st.menu == 0)
+        }
+    } else {
+        for side in SIDES {
+            fluorescent(mut s, k, 0.819 * side, (eave - 0.126).min(2.224), front, rail, st.menu == 5 || st.index % 3 != 2)
+        }
+    }
+    s.key.lod_tier = 1
+    curtain(mut s, k.glass, k.steel, k.ink, v(-dir * (st.w * 0.5 - 0.096), rail, 0.023),
+        front * 1.813, eave - 1.002, PI * 0.5, r.range(0.0, 6.0))
+    if st.index % 3 != 0 {
+        curtain(mut s, k.glass, k.steel, k.ink, v(-st.w * 0.5 + 0.49, rail - 0.016, front + 0.029),
+            0.777, eave - 1.572, 0.0, r.range(0.0, 6.0))
+    }
+    if st.center || st.index % 4 == 2 {
+        curtain(mut s, k.glass, k.steel, k.ink, v(st.w * 0.199, rail, -front - 0.021),
+            st.w * 0.503, eave - 0.971, PI, r.range(0.0, 6.0))
+    }
+}

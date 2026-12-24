@@ -1,0 +1,9 @@
+Package {
+    name: "raohe"
+    toolchain: "0.0.21"
+    src: "src"
+    caps: []
+    ffi: Ffi {
+        symbols: ["rm_*"]
+    }
+}

@@ -1,0 +1,22 @@
+namespace raohe.core
+
+@derive(Copy)
+pub struct Rng { pub seed: u32 }
+
+pub fn Rng.new(seed: u32) -> Rng { Rng { seed } }
+
+/// Equivalent to (Math.imul(seed, 1664525) + 1013904223) >>> 0.
+pub fn Rng.next_f64(mut rng: Rng) -> f64 {
+    rng.seed = rng.seed.wrapping_mul(1664525).wrapping_add(1013904223)
+    rng.seed.to_f64() / 4294967296.0
+}
+
+pub fn Rng.next_f32(mut rng: Rng) -> f32 { rng.next_f64().to_f32() }
+
+pub fn Rng.range(mut rng: Rng, lo: f32, hi: f32) -> f32 {
+    (lo.to_f64() + (hi.to_f64() - lo.to_f64()) * rng.next_f64()).to_f32()
+}
+
+pub fn Rng.pick_u64(mut rng: Rng, n: u64) -> u64 {
+    (rng.next_f64() * n.to_f64()).to_u64()
+}

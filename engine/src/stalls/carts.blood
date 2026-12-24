@@ -1,0 +1,174 @@
+namespace raohe.stalls
+
+pub const STALL_SEED: u32 = 0xbef18
+
+priv fn prep(mut s: raohe.geometry.SceneBuilder, k: Kit, st: raohe.world.Stall, h: f32, mut r: raohe.core.Rng) {
+    let z = st.d * 0.5 - 0.375
+    let near = st.w * 0.5 - 0.376
+    let cold = st.menu == 5 || st.menu == 6 || st.menu == 7 || st.menu == 12
+    s.key.lod_tier = 2
+    pose(mut s, v(0.855, h, z + 0.052), (st.index.to_f32() * 6.58 + 1.27).sin() * 0.115)
+    slab(mut s, k.bamboo, v(0.0, 0.019, 0.0), 0.354, 0.038, 0.387, 0.014)
+    if cold {
+        for j in 0..3 {
+            let dz = (j.to_f32() - 1.0) * 0.124
+            post(mut s, k.steel, v(0.0, 0.102, dz), 0.059, 0.123, 16)
+            post(mut s, [k.tea, k.orange, k.berry][j], v(0.0, 0.166, dz), 0.058, 0.006)
+            hoop(mut s, k.steel, v(0.0, 0.169, dz), 0.06, 0.003)
+            rod(mut s, k.steel, v(0.0, 0.159, dz), v(0.081, 0.221, dz - 0.036), 0.004)
+        }
+    } else {
+        garnish(mut s, k, v(0.036, 0.041, -0.024), 0.08, 27, mut r)
+        if st.menu == 0 {
+            for j in 0..3 {
+                let p = v(-0.1, 0.064, -0.137 + 0.082 * j.to_f32())
+                prop(mut s, k.ids.bun, k.white, p, v(0.084, 0.082, 0.074), j.to_f32())
+                for i in 0..8 {
+                    let a = i.to_f32() * PI * 0.25
+                    fleck(mut s, k.ids, k.white, p.add(v(0.01 * a.sin(), 0.024, 0.01 * a.cos())), v(0.004, 0.005, 0.011), a)
+                }
+            }
+        } else {
+            for j in 0..5 {
+                let x = -0.137 + 0.017 * j.to_f32()
+                let spice = st.menu == 3 || st.menu == 4
+                bend(mut s, if spice { k.berry } else { k.dark_leaf }, [v(x + 0.014, 0.046, -0.147),
+                    v(x + 0.006, 0.049, -0.078), v(x, 0.045, 0.01)], if spice { 0.008 } else { 0.005 })
+                rod(mut s, if spice { k.dark_leaf } else { k.garlic }, v(x, 0.045, 0.01), v(x - 0.009, 0.044, 0.043), 0.005)
+            }
+        }
+        pose(mut s, v(0.0, 0.043, 0.124), 0.153)
+        slab(mut s, k.clean, v(0.0, 0.0, 0.0), 0.143, 0.006, 0.067, 0.002)
+        rod(mut s, k.ink, v(0.064, 0.005, 0.022), v(0.173, 0.009, 0.023), 0.013, 8)
+        s.pop_mat()
+    }
+    s.pop_mat()
+    let count: u64 = if st.menu == 0 || st.menu == 5 { 2 } else if st.menu == 4 || st.menu == 2 { 3 } else { 4 }
+    for j in 0..count {
+        let p = v(0.716 + j.to_f32() * 0.111 + r.range(0.0, 0.017), h, z - 0.263 + r.range(0.0, 0.034))
+        bottle(mut s, k, p, [k.sauce, k.yolk, k.tea, k.syrup][j], if j % 2 == 0 { k.red } else { k.gold }, r.range(0.86, 1.18))
+    }
+    sticks(mut s, k, v(near, h, z + 0.199), cold, 31, mut r)
+    for j in 0..8 {
+        prop(mut s, k.ids.bowl, if st.index % 5 == 1 { k.clean } else { k.porcelain },
+            v(near, h + 0.04 + j.to_f32() * 0.017, z - 0.037), v(0.166, 0.16, 0.166))
+    }
+}
+
+priv fn back_counter(mut s: raohe.geometry.SceneBuilder, k: Kit, st: raohe.world.Stall, signs: Signs, mut r: raohe.core.Rng) {
+    let front = st.d * 0.5
+    let dir: f32 = if st.index % 2 == 0 { -1.0 } else { 1.0 }
+    let x = dir * (st.w * 0.5 - 0.283)
+    let z = -front + (if st.center { 0.164 } else { 0.211 })
+    let level: f32 = if st.center { 0.858 } else { 0.827 }
+    s.key.lod_tier = 1
+    lpg(mut s, k, x, dir, front)
+    let count: u64 = if st.index % 4 == 0 { 3 } else { 1 }
+    for i in 0..count {
+        let y = 0.211 + 0.056 * i.to_f32()
+        let color = if st.index % 2 == 0 { k.blue } else { k.red }
+        prop(mut s, k.ids.stool, color, v(-x, y, -0.112), v(0.38, 0.422, 0.38))
+        slab(mut s, k.ink, v(-x, y + 0.212, -0.112), 0.086, 0.002, 0.028)
+    }
+    contact(mut s, -x, -0.112, 0.559, 0.552, 0.49)
+    if !st.center {
+        let y = r.range(1.828, 1.941)
+        slab(mut s, k.dark, v(0.0, y, z), st.w - 0.209, 0.043, 0.274)
+        for a in SIDES {
+            rod(mut s, k.dark, v(a * (st.w * 0.5 - 0.16), level, z), v(a * (st.w * 0.5 - 0.16), y, z), 0.019)
+        }
+        for i in 0..7 {
+            let p = v((i.to_f32() - 3.0) * 0.223, y + 0.022, z + 0.042 * (i.to_f32() * 7.3).sin())
+            if (i + st.index) % 4 == 0 {
+                post(mut s, k.steel, p.add(v(0.0, 0.066, 0.0)), 0.062, 0.132)
+                post(mut s, k.ink, p.add(v(0.0, 0.139, 0.0)), 0.063, 0.014)
+            } else { bottle(mut s, k, p, if i % 2 == 1 { k.sauce } else { k.tea }, k.red, r.range(0.74, 1.26)) }
+        }
+        let sx = dir * (st.w * 0.5 - 0.429)
+        slab(mut s, k.ink, v(sx, 1.388, z - 0.129), 0.607, 0.695, 0.039)
+        menu_board(mut s, signs, v(sx, 1.391, z - 0.102), 0.586, 0.347)
+        slab(mut s, k.steel, v(-sx, 1.627, z - 0.103), 0.617, 0.041, 0.028)
+        for j in 0..4 {
+            let dx = -sx + (j.to_f32() - 1.5) * 0.136
+            slab(mut s, k.paper, v(dx, 1.527, z - 0.087), 0.116, 0.192, 0.003)
+            slab(mut s, k.dark, v(dx, 1.61, z - 0.08), 0.028, 0.036, 0.012)
+            for n in 0..6 {
+                slab(mut s, k.dark, v(dx, 1.575 - n.to_f32() * 0.019, z - 0.084), r.range(0.032, 0.077), 0.002, 0.001)
+            }
+        }
+    }
+    s.key.lod_tier = 2
+    for a in SIDES {
+        let u = a * (st.w * 0.5 - 0.436)
+        crate(mut s, k, v(u, level, z), if a > 0.0 { k.red } else { k.teal }, 0.481, 0.286)
+        for j in 0..18 {
+            let p = v(u + r.range(-0.19, 0.19), level + r.range(0.109, 0.141), z + r.range(-0.109, 0.109))
+            if a > 0.0 { leaf(mut s, k, p, r.range(0.0, TAU), r.range(-0.86, 0.0), 0.071, 0.033) }
+            else { prop(mut s, k.ids.box_id, k.paper, p, v(0.078, 0.084, 0.029), r.next_f32(), -0.15) }
+        }
+        for j in 0..8 {
+            prop(mut s, k.ids.bowl, if a < 0.0 { k.steel } else { k.porcelain },
+                v(a * 0.7, level + 0.04 + j.to_f32() * 0.017, z), v(0.166, 0.16, 0.166))
+        }
+    }
+    if st.menu == 0 || st.menu == 9 || st.menu == 11 {
+        steamer(mut s, k, v(-0.258, level, z), 2 + st.index % 3)
+    } else if st.menu == 4 || st.menu == 1 || st.menu == 3 {
+        rice_cooker(mut s, k, v(-0.258, level, z))
+    } else {
+        post(mut s, k.clean, v(-0.258, level + 0.135, z), 0.153, 0.27, 22)
+        hoop(mut s, k.steel, v(-0.258, level + 0.27, z), 0.154, 0.005)
+    }
+    slab(mut s, k.clean, v(0.287, level + 0.054, z), 0.361, 0.108, 0.305, 0.019)
+    slab(mut s, k.dark, v(0.287, level + 0.109, z), 0.337, 0.004, 0.287)
+    for i in 0..14 {
+        let a = i.to_f32() * 2.4
+        let d = 0.03 * i.to_f32().sqrt()
+        leaf(mut s, k, v(0.287 + a.sin() * d, level + 0.121, z + a.cos() * d), a, -0.11, 0.073, 0.036)
+    }
+    hanging_tools(mut s, k, st)
+    exhaust(mut s, k, st)
+}
+
+/// Append the supplied layout in ID order. Only the structure consumes the
+/// street RNG. Details have private per-stall streams so adding a garnish
+/// never moves another stall's lights or shelter.
+pub fn build_stalls(mut scene: raohe.geometry.SceneBuilder, protos: raohe.geometry.PrototypeIds, stalls: [raohe.world.Stall], seed: u32 = STALL_SEED) {
+    if stalls.is_empty() { return }
+    let saved = scene.key
+    let r = raohe.core.Rng.new(seed)
+    let k = kit(mut scene, protos)
+    let colors = [0u16; 10]
+    let dye: [u32; 10] = [0xc12a22, 0x306e77, 0xe46617, 0x15539b, 0x982c26, 0x23525c, 0xd42d19, 0x22548c, 0x86455a, 0x251d19]
+    for i in 0..10 { colors[i] = fabric(mut scene, dye[i]) }
+    let enamel: [u32; 7] = [0x6d1012, 0xd1411b, 0x214348, 0x232325, 0x8a1712, 0x264a59, 0x9e321b]
+    let aprons = [0u16; 7]
+    for j in 0..7 { aprons[j] = painted(mut scene, enamel[j]) }
+    let water = water_material(mut scene)
+    let catalog: [Option<Signs>; 13] = [.None; 13]
+    let counts = [0u32; 13]
+    for st in stalls {
+        let id = st.menu.to_u64()
+        assert id < 13
+        if catalog[id].is_none() { catalog[id] = .Some(shop_signs(mut scene, st.menu)) }
+        let .Some(signs) = catalog[id] else { continue }
+        let alt = if st.menu == 0 { !st.center } else { counts[id] % 2 == 1 && !st.center }
+        let title = if alt { signs.alternate } else { signs.marquee }
+        counts[id] += 1
+        scene.key = raohe.geometry.BucketKey {}
+        pose(mut scene, v(st.x, 0.0, st.z), st.rot)
+        block(mut scene, 0.0, 0.0, st.w - 0.09, st.d)
+        let h = r.range(0.87, 0.9)
+        chassis(mut scene, k, st, h, aprons[r.pick_u64(7)])
+        awning(mut scene, k, st, signs, title, colors, water, mut r)
+        let height: f32 = if st.menu == 0 || st.menu == 7 { 0.462 } else { r.range(0.417, 0.626) }
+        casework(mut scene, k, st, h, height)
+        cart_signs(mut scene, k, st, h, h + height, signs, title)
+        let detail = raohe.core.Rng.new(seed ^ st.index.to_u32().wrapping_mul(671) ^ 997)
+        cook(mut scene, k, st, h, mut detail)
+        prep(mut scene, k, st, h, mut detail)
+        back_counter(mut scene, k, st, signs, mut detail)
+        scene.pop_mat()
+    }
+    scene.key = saved
+}

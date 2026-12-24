@@ -1,0 +1,734 @@
+namespace raohe.stalls
+
+// Cooking coordinates start on the work surface, 375 mm behind the lip.
+// The display case is to the cooktop's left in every stall.
+priv fn tray(mut s: raohe.geometry.SceneBuilder, k: Kit, x: f32, rack: bool = true) {
+    slab(mut s, k.clean, v(x, 0.013, 0.0), 0.737, 0.026, 0.544, 0.009)
+    for side in SIDES {
+        slab(mut s, k.steel, v(x + side * 0.363, 0.033, 0.0), 0.012, 0.042, 0.544)
+        slab(mut s, k.steel, v(x, 0.033, side * 0.266), 0.737, 0.042, 0.012)
+    }
+    if rack {
+        for i in 0..29 { slab(mut s, k.dark, v(x + (i.to_f32() - 14.0) * 0.024, 0.032, 0.0), 0.003, 0.003, 0.526) }
+    }
+}
+
+priv fn burner(mut s: raohe.geometry.SceneBuilder, k: Kit, x: f32, rad: f32) {
+    post(mut s, k.dark, v(x, 0.042, 0.0), rad, 0.084, 20)
+    post(mut s, k.ink, v(x, 0.09, 0.0), rad * 0.88, 0.038, 20)
+    hoop(mut s, k.flame, v(x, 0.11, 0.0), rad * 0.71, 0.008)
+    for i in 0..18 {
+        let a = TAU * i.to_f32() / 18.0
+        raohe.geometry.add_cone(mut s, v(x + rad * 0.71 * a.cos(), 0.126, rad * 0.71 * a.sin()), 0.009, 0.048, 6, k.flame)
+    }
+    lamp(mut s, v(x, 0.12, 0.0), 0x327bff, 0.3, 1.05)
+}
+
+priv fn bubbles(mut s: raohe.geometry.SceneBuilder, k: Kit, p: raohe.core.Vec3, rad: f32, count: u64, mut r: raohe.core.Rng) {
+    for i in 0..count {
+        let a = r.range(0.0, TAU)
+        let d = rad * r.next_f32().sqrt()
+        let b = r.range(0.002, 0.009)
+        let m = if i % 4 == 0 { k.syrup } else if rad > 0.27 { k.garlic } else { k.tea }
+        fleck(mut s, k.ids, m, p.add(v(a.cos() * d, 0.0, a.sin() * d)), v(b, 0.66 * b, b))
+    }
+}
+
+priv fn bun(mut s: raohe.geometry.SceneBuilder, k: Kit, p: raohe.core.Vec3, yaw: f32, roll: f32, mut r: raohe.core.Rng) {
+    pose(mut s, p, yaw, 0.06, roll)
+    let rad = r.range(0.061, 0.067)
+    // A flattened base, puffed shoulder and pinched centre under the sesame.
+    let seed = r.range(0.0, 20.0)
+    raohe.geometry.add_solid(mut s, v(0.0, 0.0, 0.0), k.bread, k.bread, 9, 1.35, seed) { c =>
+        let d = raohe.geometry.rounded(c, 2.35)
+        let p = v(d.x * rad, if d.y > 0.0 { 0.044 * d.y } else { 0.034 * (1.25 * d.y).max(-1.0) }, d.z * rad)
+        p.scaled(1.0 + 0.055 * lumps(p.scaled(24.0).add(v(seed, 0.0, seed)))).add(d.scaled(0.0007 * lumps(p.scaled(130.0))))
+    }
+    for i in 0..44 {
+        let a = r.range(0.0, TAU)
+        let d = 0.86 * r.next_f32().sqrt()
+        let point = v(a.cos() * rad * d, 0.0445 * (1.0 - d.pow(2.35)).max(0.0).pow(0.4255), a.sin() * rad * d)
+        fleck(mut s, k.ids, if i % 9 == 0 { k.crust } else { k.egg }, point, v(0.0021, 0.0009, 0.0013), r.range(0.0, PI))
+    }
+    s.pop_mat()
+}
+
+priv fn oven(mut s: raohe.geometry.SceneBuilder, k: Kit, x: f32, z: f32, rad: f32, mut r: raohe.core.Rng) {
+    pose(mut s, v(x, 0.0, z))
+    let zero = v(0.0, 0.0, 0.0)
+    // A clay jar sunk in a steel drum. Only its smoked shoulder shows.
+    vessel(mut s, k.pot, zero, [q(rad * 0.955, 0.003), q(rad * 0.97, 0.013), q(rad * 0.992, 0.18), q(rad * 0.992, 0.226)], 48)
+    vessel(mut s, k.clay, zero, [q(rad * 0.993, 0.216), q(rad * 0.985, 0.232), q(rad * 0.947, 0.257), q(rad * 0.838, 0.279),
+        q(rad * 0.741, 0.283), q(rad * 0.697, 0.225), q(rad * 0.641, 0.017)], 48)
+    for y in [0.022f32, 0.18f32, 0.226f32] {
+        hoop(mut s, k.steel, v(0.0, y, 0.0), rad * (if y < 0.1 { 0.965 } else { 0.992 }), 0.009, 40)
+    }
+    hoop(mut s, k.cast, v(0.0, 0.267, 0.0), rad * 0.679, 0.021, 48)
+    hoop(mut s, k.brass, v(0.0, 0.284, 0.0), rad * 0.742, 0.006, 32)
+    for side in SIDES {
+        pose(mut s, zero, side * 0.72)
+        slab(mut s, k.clean, v(0.0, 0.116, rad), 0.035, 0.198, 0.009)
+        for j in 0..3 { fleck(mut s, k.ids, k.dark, v(0.0, 0.041 + j.to_f32() * 0.057, rad + 0.006), v(0.006, 0.006, 0.004)) }
+        s.pop_mat()
+    }
+    post(mut s, k.coal, v(0.0, 0.025, 0.0), rad * 0.66, 0.016, 32)
+    for i in 0..38 {
+        let a = r.range(0.0, TAU)
+        let d = r.next_f32().sqrt() * rad * 0.614
+        chip(mut s, k.ids, [k.ink, k.ember, k.cast, k.coal][i % 4], v(d * a.cos(), 0.047, d * a.sin()), v(0.04, 0.028, 0.051), a)
+    }
+    for i in 0..8 {
+        let a = TAU * i.to_f32() / 8.0
+        let p = v(a.cos() * rad * 0.553, r.range(0.135, 0.181), a.sin() * rad * 0.553)
+        bun(mut s, k, p, -a, 1.78, mut r)
+    }
+    for i in 0..12 {
+        pose(mut s, zero, TAU * i.to_f32() / 12.0)
+        post(mut s, k.steel, v(0.0, 0.287, rad * 0.685), 0.006, 0.008, 7)
+        s.pop_mat()
+    }
+    lamp(mut s, v(0.0, 0.145, 0.0), 0xffa55c, 0.72, 1.1)
+    heat(mut s, v(0.0, 0.22, 0.0), rad * 0.6, 0.45, .Smoke)
+    s.pop_mat()
+}
+
+priv fn pepper_buns(mut s: raohe.geometry.SceneBuilder, k: Kit, display: f32, center: bool, mut r: raohe.core.Rng) {
+    oven(mut s, k, -0.258, 0.0, 0.319, mut r)
+    oven(mut s, k, 0.35, -0.013, 0.281, mut r)
+    if center {
+        post(mut s, k.clean, v(0.35, 0.292, -0.051), 0.219, 0.019, 44)
+        for rad in [0.161f32, 0.198f32] { hoop(mut s, k.steel, v(0.35, 0.303, -0.051), rad, 0.004, 42) }
+        bend(mut s, k.steel, [v(0.277, 0.303, -0.051), v(0.284, 0.351, -0.051),
+            v(0.416, 0.351, -0.051), v(0.423, 0.303, -0.051)], 0.011, 8)
+    }
+    for side in SIDES {
+        let end = v(0.542, 0.313, 0.165 + side * 0.026)
+        rod(mut s, k.clean, v(0.13, 0.313, 0.024 + side * 0.008), end, 0.007, 7)
+        rod(mut s, k.cane, v(0.13, 0.313, 0.024 + side * 0.008), v(0.282, 0.313, 0.076 + side * 0.013), 0.009)
+        oval(mut s, k.dark, end, 0.028, 0.008, 0.012)
+    }
+    tray(mut s, k, display)
+    for j in 0..3 {
+        for i in 0..5 {
+            let p = v(display + (i.to_f32() - 2.0) * 0.135 + r.range(0.0, 0.009), 0.07, -0.16 + j.to_f32() * 0.159)
+            bun(mut s, k, p, i.to_f32() * 2.4, j.to_f32() * 0.09, mut r)
+        }
+    }
+    for i in 0..67 {
+        let p = v(r.range(-0.55, 0.15), 0.0015, r.range(0.28, 0.358))
+        fleck(mut s, k.ids, k.garlic, p, v(0.0027, 0.0013, 0.0016), i.to_f32())
+    }
+}
+
+priv fn griddle(mut s: raohe.geometry.SceneBuilder, k: Kit) {
+    slab(mut s, k.pot, v(0.025, 0.044, 0.0), 1.16, 0.088, 0.633, 0.012)
+    slab(mut s, k.cast, v(0.025, 0.098, 0.0), 1.16, 0.022, 0.64, 0.006)
+    for a in SIDES {
+        slab(mut s, k.steel, v(0.025 + a * 0.576, 0.127, 0.0), 0.01, 0.047, 0.64)
+        pose(mut s, v(0.025 + a * 0.36, 0.043, 0.322), 0.0, PI * 0.5)
+        post(mut s, k.ink, v(0.0, 0.0, 0.0), 0.023, 0.036)
+        slab(mut s, k.bamboo, v(0.0, 0.019, 0.009), 0.005, 0.004, 0.012)
+        s.pop_mat()
+    }
+    slab(mut s, k.steel, v(0.025, 0.134, -0.315), 1.16, 0.05, 0.016)
+    slab(mut s, k.clean, v(0.474, 0.116, -0.096), 0.104, 0.004, 0.124)
+    rod(mut s, k.dark, v(0.474, 0.118, -0.13), v(0.509, 0.158, -0.245), 0.009)
+    rod(mut s, k.ink, v(0.508, 0.158, -0.245), v(0.539, 0.192, -0.368), 0.017)
+    heat(mut s, v(0.0, 0.139, 0.0), 0.34, 0.72, .Oil)
+    heat(mut s, v(-0.147, 0.135, -0.03), 0.14, 0.44)
+}
+
+priv fn omelette(mut s: raohe.geometry.SceneBuilder, k: Kit, p: raohe.core.Vec3, sauce: bool, mut r: raohe.core.Rng) {
+    pose(mut s, p)
+    oval(mut s, k.fried, v(0.0, 0.008, 0.0), 0.126, 0.017, 0.115, 20)
+    for i in 0..13 {
+        let a = TAU * i.to_f32() / 13.0
+        oval(mut s, if i % 3 == 0 { k.crust } else { k.garlic }, v(0.099 * a.cos(), 0.009, 0.088 * a.sin()),
+            r.range(0.023, 0.039), 0.011, 0.029, 8)
+    }
+    for i in 0..6 {
+        let a = PI * i.to_f32() / 3.0 + r.range(0.0, 0.39)
+        let oyster = v(0.066 * a.cos(), 0.024, 0.066 * a.sin())
+        oval(mut s, k.white, oyster, 0.023, 0.011, 0.014)
+        oval(mut s, k.pot, oyster.add(v(0.0, 0.008, 0.0)), 0.012, 0.005, 0.009, 8)
+    }
+    garnish(mut s, k, v(0.0, 0.028, 0.0), 0.086, 22, mut r)
+    if sauce {
+        for i in 0..3 {
+            let dz = i.to_f32() * 0.044
+            bend(mut s, k.sauce, [v(-0.08, 0.028, dz - 0.055), v(0.0, 0.035, dz - 0.028), v(0.083, 0.026, dz - 0.058)], 0.008)
+        }
+    } else {
+        oval(mut s, k.white, v(0.0, 0.023, 0.0), 0.069, 0.009, 0.058)
+        oval(mut s, k.yolk, v(-0.017, 0.033, 0.013), 0.03, 0.019, 0.03)
+    }
+    s.pop_mat()
+}
+
+priv fn cakes(mut s: raohe.geometry.SceneBuilder, k: Kit, display: f32, oyster: bool, mut r: raohe.core.Rng) {
+    griddle(mut s, k)
+    for i in 0..3 {
+        for j in 0..2 {
+            let p = v(-0.381 + i.to_f32() * 0.307, 0.109, -0.147 + j.to_f32() * 0.294)
+            if oyster { omelette(mut s, k, p, i == 0, mut r) }
+            else if i == 0 {
+                post(mut s, k.fried, p.add(v(0.0, 0.009, 0.0)), 0.128, 0.017, 28)
+                for n in 0..4 { hoop(mut s, k.crust, p.add(v(0.0, 0.018, 0.0)), 0.027 + n.to_f32() * 0.026, 0.0043) }
+                garnish(mut s, k, p.add(v(0.0, 0.02, 0.0)), 0.112, 24, mut r)
+            } else {
+                for a in SIDES {
+                    for b in SIDES {
+                        let pt = p.add(v(a * 0.065, 0.014, b * 0.065))
+                        hoop(mut s, k.brass, pt, 0.058, 0.008)
+                        post(mut s, k.bread, pt, 0.052, 0.027, 20)
+                        post(mut s, k.crust, pt.add(v(0.0, 0.014, 0.0)), 0.044, 0.004, 20)
+                    }
+                }
+            }
+        }
+    }
+    for side in SIDES {
+        let x = display + side * 0.16
+        post(mut s, k.china, v(x, 0.016, 0.0), 0.15, 0.031, 24)
+        if oyster { omelette(mut s, k, v(x, 0.031, 0.0), true, mut r) }
+        else {
+            for j in 0..5 {
+                let y = 0.045 + j.to_f32() * 0.028
+                post(mut s, k.bread, v(x, y, 0.0), if side > 0.0 { 0.061 } else { 0.122 }, 0.027, 28)
+                hoop(mut s, k.crust, v(x, y + 0.012, 0.0), if side > 0.0 { 0.058 } else { 0.118 }, 0.004)
+            }
+        }
+    }
+    if oyster {
+        post(mut s, k.clean, v(0.478, 0.172, 0.161), 0.081, 0.124, 20)
+        post(mut s, k.yolk, v(0.478, 0.234, 0.161), 0.077, 0.005, 20)
+        rod(mut s, k.steel, v(0.48, 0.228, 0.161), v(0.543, 0.36, 0.215), 0.004)
+    }
+}
+
+priv fn squid(mut s: raohe.geometry.SceneBuilder, k: Kit, p: raohe.core.Vec3, mut r: raohe.core.Rng) {
+    pose(mut s, p, r.range(-0.109, 0.109))
+    rod(mut s, k.bamboo, v(0.0, 0.018, -0.138), v(0.0, 0.018, 0.303), 0.004)
+    // Open collar at the tentacles, tapered mantle and curled scored edges.
+    let width = r.range(0.063, 0.079)
+    s.push_trs(v(0.0, 0.025, 0.045), v(PI * 0.5, 0.0, 0.0), v(width, 0.126, 0.032))
+    vessel(mut s, k.squid, v(0.0, 0.0, 0.0), [q(0.0, -1.0), q(0.81, -0.94), q(1.08, -0.64),
+        q(1.04, -0.2), q(0.94, 0.11), q(0.68, 0.53), q(0.41, 0.84), q(0.0, 1.0)], 24)
+    s.pop_mat()
+    for j in 0..7 {
+        let t = (j.to_f32() - 3.0) * 0.224
+        let f = (1.0 - t * t).sqrt()
+        let half = width * (1.0 - 0.33 * t) * f * 0.76
+        let cut = v(0.007 * t * t, 0.021 + f * 0.032, 0.045 + t * 0.126)
+        oval(mut s, k.squid, cut, half, 0.008, 0.009, 10)
+        oval(mut s, k.tea, cut.add(v(-0.004, 0.005, 0.007)), half * 0.94, 0.002, 0.0027, 10)
+        let dx = (j.to_f32() - 3.0) * 0.02
+        let twist: f32 = if j % 3 == 0 { -0.021 } else { 0.017 }
+        bend(mut s, k.squid, [v(0.0, 0.022, -0.1), v(dx * 0.9, 0.011, -0.145),
+            v(dx, 0.013, -0.197), v(dx + twist, 0.031, -0.21), v(dx + twist * 1.24, 0.029, r.range(-0.19, -0.154))], 0.007, 6)
+        for n in 0..3 {
+            fleck(mut s, k.ids, k.garlic, v(dx * 0.9, 0.018, -0.145 - n.to_f32() * 0.006), v(0.0028, 0.0021, 0.0029))
+        }
+    }
+    oval(mut s, k.squid, v(0.0, 0.022, -0.087), 0.042, 0.024, 0.045)
+    for a in SIDES {
+        oval(mut s, k.squid, v(a * 0.041, 0.013, 0.114), 0.03, 0.011, 0.06)
+        oval(mut s, k.pearl, v(a * 0.024, 0.04, -0.091), 0.008, 0.008, 0.008, 8)
+    }
+    s.pop_mat()
+}
+
+priv fn sausage(mut s: raohe.geometry.SceneBuilder, k: Kit, m: u16, p: raohe.core.Vec3, mut r: raohe.core.Rng) {
+    pose(mut s, p, r.range(-0.09, 0.09))
+    let b = r.range(0.007, 0.021)
+    let start = v(-0.005, 0.023, -0.083)
+    let end = v(0.007, 0.023, 0.084)
+    bend(mut s, m, [start, v(b, 0.025, -0.044), v(b + 0.004, 0.025, 0.032), end], 0.023, 9)
+    for tip in [start, end] { oval(mut s, m, tip, 0.023, 0.023, 0.023, 10) }
+    for i in 0..3 { oval(mut s, k.tea, v(b, 0.047, -0.04 + i.to_f32() * 0.037), 0.012, 0.0019, 0.0027, 8) }
+    s.pop_mat()
+}
+
+priv fn grill(mut s: raohe.geometry.SceneBuilder, k: Kit, display: f32, seafood: bool, mut r: raohe.core.Rng) {
+    slab(mut s, k.pot, v(0.0, 0.078, 0.0), 1.07, 0.15, 0.545, 0.012)
+    slab(mut s, k.cast, v(0.0, 0.156, 0.0), 1.033, 0.02, 0.507)
+    for i in 0..90 {
+        let p = v(-0.464 + (i % 15).to_f32() * 0.066 + r.range(-0.02, 0.02), 0.171,
+            -0.196 + (i / 15).to_f32() * 0.08 + r.range(-0.018, 0.018))
+        chip(mut s, k.ids, [k.ink, k.cast, k.coal, k.ember, k.cast][i % 5], p, v(0.044, 0.025, 0.043), r.range(0.0, PI))
+        chip(mut s, k.ids, k.cast, p.add(v(0.006, 0.021, -0.009)), v(0.031, 0.017, 0.029), r.range(0.0, PI))
+    }
+    for j in 0..18 {
+        let z = -0.243 + j.to_f32() * 0.028
+        rod(mut s, k.cast, v(-0.535, 0.228, z), v(0.535, 0.228, z), 0.0048, 6)
+    }
+    for i in 0..4 { slab(mut s, k.steel, v(-0.51 + i.to_f32() * 0.34, 0.218, 0.0), 0.012, 0.019, 0.552) }
+    for a in SIDES {
+        slab(mut s, k.steel, v(0.0, 0.184, 0.263 * a), 1.093, 0.052, 0.013)
+        for j in 0..5 { slab(mut s, k.ink, v(a * (0.073 + j.to_f32() * 0.094), 0.067, 0.273), 0.059, 0.019, 0.008) }
+    }
+    heat(mut s, v(-0.195, 0.23, 0.0), 0.24, 0.83, .Smoke)
+    heat(mut s, v(0.23, 0.24, -0.11), 0.12, 0.36, .Oil)
+    lamp(mut s, v(0.0, 0.257, 0.0), 0xff650b, 0.72, 1.66)
+    tray(mut s, k, display)
+    if seafood {
+        for j in 0..3 {
+            squid(mut s, k, v(-0.401 + j.to_f32() * 0.206, 0.232, 0.0), mut r)
+            squid(mut s, k, v(display + (j.to_f32() - 1.0) * 0.203, 0.042, 0.0), mut r)
+        }
+        for i in 0..5 {
+            let x = 0.159 + i.to_f32() * 0.077
+            rod(mut s, k.bamboo, v(x, 0.254, -0.181), v(x, 0.254, 0.317), 0.004)
+            for j in 0..8 {
+                let p = v(x + r.range(-0.004, 0.004), 0.254, -0.163 + j.to_f32() * 0.043)
+                prop(mut s, k.ids.morsel, if j % 3 == 0 { k.squid } else { k.beef }, p, v(0.058, 0.049, 0.046), 0.0, r.range(0.0, 1.0))
+            }
+        }
+        for j in 0..2 {
+            let z = 0.068 + j.to_f32() * 0.133
+            post(mut s, k.red, v(0.613, 0.054, z), 0.057, 0.108)
+            post(mut s, k.sauce, v(0.613, 0.109, z), 0.053, 0.003)
+            slab(mut s, k.bamboo, v(0.613, 0.132, z), 0.037, 0.044, 0.011)
+            rod(mut s, k.cane, v(0.613, 0.145, z), v(0.646, 0.313, z), 0.009)
+        }
+    } else {
+        let glaze = food(mut s, 0xd83a1d, 0.18)
+        for j in 0..13 {
+            let x = (j.to_f32() - 6.0) * 0.076
+            rod(mut s, k.dark, v(x, 0.239, -0.253), v(x, 0.239, 0.253), 0.01, 8)
+            for a in SIDES { sausage(mut s, k, if j % 3 == 0 { k.sauce } else { glaze }, v(x, 0.249, a * 0.123), mut r) }
+        }
+        for j in 0..8 {
+            let x = display + (j.to_f32() - 3.5) * 0.076
+            oval(mut s, k.rice, v(x, 0.061, 0.115), 0.037, 0.031, 0.106)
+            sausage(mut s, k, glaze, v(x, 0.069, 0.115), mut r)
+            sausage(mut s, k, glaze, v(x, 0.038, -0.114), mut r)
+        }
+        for i in 0..19 {
+            let p = v(0.56 + r.range(0.0, 0.07), 0.013, r.range(-0.16, 0.21))
+            oval(mut s, k.garlic, p, 0.012, 0.012, 0.018, 8)
+        }
+    }
+}
+
+priv fn basket(mut s: raohe.geometry.SceneBuilder, k: Kit, p: raohe.core.Vec3, rad: f32) {
+    for i in 0..5 {
+        let a = i.to_f32() * 0.16
+        hoop(mut s, k.steel, p.sub(v(0.0, a * rad, 0.0)), rad * (1.0 - a * 0.58), if i == 0 { 0.005 } else { 0.0018 })
+    }
+    for j in 0..12 {
+        let a = TAU * j.to_f32() / 12.0
+        rod(mut s, k.dark, p.sub(v(0.0, rad * 0.78, 0.0)), p.add(v(rad * a.cos(), 0.0, rad * a.sin())), 0.0018)
+    }
+    rod(mut s, k.steel, p.add(v(rad, 0.0, 0.0)), p.add(v(rad + 0.18, 0.044, -0.06)), 0.006)
+    rod(mut s, k.cane, p.add(v(rad + 0.13, 0.032, -0.04)), p.add(v(rad + 0.248, 0.061, -0.08)), 0.013)
+}
+
+priv fn cutlet(mut s: raohe.geometry.SceneBuilder, k: Kit, p: raohe.core.Vec3, a: f32, mut r: raohe.core.Rng) {
+    pose(mut s, p, a, 0.09, -0.04)
+    oval(mut s, k.fried, v(0.0, 0.0, 0.0), 0.083, 0.021, 0.132, 20)
+    oval(mut s, k.fried, v(0.039, 0.001, -0.054), 0.056, 0.019, 0.067)
+    for i in 0..70 {
+        let angle = i.to_f32() * 2.4
+        let d = r.next_f32().sqrt()
+        let top = v(0.081 * angle.cos() * d, 0.021 * (1.0 - d * d).sqrt(), 0.13 * angle.sin() * d)
+        fleck(mut s, k.ids, [k.fried, k.crust, k.garlic, k.crust, k.tea][i % 5], top, v(0.004, 0.0031, 0.005), angle)
+    }
+    s.pop_mat()
+}
+
+priv fn fryer(mut s: raohe.geometry.SceneBuilder, k: Kit, display: f32, chicken: bool, mut r: raohe.core.Rng) {
+    burner(mut s, k, -0.104, 0.194)
+    vessel(mut s, k.cast, v(-0.104, 0.0, 0.0), [q(0.155, 0.128), q(0.202, 0.148), q(0.256, 0.191),
+        q(0.298, 0.254), q(0.324, 0.306), q(0.325, 0.323), q(0.317, 0.323), q(0.292, 0.274), q(0.236, 0.214)], 48)
+    post(mut s, k.oil, v(-0.104, 0.285, 0.0), 0.301, 0.013, 46)
+    hoop(mut s, k.steel, v(-0.104, 0.323, 0.0), 0.325, 0.0065, 48)
+    bubbles(mut s, k, v(-0.104, 0.293, 0.0), 0.29, 145, mut r)
+    heat(mut s, v(-0.104, 0.334, 0.0), 0.21, 0.85, .Oil)
+    heat(mut s, v(-0.104, 0.334, 0.0), 0.13, 0.4)
+    basket(mut s, k, v(-0.073, 0.301, -0.144), 0.089)
+    basket(mut s, k, v(0.399, 0.162, 0.0), 0.166)
+    post(mut s, k.clean, v(0.399, 0.029, 0.0), 0.103, 0.058, 20)
+    tray(mut s, k, display)
+    if chicken {
+        for i in 0..3 {
+            let n = i.to_f32()
+            cutlet(mut s, k, v(-0.28 + 0.18 * n, 0.293, 0.041), 0.14 * n, mut r)
+            cutlet(mut s, k, v(0.399, 0.152 + n * 0.034, 0.0), n * 0.49, mut r)
+            for a in SIDES { cutlet(mut s, k, v(display + 0.211 * (n - 1.0), 0.054, a * 0.127), 0.02, mut r) }
+            let x = 0.313 + 0.104 * n
+            post(mut s, if i == 1 { k.orange } else { k.paper }, v(x, 0.081, 0.265), 0.042, 0.162)
+            post(mut s, k.steel, v(x, 0.166, 0.265), 0.046, 0.018)
+            for j in 0..8 {
+                let a = TAU * j.to_f32() / 8.0
+                post(mut s, k.ink, v(x + 0.025 * a.cos(), 0.176, 0.265 + 0.025 * a.sin()), 0.003, 0.001, 5)
+            }
+        }
+    } else {
+        for j in 0..28 {
+            let a = j.to_f32() * 2.4
+            let d = 0.245 * ((j.to_f32() + 0.6) / 28.0).sqrt()
+            pose(mut s, v(-0.104 + a.cos() * d, r.range(0.282, 0.301), a.sin() * d), a, r.range(-0.37, 0.37))
+            prop(mut s, k.ids.morsel, k.fried, v(0.0, 0.0, 0.0), v(0.062, 0.046, 0.07))
+            s.pop_mat()
+            prop(mut s, k.ids.morsel, k.fried, v(0.399 + d * 0.5 * a.cos(), 0.222 - d * 0.175, d * 0.5 * a.sin()),
+                v(0.062, 0.047, 0.053), a, r.range(-0.5, 0.5))
+        }
+        for i in 0..70 {
+            prop(mut s, k.ids.morsel, if i % 3 == 0 { k.tofu } else { k.fried },
+                v(display + ((i % 7).to_f32() - 3.0) * 0.089, 0.061 + (i / 35).to_f32() * 0.047, ((i / 7 % 5).to_f32() - 2.0) * 0.085),
+                v(0.074, 0.048, 0.068), r.range(0.0, 0.84), r.range(0.0, 0.19))
+        }
+        pickles(mut s, k, v(0.395, 0.016, 0.256), 1.82, mut r)
+    }
+}
+
+priv fn stockpot(mut s: raohe.geometry.SceneBuilder, k: Kit, p: raohe.core.Vec3, rad: f32, depth: f32, mut r: raohe.core.Rng) {
+    pose(mut s, p)
+    let h = depth + 0.044
+    vessel(mut s, k.pot, v(0.0, 0.0, 0.0), [q(rad * 0.86, 0.0), q(rad * 0.93, 0.007), q(rad * 0.946, 0.021),
+        q(rad - 0.008, h - 0.065), q(rad - 0.007, h - 0.053), q(rad - 0.002, h - 0.048), q(rad - 0.002, h - 0.009),
+        q(rad + 0.003, h), q(rad, h + 0.006), q(rad - 0.009, h + 0.005), q(rad - 0.014, h - 0.009), q(rad - 0.018, h - 0.07)], 44)
+    post(mut s, k.broth, v(0.0, depth + 0.008, 0.0), rad - 0.013, 0.01, 44)
+    hoop(mut s, k.clean, v(0.0, h - 0.056, 0.0), rad - 0.007, 0.0045, 44)
+    hoop(mut s, k.steel, v(0.0, h + 0.003, 0.0), rad, 0.006, 44)
+    for a in SIDES {
+        let y = depth * 0.83
+        let x = a * (rad - 0.01)
+        let handle = a * (rad + 0.045)
+        bend(mut s, k.steel, [v(x, y, -0.07), v(handle, y, -0.067), v(handle, y, 0.067), v(x, y, 0.07)], 0.007, 6)
+        for b in SIDES { slab(mut s, k.dark, v(x, y, b * 0.07), 0.015, 0.044, 0.032, 0.004) }
+    }
+    bubbles(mut s, k, v(0.0, depth + 0.014, 0.0), rad - 0.023, 47, mut r)
+    if rad > 0.22 {
+        let handle = h + 0.017
+        let dx = rad * 0.764
+        vessel(mut s, k.clean, v(dx, handle - 0.065, -0.037), [q(0.009, 0.0), q(0.041, 0.009), q(0.064, 0.029),
+            q(0.073, 0.068), q(0.068, 0.07), q(0.058, 0.033), q(0.039, 0.014), q(0.005, 0.006)])
+        hoop(mut s, k.steel, v(dx, handle + 0.004, -0.037), 0.071, 0.0045)
+        post(mut s, k.broth, v(dx, handle - 0.038, -0.037), 0.052, 0.003, 18)
+        let grip = v(-rad - 0.132, handle, -0.127)
+        rod(mut s, k.steel, v(dx - 0.065, handle, -0.037), grip, 0.0085, 8)
+        rod(mut s, k.cane, v(-rad + 0.033, handle, -0.101), grip, 0.016, 8)
+        hoop(mut s, k.steel, grip.sub(v(0.019, 0.0, 0.003)), 0.014, 0.004, 11)
+    } else {
+        basket(mut s, k, v(0.028, h + 0.014, -0.039), 0.108)
+        noodles(mut s, k, depth + 0.013, mut r)
+    }
+    heat(mut s, v(0.0, depth + 0.023, 0.0), rad * 0.84, if rad > 0.22 { 1.1 } else { 0.67 })
+    s.pop_mat()
+}
+
+priv fn rice_cooker(mut s: raohe.geometry.SceneBuilder, k: Kit, p: raohe.core.Vec3) {
+    pose(mut s, p)
+    post(mut s, k.ink, v(0.0, 0.014, 0.0), 0.149, 0.027, 20)
+    vessel(mut s, k.red, v(0.0, 0.0, 0.0), [q(0.149, 0.021), q(0.162, 0.035), q(0.165, 0.05),
+        q(0.165, 0.227), q(0.169, 0.236), q(0.169, 0.245), q(0.149, 0.253)])
+    vessel(mut s, k.clean, v(0.0, 0.245, 0.0), [q(0.171, 0.0), q(0.176, 0.008), q(0.175, 0.016),
+        q(0.164, 0.019), q(0.146, 0.04), q(0.115, 0.049), q(0.047, 0.055), q(0.005, 0.055)], 28)
+    post(mut s, k.ink, v(0.0, 0.311, 0.0), 0.041, 0.035, 15)
+    for a in SIDES {
+        bend(mut s, k.ink, [v(a * 0.164, 0.181, -0.066), v(a * 0.213, 0.203, -0.057),
+            v(a * 0.213, 0.203, 0.057), v(a * 0.164, 0.181, 0.066)], 0.013)
+    }
+    slab(mut s, k.ink, v(0.0, 0.104, 0.162), 0.119, 0.118, 0.026, 0.012)
+    slab(mut s, k.brass, v(0.0, 0.109, 0.178), 0.101, 0.089, 0.011, 0.004)
+    slab(mut s, k.ink, v(0.0, 0.087, 0.2), 0.051, 0.016, 0.049)
+    oval(mut s, k.ember, v(0.024, 0.135, 0.183), 0.009, 0.006, 0.004)
+    s.pop_mat()
+}
+
+priv fn soups(mut s: raohe.geometry.SceneBuilder, k: Kit, display: f32, beef: bool, mut r: raohe.core.Rng) {
+    burner(mut s, k, -0.21, 0.186)
+    stockpot(mut s, k, v(-0.21, 0.14, 0.0), 0.262, 0.254, mut r)
+    garnish(mut s, k, v(-0.21, 0.41, 0.0), 0.215, 37, mut r)
+    for i in 0..21 {
+        let a = r.range(0.0, TAU)
+        let d = 0.201 * r.next_f32().sqrt()
+        let p = v(-0.21 + d * a.cos(), r.range(0.389, 0.414), d * a.sin())
+        prop(mut s, k.ids.morsel, if beef { k.beef } else { k.mince }, p, v(0.068, 0.044, 0.052), a, a * 0.17)
+        if !beef && i % 3 == 0 { rod(mut s, k.garlic, p, p.add(v(0.031, 0.03, 0.017)), 0.008) }
+    }
+    if beef {
+        stockpot(mut s, k, v(0.327, 0.0, -0.115), 0.19, 0.302, mut r)
+        soup(mut s, k, v(0.352, 0.0, 0.22), false, mut r)
+        for a in SIDES { soup(mut s, k, v(display + a * 0.166, 0.0, 0.074), false, mut r) }
+    } else {
+        rice_cooker(mut s, k, v(0.33, 0.0, -0.107))
+        heat(mut s, v(0.33, 0.318, -0.107), 0.149, 0.72)
+        lamp(mut s, v(-0.21, 0.493, 0.0), 0xff8631, 0.36, 1.09)
+        pork_rice(mut s, k, v(0.34, 0.0, 0.22), mut r)
+        for a in SIDES { pork_rice(mut s, k, v(display + a * 0.157, 0.0, 0.058), mut r) }
+    }
+}
+
+priv fn crate(mut s: raohe.geometry.SceneBuilder, k: Kit, p: raohe.core.Vec3, paint: u16, w: f32, d: f32) {
+    slab(mut s, paint, p.add(v(0.0, 0.013, 0.0)), w, 0.026, d)
+    slab(mut s, k.ink, p.add(v(0.0, 0.056, 0.0)), w - 0.021, 0.071, d - 0.024)
+    for a in SIDES {
+        slab(mut s, paint, p.add(v(0.0, 0.096, d * a * 0.5)), w + 0.023, 0.024, 0.018)
+        slab(mut s, paint, p.add(v(w * a * 0.5, 0.096, 0.0)), 0.02, 0.024, d)
+        for j in 0..9 {
+            slab(mut s, paint, p.add(v((j.to_f32() / 8.0 - 0.5) * w, 0.059, d * a * 0.5)), 0.017, 0.089, 0.01)
+        }
+        for j in 0..5 {
+            slab(mut s, paint, p.add(v(w * a * 0.5, 0.059, (j.to_f32() / 4.0 - 0.5) * d)), 0.01, 0.089, 0.013)
+        }
+    }
+}
+
+priv fn melon(mut s: raohe.geometry.SceneBuilder, k: Kit, p: raohe.core.Vec3, rind: u16, flesh: u16) {
+    pose(mut s, p, 0.0, 0.737)
+    vessel(mut s, rind, v(0.0, 0.0, 0.0), [q(0.0, -0.117), q(0.046, -0.107), q(0.086, -0.083),
+        q(0.111, -0.044), q(0.121, 0.0)], 30)
+    post(mut s, k.onion, v(0.0, 0.0, 0.0), 0.118, 0.005, 32)
+    post(mut s, flesh, v(0.0, 0.002, 0.0), 0.108, 0.005, 40)
+    for i in 0..28 {
+        let a = i.to_f32() * 2.4
+        let d = 0.033 + (i % 6).to_f32() * 0.011
+        fleck(mut s, k.ids, k.pearl, v(a.cos() * d, 0.005, a.sin() * d), v(0.0025, 0.002, 0.004), a)
+    }
+    s.pop_mat()
+}
+
+// Fresh cuts stand on the arc of the rind. Leave a thin band of pale
+// pith between the striped skin and the wet red face on each side.
+priv fn melon_wedge(mut s: raohe.geometry.SceneBuilder, k: Kit, p: raohe.core.Vec3, rind: u16, flesh: u16, yaw: f32) {
+    pose(mut s, p, yaw)
+    for side in SIDES {
+        let z = side * 0.019
+        patch(mut s, flesh, 14, 3, side > 0.0, 0.0, 1.0) { u, t =>
+            let a = (u - 0.5) * 1.46
+            let d = 0.001 + 0.093 * t
+            v(d * a.sin(), 0.103 - d * a.cos(), z)
+        }
+        patch(mut s, k.garlic, 14, 1, side > 0.0, 0.0, 1.0) { u, t =>
+            let a = (u - 0.5) * 1.46
+            let d = 0.094 + 0.009 * t
+            v(d * a.sin(), 0.103 - d * a.cos(), z)
+        }
+        let end = v(side * 0.06869, 0.02625, 0.0)
+        let tip = v(0.0, 0.103, 0.0)
+        let edge = v(0.0, 0.0, z)
+        raohe.geometry.add_quad(mut s, tip.sub(edge), tip.add(edge), end.add(edge), end.sub(edge), flesh)
+        for j in 0..9 {
+            let a = (j.to_f32() - 4.0) * 0.14
+            let d = 0.046 + 0.009 * (j % 3).to_f32()
+            fleck(mut s, k.ids, k.pearl, v(d * a.sin(), 0.103 - d * a.cos(), z), v(0.002, 0.0036, 0.001), a)
+        }
+    }
+    patch(mut s, rind, 14, 1, false, 0.0, 1.0) { u, t =>
+        let a = (u - 0.5) * 1.46
+        v(0.103 * a.sin(), 0.103 - 0.103 * a.cos(), (t - 0.5) * 0.038)
+    }
+    s.pop_mat()
+}
+
+priv fn fruit_stand(mut s: raohe.geometry.SceneBuilder, k: Kit, display: f32, mut r: raohe.core.Rng) {
+    let fruits = [photo(mut s, 2, 0), photo(mut s, 2, 1), photo(mut s, 2, 2), k.yolk,
+        photo(mut s, 2, 5), photo(mut s, 2, 4), photo(mut s, 2, 3), photo(mut s, 2, 7)]
+    let flesh = photo(mut s, 2, 6)
+    for kind in 0..8 {
+        let x = -0.472 + (kind % 4).to_f32() * 0.314
+        let row = (kind / 4).to_f32()
+        let z = 0.16 - row * 0.331
+        let y = row * 0.134
+        if kind > 3 { slab(mut s, k.dark, v(x, 0.064, z), 0.302, 0.134, 0.293) }
+        crate(mut s, k, v(x, y, z), k.red, 0.298, 0.309)
+        if kind == 4 {
+            oval(mut s, fruits[kind], v(x - 0.03, y + 0.213, z - 0.031), 0.115, 0.11, 0.105, 20)
+            melon(mut s, k, v(x + 0.035, y + 0.346, z + 0.031), fruits[kind], flesh)
+            continue
+        }
+        if kind == 5 {
+            for i in 0..3 {
+                let p = v(x + (i.to_f32() - 1.0) * 0.093, y + 0.2, z + (if i == 1 { 0.064 } else { -0.058 }))
+                oval(mut s, fruits[kind], p, 0.07, 0.109, 0.07, 16)
+                for j in 0..12 { leaf(mut s, k, p.add(v(0.0, 0.092, 0.0)), j.to_f32() * 2.399, r.range(-1.46, -0.62), r.range(0.087, 0.16), 0.014) }
+            }
+            continue
+        }
+        for layer in 0..3 {
+            let n = 4 - layer
+            for i in 0..n * n {
+                let px = ((i % n).to_f32() - (n.to_f32() - 1.0) * 0.5) * 0.071
+                let pz = ((i / n).to_f32() - (n.to_f32() - 1.0) * 0.5) * 0.071
+                let p = v(x + px + r.range(-0.006, 0.006), y + 0.132 + layer.to_f32() * 0.054, z + pz + r.range(-0.006, 0.006))
+                pose(mut s, p, r.range(0.0, TAU), r.range(-0.29, 0.25), r.range(-0.42, 0.41))
+                let origin = v(0.0, 0.0, 0.0)
+                if kind == 3 {
+                    // Five long waxy keels on each starfruit.
+                    oval(mut s, k.yolk, origin, 0.02, 0.04, 0.02, 10)
+                    for j in 0..5 {
+                        pose(mut s, origin, TAU * j.to_f32() / 5.0)
+                        oval(mut s, k.crust, v(0.018, 0.0, 0.0), 0.018, 0.042, 0.006, 10)
+                        s.pop_mat()
+                    }
+                } else if kind == 2 {
+                    vessel(mut s, fruits[kind], origin, [q(0.0, -0.028), q(0.023, -0.037), q(0.035, -0.024),
+                        q(0.026, 0.012), q(0.015, 0.03), q(0.0, 0.032)], 12)
+                } else {
+                    oval(mut s, fruits[kind], origin, 0.034, if kind == 1 { 0.048 } else { 0.036 }, 0.032)
+                }
+                if layer > 0 && i % 3 == 0 { leaf(mut s, k, v(0.0, 0.032, 0.0), 1.4, -0.26, 0.032, 0.009) }
+                s.pop_mat()
+            }
+        }
+    }
+    tray(mut s, k, display, false)
+    for i in 0..12 {
+        let x = display - 0.228 + (i % 4).to_f32() * 0.15
+        let z = -0.173 + (i / 4).to_f32() * 0.115
+        let old = s.key
+        transparent(mut s, true)
+        vessel(mut s, k.glass, v(x, 0.0, z), [q(0.048, 0.031), q(0.059, 0.18)], 14)
+        s.key = old
+        hoop(mut s, k.white, v(x, 0.18, z), 0.059, 0.0018, 12)
+        for j in 0..7 {
+            let a = j.to_f32() * 2.4
+            prop(mut s, k.ids.box_id, [fruits[1], flesh, k.yolk, fruits[0]][i % 4],
+                v(x + a.cos() * 0.027, 0.101 + j.to_f32() * 0.012, z + a.sin() * 0.027), v(0.039, 0.04, 0.04), a, 0.36)
+        }
+        rod(mut s, k.bamboo, v(x, 0.159, z), v(x + 0.026, 0.297, z - 0.029), 0.002)
+    }
+    for i in 0..4 {
+        melon_wedge(mut s, k, v(display - 0.243 + i.to_f32() * 0.162, 0.026, 0.196),
+            fruits[4], flesh, 0.07 * i.to_f32() - 0.11)
+    }
+}
+
+priv fn tanghulu(mut s: raohe.geometry.SceneBuilder, k: Kit, display: f32, mut r: raohe.core.Rng) {
+    for n in 0..3 {
+        let y = 0.061 + n.to_f32() * 0.113
+        let z = 0.215 - n.to_f32() * 0.22
+        slab(mut s, k.red, v(0.023, y * 0.5, z), 1.083, y, 0.197, 0.012)
+        for i in 0..10 {
+            let x = (i.to_f32() - 4.5) * 0.102
+            let dx = x * 0.245 + r.range(-0.015, 0.015)
+            let dz = 0.045 * (1.0 - n.to_f32()) + r.range(-0.01, 0.01)
+            rod(mut s, k.bamboo, v(x, y, z), v(x + dx, y + 0.378, z + dz), 0.0026)
+            for j in 0..5 {
+                let h = 0.146 + j.to_f32() * 0.047
+                let p = v(x + dx * h / 0.378, y + h, z + dz * h / 0.378)
+                if n == 0 {
+                    vessel(mut s, k.berry, p, [q(0.0, -0.027), q(0.012, -0.021), q(0.024, 0.0),
+                        q(0.025, 0.014), q(0.016, 0.022), q(0.0, 0.023)], 12)
+                    if j == 4 { leaf(mut s, k, p.add(v(0.0, 0.022, 0.0)), x, -0.04, 0.021, 0.011) }
+                } else {
+                    oval(mut s, if j == 2 && n == 1 { k.onion } else { k.berry }, p, r.range(0.022, 0.027), 0.026, 0.025)
+                }
+                if i % 3 == 0 { fleck(mut s, k.ids, k.syrup, p.add(v(0.016, -0.019, 0.012)), v(0.005, 0.009, 0.005)) }
+            }
+        }
+    }
+    tray(mut s, k, display, false)
+    for j in 0..8 {
+        let x = display - 0.25 + j.to_f32() * 0.071
+        rod(mut s, k.bamboo, v(x, 0.051, -0.21), v(x, 0.051, 0.247), 0.003)
+        for i in 0..6 { oval(mut s, k.berry, v(x, 0.055, -0.178 + i.to_f32() * 0.057), 0.028, 0.028, 0.028, 10) }
+    }
+}
+
+priv fn tea_station(mut s: raohe.geometry.SceneBuilder, k: Kit, display: f32, mut r: raohe.core.Rng) {
+    for i in 0..3 {
+        let x = -0.407 + i.to_f32() * 0.287
+        post(mut s, k.ink, v(x, 0.06, -0.105), 0.121, 0.114)
+        post(mut s, k.steel, v(x, 0.295, -0.105), 0.126, 0.38, 20)
+        post(mut s, k.ink, v(x, 0.513, -0.105), 0.129, 0.052)
+        slab(mut s, k.dark, v(x, 0.162, 0.051), 0.036, 0.041, 0.107)
+        post(mut s, k.ink, v(x, 0.143, 0.102), 0.012, 0.037)
+        slab(mut s, k.red, v(x, 0.206, 0.075), 0.055, 0.094, 0.011)
+        post(mut s, k.ink, v(x, 0.555, -0.105), 0.04, 0.031)
+        let dx = display + (i.to_f32() - 1.0) * 0.18
+        vessel(mut s, k.steel, v(dx, 0.0, -0.105), [q(0.047, 0.0), q(0.077, 0.22), q(0.073, 0.229),
+            q(0.035, 0.264), q(0.032, 0.315), q(0.0, 0.315)], 16)
+        hoop(mut s, k.dark, v(dx, 0.222, -0.105), 0.076, 0.004)
+        drink(mut s, k, v(dx, 0.0, 0.14), true, true, mut r)
+        drink(mut s, k, v(-0.422 + 0.195 * i.to_f32(), 0.0, 0.209), i != 1, true, mut r)
+    }
+    post(mut s, k.clean, v(0.174, 0.087, 0.209), 0.09, 0.174, 18)
+    post(mut s, k.tea, v(0.174, 0.174, 0.209), 0.086, 0.006, 18)
+    for i in 0..48 {
+        let d = 0.0115 * i.to_f32().sqrt()
+        let a = i.to_f32() * 2.4
+        oval(mut s, k.pearl, v(0.174 + d * a.cos(), 0.18, 0.209 + d * a.sin()), 0.008, 0.008, 0.008, 8)
+    }
+    slab(mut s, k.red, v(0.491, 0.303, -0.083), 0.284, 0.603, 0.327, 0.018)
+    slab(mut s, k.dark, v(0.491, 0.195, 0.093), 0.226, 0.296, 0.042)
+    slab(mut s, k.steel, v(0.491, 0.045, 0.162), 0.225, 0.056, 0.198)
+    slab(mut s, k.red, v(0.491, 0.372, 0.124), 0.228, 0.094, 0.169)
+    pose(mut s, v(0.492, 0.688, -0.126), 0.0, 0.0, PI * 0.5)
+    post(mut s, k.paper, v(0.0, 0.0, 0.0), 0.104, 0.168, 20)
+    post(mut s, k.ink, v(0.0, 0.0, 0.0), 0.024, 0.28)
+    s.pop_mat()
+    slab(mut s, k.cool, v(0.491, 0.496, 0.089), 0.132, 0.046, 0.006)
+    drink(mut s, k, v(0.491, 0.074, 0.185), true, true, mut r)
+}
+
+priv fn shaved_ice(mut s: raohe.geometry.SceneBuilder, k: Kit, display: f32, mut r: raohe.core.Rng) {
+    slab(mut s, k.teal, v(-0.277, 0.054, -0.04), 0.462, 0.104, 0.499, 0.019)
+    for a in SIDES { post(mut s, k.steel, v(-0.277 + a * 0.185, 0.346, -0.049), 0.021, 0.561) }
+    post(mut s, k.teal, v(-0.277, 0.573, -0.049), 0.158, 0.177, 24)
+    post(mut s, k.steel, v(-0.277, 0.333, -0.049), 0.023, 0.306)
+    post(mut s, k.steel, v(-0.277, 0.391, -0.049), 0.13, 0.036, 20)
+    post(mut s, k.white, v(-0.277, 0.318, -0.049), 0.122, 0.112, 20)
+    post(mut s, k.dark, v(-0.277, 0.251, -0.049), 0.137, 0.029, 20)
+    pose(mut s, v(-0.076, 0.584, -0.042), 0.0, 0.0, PI * 0.5)
+    hoop(mut s, k.dark, v(0.0, 0.0, 0.0), 0.113, 0.011)
+    rod(mut s, k.ink, v(0.072, 0.0, -0.084), v(0.072, -0.11, -0.084), 0.017)
+    s.pop_mat()
+    let toppings = [k.yolk, k.sauce, food(mut s, 0xbb8cbe), k.tea, k.white, k.pearl]
+    for i in 0..6 {
+        let x = 0.163 + (i / 3).to_f32() * 0.241
+        let z = 0.237 - (i % 3).to_f32() * 0.237
+        let old = s.key
+        transparent(mut s, true)
+        vessel(mut s, k.glass, v(x, 0.0, z), [q(0.081, 0.0), q(0.105, 0.119), q(0.099, 0.12), q(0.095, 0.078)], 18)
+        s.key = old
+        hoop(mut s, k.steel, v(x, 0.119, z), 0.104, 0.004)
+        post(mut s, toppings[i], v(x, 0.065, z), 0.091, 0.107, 18)
+        for j in 0..23 {
+            let a = j.to_f32() * 2.4
+            let d = r.next_f32().sqrt() * 0.081
+            let p = v(x + d * a.cos(), 0.124, z + d * a.sin())
+            if i == 5 { prop(mut s, k.ids.box_id, toppings[i], p, v(0.026, 0.027, 0.024), a) }
+            else if i != 4 { oval(mut s, toppings[i], p, 0.015, if i == 1 { 0.009 } else { 0.017 }, 0.014, 8) }
+        }
+    }
+    for side in SIDES {
+        pose(mut s, v(display + side * 0.1535, 0.0, 0.029))
+        bowl(mut s, k, 0.129, 0.12)
+        oval(mut s, k.white, v(0.0, 0.12, 0.0), 0.12, 0.118, 0.12, 20)
+        for i in 0..26 {
+            let a = i.to_f32() * 2.4
+            let b = i.to_f32() * 0.056
+            let p = v(a.cos() * b.sin() * 0.114, 0.12 + b.cos() * 0.112, a.sin() * b.sin() * 0.114)
+            prop(mut s, k.ids.box_id, if i % 3 == 0 { k.orange } else { k.yolk }, p, v(0.038, 0.033, 0.038), a, b)
+        }
+        oval(mut s, k.crust, v(0.0, 0.246, 0.0), 0.055, 0.052, 0.055)
+        s.pop_mat()
+    }
+}
+
+priv fn cook(mut s: raohe.geometry.SceneBuilder, k: Kit, st: raohe.world.Stall, h: f32, mut r: raohe.core.Rng) {
+    let display = -st.w * 0.5 + 0.575
+    pose(mut s, v(0.0, h, st.d * 0.5 - 0.375))
+    s.key.lod_tier = 2
+    match st.menu {
+        0 => pepper_buns(mut s, k, display, st.center, mut r),
+        1 => cakes(mut s, k, display, true, mut r),
+        2 => grill(mut s, k, display, true, mut r),
+        3 => fryer(mut s, k, display, false, mut r),
+        4 => soups(mut s, k, display, true, mut r),
+        5 => fruit_stand(mut s, k, display, mut r),
+        6 => tea_station(mut s, k, display, mut r),
+        7 => tanghulu(mut s, k, display, mut r),
+        8 => grill(mut s, k, display, false, mut r),
+        9 => soups(mut s, k, display, false, mut r),
+        10 => fryer(mut s, k, display, true, mut r),
+        11 => cakes(mut s, k, display, false, mut r),
+        12 => shaved_ice(mut s, k, display, mut r),
+        _ => { assert false }
+    }
+    s.pop_mat()
+}

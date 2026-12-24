@@ -1,0 +1,88 @@
+namespace raohe.audio
+
+pub const CONTROL_COUNT: u64 = 16
+
+@derive(Copy)
+priv struct Listener {
+    x: f32
+    y: f32
+    z: f32
+    right_x: f32
+    right_z: f32
+}
+
+priv fn listener(x: f32, y: f32, z: f32, yaw: f32) -> Listener {
+    let (s, c) = yaw.sin_cos()
+    Listener { x, y, z, right_x: c, right_z: -s }
+}
+
+@derive(Copy)
+priv struct Voice {
+    distance: f32 = 7.0
+    pan: f32 = 0.0
+    gain: f32 = 0.0
+}
+
+// Web Audio's inverse distance model with the original 1.15 m reference
+// distance and 1.13 rolloff. Positive pan is camera-right in YXZ.
+priv fn source(ear: Listener, x: f32, y: f32, z: f32) -> Voice {
+    let dx = x - ear.x
+    let dy = y - ear.y
+    let dz = z - ear.z
+    let distance = (dx * dx + dy * dy + dz * dz).sqrt()
+    let pan = ((dx * ear.right_x + dz * ear.right_z) / distance.max(0.001)).clamp(-1.0, 1.0)
+    let gain = 1.15 / (1.15 + 1.13 * (distance - 1.15).max(0.0))
+    Voice { distance, pan, gain }
+}
+
+priv fn nearest(mut voice: Voice, ear: Listener, x: f32, y: f32, z: f32, strength: f32) {
+    let dx = x - ear.x
+    let dz = z - ear.z
+    if dx * dx + dz * dz >= voice.distance * voice.distance || strength <= 0.0 { return }
+    let next = source(ear, x, y, z)
+    if next.distance < voice.distance {
+        voice = next
+        voice.gain *= strength.min(1.0) * ((7.0 - next.distance) / 3.0).clamp(0.0, 1.0)
+    }
+}
+
+/// Render-thread controls, posted once per frame. The worklet may reuse
+/// them across quanta. Floats 0..3 are listener xyz and yaw, 4..5 are cover
+/// and parasol, 6 is rain intensity (full downpour by default), 7 is mute,
+/// 8 is a one-frame step pulse, 9..14 are pan/gain pairs for sizzle, boil
+/// and fan. Float 15 is scooter pass progress, with zero meaning idle.
+pub fn compute_audio_controls(walk: raohe.sim.WalkState, stalls: [raohe.world.Stall],
+                              heat: [raohe.geometry.HeatSource], time: f32, muted: bool, mut out: [f32; 16]) {
+    let ear = listener(walk.x, walk.y, walk.z, walk.yaw)
+    let sizzle = Voice {}
+    let boil = Voice {}
+    let fan = Voice {}
+    for h in heat {
+        if h.kind == .Steam {
+            nearest(mut boil, ear, h.x, h.y, h.z, h.strength)
+        } else {
+            nearest(mut sizzle, ear, h.x, h.y, h.z, h.strength)
+        }
+    }
+    for stall in stalls {
+        let x = stall.x - stall.side.to_f32() * 0.67
+        if stall.menu < 9 {
+            let menu = stall.menu
+            if (menu >= 1 && menu <= 4) || menu == 7 || menu == 8 {
+                nearest(mut sizzle, ear, x, 1.22, stall.z, 1.0)
+            } else {
+                nearest(mut boil, ear, x, 1.22, stall.z, 1.0)
+            }
+        }
+        if stall.index % 3 == 1 { nearest(mut fan, ear, x, 1.95, stall.z, 1.0) }
+    }
+    let t = time - 6.0
+    let age = t - (t / 15.5).floor() * 15.5
+    let pass: f32 = if t > 0.0 && age < 5.5 { age / 5.5 } else { 0.0 }
+    out = [
+        walk.x, walk.y, walk.z, walk.yaw,
+        if walk.sheltered { 1.0 } else { 0.0 }, if walk.under_parasol { 1.0 } else { 0.0 },
+        1.0, if muted { 1.0 } else { 0.0 }, walk.footstep_trigger,
+        sizzle.pan, sizzle.gain, boil.pan, boil.gain, fan.pan, fan.gain, pass
+    ]
+}

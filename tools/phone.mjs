@@ -19,29 +19,14 @@ export async function phoneCheck(browser,url,watch){
   await page.goto(url+'?stats')
   await page.waitForFunction(()=>window.market?.frames>=5 && !document.querySelector('#loading'))
   const info=await page.evaluate(()=>{
-    const {ctx,renderer,perf}=market,gl=renderer.getContext()
-    const textures=new Set(),buffers=new Set()
-    ctx.scene.traverse(o=>{
-      if(!o.material)return
-      for(const m of [].concat(o.material)){
-        for(const v of Object.values(m))if(v?.isTexture && v.image?.width)textures.add(v)
-      }
-      if(!o.geometry)return
-      const {attributes,index}=o.geometry
-      for(const a of [...Object.values(attributes),index,o.instanceMatrix,o.instanceColor]){
-        if(a?.array)buffers.add(a.array.buffer)
-      }
-    })
-    for(const u of Object.values(ctx.asphalt))textures.add(u.value)
-    const mib=bytes=>Math.round(bytes/1048576)
-    return {mobile:ctx.mobile,compact:ctx.compact,msaa:perf.samples,profile:perf.tier,
-      size:[gl.drawingBufferWidth,gl.drawingBufferHeight],
-      textureMiB:mib([...textures].reduce((s,t)=>s+t.image.width*t.image.height*4,0)),
-      geometryMiB:mib([...buffers].reduce((s,b)=>s+b.byteLength,0)),
-      programs:renderer.info.programs.length,probe:!!ctx.updateProbe,hasBounce:!!ctx.grid.uBounce}
+    const {gl,stats,mobile,compact,samples,tier}=market
+    return {mobile,compact,samples,profile:tier,size:[gl.drawingBufferWidth,gl.drawingBufferHeight],
+      textureMiB:stats.texture/1048576,geometryMiB:stats.geometry/1048576,
+      programs:stats.programs,probe:stats.probe,hasBounce:stats.bounce}
   })
   console.log('Touch viewport',info)
-  assert.ok(info.mobile && info.hasBounce && !info.probe && !info.msaa)
+  assert.ok(info.mobile && info.hasBounce && !info.probe && !info.samples)
+  assert.equal(info.programs,31)
   assert.ok(info.size[1]<=1180 && info.size[1]>info.size[0])
   assert.ok(info.compact || info.profile>=2)
   assert.ok(info.textureMiB<135 && info.geometryMiB<80)
@@ -51,13 +36,13 @@ export async function phoneCheck(browser,url,watch){
     const touch=(type,touchPoints)=>cdp.send('Input.dispatchTouchEvent',{type,touchPoints})
     await touch('touchStart',[{id:1,x:92,y:672},{id:2,x:290,y:514}])
     await touch('touchMove',[{id:1,x:92,y:616},{id:2,x:366,y:514}])
-    await page.waitForFunction(()=>market.camera.position.z<11.2 && market.camera.rotation.y<-.13)
+    await page.waitForFunction(()=>market.pose[2]<11.2 && market.pose[3]<-.13)
     await touch('touchEnd',[])
     await page.waitForFunction(()=>document.getElementById('stick').style.display==='none')
   }else{
     await page.touchscreen.tap(302,581)
     await page.keyboard.down('w')
-    await page.waitForFunction(()=>market.camera.position.z<11.2)
+    await page.waitForFunction(()=>market.pose[2]<11.2)
     await page.keyboard.up('w')
   }
   await page.waitForFunction(()=>window.testAudio?.state==='running')
@@ -67,11 +52,11 @@ export async function phoneCheck(browser,url,watch){
     await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
   }
   await page.setViewportSize({width:956,height:440})
-  await page.waitForFunction(()=>market.camera.aspect>2 && market.renderer.domElement.width>market.renderer.domElement.height)
+  await page.waitForFunction(()=>market.gl.drawingBufferWidth>2*market.gl.drawingBufferHeight)
   const state=await page.evaluate(()=>{
-    const {renderer,perf}=market,gl=renderer.getContext()
+    const {stats,gl}=market
     return {error:gl.getError(),lost:gl.isContextLost(),shaderError:!!window.badShader,
-      programs:renderer.info.programs.length,size:[gl.drawingBufferWidth,gl.drawingBufferHeight],samples:perf.samples}
+      programs:stats.programs,size:[gl.drawingBufferWidth,gl.drawingBufferHeight],samples:market.samples}
   })
   console.log('Rotated viewport after walking',state)
   assert.ok(!state.lost && !state.error && !state.shaderError && !state.samples)

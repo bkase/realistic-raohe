@@ -1,0 +1,157 @@
+namespace raohe.stalls
+
+// Sample a deformed patch once. Central differences give continuous wet
+// highlights across adjacent quads, with one-sided tangents at the hem.
+priv fn patch(mut s: raohe.geometry.SceneBuilder, m: u16, columns: u64, lines: u64, reverse: bool, start: f32, span: f32,
+              sample: (f32, f32) -> raohe.core.Vec3) {
+    let cols = if s.reduced && columns >= 8 { columns / 2 } else { columns }
+    let rows = if s.reduced && lines >= 8 { lines / 2 } else { lines }
+    let stride = cols + 1
+    let points = Vec.with_capacity<raohe.core.Vec3>(stride * (rows + 1))
+    for j in 0..=rows {
+        for i in 0..=cols { points.push(sample(i.to_f32() / cols.to_f32(), j.to_f32() / rows.to_f32())) }
+    }
+    let (index, surf) = s.chunk_for(points[points.len() / 2], m)
+    for j in 0..=rows {
+        for i in 0..=cols {
+            let at = j * stride + i
+            let du = points[if i < cols { at + 1 } else { at }].sub(points[if i > 0 { at - 1 } else { at }])
+            let dv = points[if j < rows { at + stride } else { at }].sub(points[if j > 0 { at - stride } else { at }])
+            let normal = if reverse { raohe.core.cross(dv, du) } else { raohe.core.cross(du, dv) }
+            let uv = q(start + span * i.to_f32() / cols.to_f32(), j.to_f32() / rows.to_f32())
+            let c = s.chunks[index].vertex(surf, points[at], normal, uv)
+            if i == 0 || j == 0 { continue }
+            let a = c - stride.to_u32() - 1
+            if reverse {
+                s.chunks[index].triangle(surf, a, c - 1, c)
+                s.chunks[index].triangle(surf, a, c, a + 1)
+            } else {
+                s.chunks[index].triangle(surf, a, a + 1, c)
+                s.chunks[index].triangle(surf, a, c, c - 1)
+            }
+        }
+    }
+}
+
+priv fn curtain_point(w: f32, h: f32, phase: f32, u: f32, t: f32) -> raohe.core.Vec3 {
+    let a = u * 21.0 + (t * 3.0 + phase).sin()
+    let wave = 0.034 * a.sin() + 0.012 * (a * 2.72).cos()
+    v((u - 0.5) * w + 0.014 * (1.0 - t) * (6.0 * t + phase).sin(),
+      h * (t - 1.0) + 0.017 * a.cos() * (1.0 - t),
+      wave * (1.0 - 0.7 * t) - 0.058 * (4.0 * t).sin() * (a * 0.22).cos())
+}
+
+priv fn curtain(mut s: raohe.geometry.SceneBuilder, glass: u16, steel: u16, clip: u16, p: raohe.core.Vec3, w: f32, h: f32, angle: f32, phase: f32) {
+    pose(mut s, p, angle)
+    let old = s.key
+    transparent(mut s, true)
+    patch(mut s, glass, 18, 8, false, 0.0, 1.0) { u, t => curtain_point(w, h, phase, u, t) }
+    s.key = old
+    // Welded hem. Without it a clear sheet ends in a line with no thickness.
+    for u in [0.0f32, 1.0f32] {
+        let edge = [v(0.0, 0.0, 0.0); 9]
+        for j in 0..9 { edge[j] = curtain_point(w, h, phase, u, j.to_f32() / 8.0) }
+        bend(mut s, steel, edge, 0.0042, 5, 1)
+    }
+    slab(mut s, steel, v(0.0, 0.0, 0.0), w, 0.025, 0.026)
+    for i in 0..6 {
+        let x = (i.to_f32() / 5.0 - 0.5) * w * 0.968
+        slab(mut s, clip, v(x, -0.019, 0.0), 0.032, 0.046, 0.052)
+        bend(mut s, steel, [v(x - 0.011, 0.0, 0.015), v(x, 0.033, 0.008), v(x + 0.011, 0.0, 0.015)], 0.002, 4, 2)
+    }
+    s.pop_mat()
+}
+
+@derive(Copy)
+priv struct Sheet {
+    side: f32, z: f32, w: f32, d: f32, top: f32, tint: u32, clear: bool
+}
+
+priv fn sheet(side: f32, z: f32, w: f32, d: f32, top: f32, tint: u32, clear: bool = false) -> Sheet {
+    Sheet { side, z, w, d, top, tint, clear }
+}
+
+priv fn sheet_point(a: Sheet, phase: f32, sag: f32, u: f32, t: f32) -> raohe.core.Vec3 {
+    let h = (PI * t).sin() * (PI * u).sin()
+    let pinch = (t * TAU + phase).cos() * 0.022
+    let pleats = 0.018 * ((u * 17.0 + t * 4.0 + pinch) * PI).sin() + 0.015 * (46.0 * t + u * 7.0).cos()
+    v((u - 0.5) * a.w * a.side,
+        a.top + (0.5 - u) * 0.25 + t * 0.13 - 1.02 * sag * h - 0.09 * (t * PI).sin() + pleats * (1.0 - h * 0.8),
+        (t - 0.5) * a.d + 0.115 * (u - 0.5) + pinch)
+}
+
+priv fn water_material(mut s: raohe.geometry.SceneBuilder) -> u16 {
+    s.materials.add(raohe.MaterialDef { tex_layer: 21, base_color: rgb(0xb0d2e1), roughness: 0.055,
+        metallic: 0.51, opacity: 0.37, wet_coat_strength: 1.0, flags: 5 })
+}
+
+priv fn rain_pool(mut s: raohe.geometry.SceneBuilder, water: u16, p: raohe.core.Vec3, w: f32, d: f32) {
+    let old = s.key
+    transparent(mut s, false)
+    oval(mut s, water, p, w, 0.038, d, 24)
+    s.key = old
+}
+
+/// Twelve cross-lane sheets. Four clear ones also carry a clipped vertical
+/// splash curtain along the shutter edge, away from the walking path.
+pub fn build_rain_sheets(mut scene: raohe.geometry.SceneBuilder, protos: raohe.geometry.PrototypeIds, stalls: [raohe.world.Stall]) {
+    let sheets = [
+        sheet(-1.0, -6.56, 2.96, 2.31, 3.78, 0x375e95), sheet(1.0, -8.35, 3.76, 2.38, 3.52, 0xbcdad6, true),
+        sheet(-1.0, -15.45, 3.41, 3.21, 3.68, 0x992c32), sheet(1.0, -18.36, 3.59, 2.69, 3.78, 0x195785),
+        sheet(-1.0, -26.4, 3.62, 3.31, 3.7, 0x154d8f), sheet(-1.0, -28.94, 3.69, 2.12, 3.83, 0x9ebdb1, true),
+        sheet(1.0, -31.76, 3.24, 2.05, 3.66, 0xc83420), sheet(-1.0, -35.52, 3.76, 3.32, 3.8, 0xa1bfcd, true),
+        sheet(1.0, -40.5, 3.53, 3.46, 3.57, 0x1d4176), sheet(-1.0, -49.56, 3.64, 3.9, 3.86, 0x942820),
+        sheet(1.0, -56.41, 3.91, 3.05, 3.67, 0x215e94), sheet(-1.0, -59.04, 3.69, 2.74, 3.91, 0x96b6cb, true)
+    ]
+    let saved = scene.key
+    let r = raohe.core.Rng.new(0x51234)
+    let cord = painted(mut scene, 0x292326)
+    let steel = painted(mut scene, 0xdeddd1, 7)
+    let water = water_material(mut scene)
+    for a in sheets {
+        scene.key = raohe.geometry.BucketKey {}
+        let x = a.side * (4.54 - a.w * 0.5)
+        pose(mut scene, v(x, 0.0, a.z))
+        let m = if a.clear { pvc(mut scene, a.tint, 0.44) } else { fabric(mut scene, a.tint) }
+        let phase = r.range(0.0, 5.0)
+        let sag = r.range(0.37, 0.62)
+        if a.clear { transparent(mut scene, true) }
+        patch(mut scene, m, 32, 28, a.side > 0.0, 0.0, 1.0) { u, t => sheet_point(a, phase, sag, u, t) }
+        scene.key = raohe.geometry.BucketKey { lod_tier: 1 }
+        let low = sheet_point(a, phase, sag, 0.5, 0.5)
+        rain_pool(mut scene, water, low.add(v(0.0, 0.039, 0.0)), a.w * 0.16, a.d * 0.18)
+        shelter(mut scene, v(0.0, a.top - 0.08, 0.0), a.w, a.d)
+        for u in [0.0f32, 1.0f32] {
+            for t in [0.0f32, 1.0f32] {
+                let p = sheet_point(a, phase, sag, u, t)
+                let tie = v(a.side * 5.71 - x, a.top + 0.25, (t - 0.5) * a.d)
+                if u == 0.0 {
+                    // Latch the short tether onto the nearest island's rail.
+                    tie = v(-x, 3.05, tie.z)
+                    let best: f32 = 2.6
+                    for st in stalls {
+                        let dz = (st.z - a.z - tie.z).abs()
+                        if st.center && dz < best {
+                            best = dz
+                            tie.x = st.x - x
+                        }
+                    }
+                    rod(mut scene, cord, tie, v(tie.x, 2.71, tie.z), 0.008)
+                }
+                rod(mut scene, cord, p, tie, 0.011)
+                prop(mut scene, protos.cylinder, steel, p, v(0.052, 0.032, 0.052))
+            }
+        }
+        if a.clear {
+            let y = a.top - 0.112
+            curtain(mut scene, m, steel, cord, v(a.w * 0.5 * a.side, y, 0.0), a.d, y - 2.55, PI * 0.5, phase)
+        }
+        scene.key.lod_tier = 2
+        for j in 0..24 {
+            let p = sheet_point(a, phase, sag, 0.0, r.next_f32())
+            fleck(mut scene, protos, steel, p.sub(v(0.0, 0.012, 0.0)), v(0.006, r.range(0.012, 0.025), 0.006))
+        }
+        scene.pop_mat()
+    }
+    scene.key = saved
+}

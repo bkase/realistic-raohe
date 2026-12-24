@@ -1,0 +1,470 @@
+namespace raohe.world
+
+// ---- Sculpture data -------------------------------------------------------
+
+priv const GUARDIAN_TEST_MATS: GuardianMaterials = GuardianMaterials { stone: 7, plaque: 9 }
+
+// Six little pyramids with 4 to 9 vertices. Record 0 starts at byte 0 and
+// takes 8 + 4 * 10 + 2 * 6 = 60 bytes.
+priv fn synthetic_guardians() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for record in 0..6u32 {
+        let vertices = 4 + record
+        let triangles = 2 + record
+        out.push_u32_le(vertices)
+        out.push_u32_le(triangles)
+        for i in 0..vertices {
+            for c in [(i * 1000).to_i16() - 2000, (record * 500).to_i16(), 4000 - (i * i * 100).to_i16()] { out.push_u16_le(c.to_u16()) }
+            for n in [0i8, 0i8, 127i8] { out.push_byte(n.to_u8()) }
+            out.push_byte((200 + i).to_u8())
+        }
+        for i in 0..triangles {
+            out.push_u16_le(0)
+            out.push_u16_le(((i + 1) % vertices).to_u16())
+            out.push_u16_le(((i + 2) % vertices).to_u16())
+        }
+    }
+    out
+}
+
+priv fn guardian_parse_fault(data: [u8]) -> Option<GuardianError> {
+    try {
+        let _ = parse_guardians_bin(data, GUARDIAN_TEST_MATS)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn expect_guardian_fault(data: [u8], fault: GuardianFault, record: u32, offset: u64) {
+    let .Some(e) = guardian_parse_fault(data) else {
+        assert false
+        return
+    }
+    assert e.fault == fault
+    assert e.record == record
+    assert e.offset == offset
+}
+
+priv fn guardian_patched(source: std.bytes.Bytes, at: u64, value: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(source.len())
+    let i: u64 = 0
+    for b in source.view_of() {
+        out.push_byte(if i >= at && i < at + 4 { ((value >> (8 * (i - at)).to_u32()) & 255).to_u8() } else { b })
+        i += 1
+    }
+    out
+}
+
+priv fn assert_guardian_mesh(mesh: GuardianMesh) {
+    let count = mesh.vertex_count()
+    assert mesh.vertices.len() == count.to_u64() * raohe.core.VERTEX_BYTES
+    assert mesh.indices.len() % 3 == 0 && !mesh.indices.is_empty()
+    for i in mesh.indices { assert i < count }
+    assert_temple_bounds(mesh.bounds)
+}
+
+priv fn assert_temple_bounds(b: raohe.core.Aabb) {
+    for x in [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z] { assert x.is_finite() }
+    assert b.min.x <= b.max.x && b.min.y <= b.max.y && b.min.z <= b.max.z
+}
+
+test "a well-formed file yields six packed levels, two plaques and two placed statues" {
+    let data = synthetic_guardians()
+    let g = parse_guardians_bin(data.view_of(), GUARDIAN_TEST_MATS)?
+    assert g.levels.len() == GUARDIAN_RECORDS
+    for i in 0..6 {
+        assert_guardian_mesh(g.levels[i])
+        assert g.levels[i].vertex_count() == 4 + i.to_u32()
+        assert g.levels[i].triangle_count() == 2 + i.to_u32()
+    }
+    // Second vertex of the first record: position in metres, material, shade.
+    let v = g.levels[0].vertices
+    assert (std.f32.from_bits(std.bytes.load_u32_le(v, 24)) + 0.05).abs() < 1e-6
+    assert (std.f32.from_bits(std.bytes.load_u32_le(v, 32)) - 0.195).abs() < 1e-6
+    assert std.bytes.load_u16_le(v, 24 + 20) == GUARDIAN_TEST_MATS.stone
+    assert v.view_of()[24 + 22] == 201
+    assert g.plaques.len() == 2 && g.instances.len() == 2
+    for s in 0..2 {
+        assert_guardian_mesh(g.plaques[s])
+        assert std.bytes.load_u16_le(g.plaques[s].vertices, 20) == GUARDIAN_TEST_MATS.plaque
+        // Material 65535 keeps the ids packed in the vertices.
+        assert g.instances[s].len() == raohe.core.INSTANCE_BYTES
+        assert std.f32.from_bits(std.bytes.load_u32_le(g.instances[s], 48)) == 65535.0
+        assert (g.transforms[s].m[13] - 0.551).abs() < 1e-6
+    }
+    assert (g.transforms[0].m[12] - 13.496).abs() < 1e-4 && (g.transforms[1].m[12] - 17.904).abs() < 1e-4
+}
+
+test "truncated and corrupted sculpture data is rejected where it breaks" {
+    let good = synthetic_guardians()
+    let bytes = good.view_of()
+    assert guardian_parse_fault(bytes).is_none()
+    expect_guardian_fault(bytes[0..0], .Truncated, 0, 0)
+    expect_guardian_fault(bytes[0..7], .Truncated, 0, 0)
+    // Counts promise more than there is: in the vertices, then the triangles.
+    expect_guardian_fault(bytes[0..47], .Truncated, 0, 8)
+    expect_guardian_fault(bytes[0..59], .Truncated, 0, 8)
+    // The second record never starts.
+    expect_guardian_fault(bytes[0..60], .Truncated, 1, 60)
+    // The last record is 140 bytes; the fault points past its two counts.
+    expect_guardian_fault(bytes[0..bytes.len() - 1], .Truncated, 5, bytes.len() - 132)
+    expect_guardian_fault(guardian_patched(good, 0, 0).view_of(), .Empty, 0, 0)
+    expect_guardian_fault(guardian_patched(good, 4, 0).view_of(), .Empty, 0, 0)
+    expect_guardian_fault(guardian_patched(good, 0, 65537).view_of(), .TooManyVertices, 0, 0)
+    expect_guardian_fault(guardian_patched(good, 0, std.u32.MAX).view_of(), .TooManyVertices, 0, 0)
+    // A triangle count that would wrap 32-bit arithmetic.
+    expect_guardian_fault(guardian_patched(good, 4, std.u32.MAX).view_of(), .Truncated, 0, 8)
+    expect_guardian_fault(guardian_patched(good, 48, 4 << 16).view_of(), .IndexOutOfRange, 0, 50)
+    let long = good.clone()
+    long.push_byte(0)
+    expect_guardian_fault(long.view_of(), .TrailingBytes, 6, good.len())
+}
+
+test "no prefix of the data parses and none of them traps" {
+    let good = synthetic_guardians()
+    for end in 0..good.len() { assert guardian_parse_fault(good.view_of()[0..end]).is_some() }
+}
+
+test "random damage never reads outside the data" (seed: u64) {
+    let rng = raohe.core.Rng.new(seed.to_u32() + 17)
+    let good = synthetic_guardians()
+    for _ in 0..200 {
+        let at = (rng.next_f32() * (good.len() - 4).to_f32()).to_u64()
+        let bad = guardian_patched(good, at, (rng.next_f32() * 4294967040.0).to_u32())
+        let kept = (rng.next_f32() * bad.len().to_f32()).to_u64() + 1
+        // A flipped coordinate or normal is still a valid file.
+        let result = guardian_parse_fault(bad.view_of()[0..std.num.min(kept, bad.len())])
+        assert result.is_some() || kept >= bad.len()
+    }
+}
+
+test "level of detail switches exactly at 20 and 136 square metres" {
+    assert GuardianMeshes.select_lod(0.0) == 0
+    assert GuardianMeshes.select_lod(19.999) == 0
+    assert GuardianMeshes.select_lod(20.0) == 1
+    assert GuardianMeshes.select_lod(135.99) == 1
+    assert GuardianMeshes.select_lod(136.0) == 2
+    assert GuardianMeshes.select_lod(1e9) == 2
+
+    let g = parse_guardians_bin(synthetic_guardians().view_of(), GUARDIAN_TEST_MATS)?
+    let near = g.choose(1, raohe.core.v3(17.9, 1.6, 3.0))
+    assert near.lod == 0 && near.record == 3 && near.show_plaque
+    let middle = g.choose(1, raohe.core.v3(17.9, 1.6, 9.0))
+    assert middle.lod == 1 && middle.record == 4 && !middle.show_plaque
+    let far = g.choose(0, raohe.core.v3(0.0, 1.6, -40.0))
+    assert far.lod == 2 && far.record == 2 && far.triangles == 4
+}
+
+// Record sizes of public/architecture/guardians.bin.
+priv const GUARDIAN_SHIPPED_VERTICES: [u32; 6] = [20996, 3747, 635, 20997, 3747, 634]
+priv const GUARDIAN_SHIPPED_TRIANGLES: [u32; 6] = [42000, 7500, 1280, 42000, 7500, 1280]
+
+priv fn assert_guardian_levels(g: GuardianMeshes) {
+    for i in 0..6 {
+        assert_guardian_mesh(g.levels[i])
+        assert g.levels[i].vertex_count() == GUARDIAN_SHIPPED_VERTICES[i]
+        assert g.levels[i].triangle_count() == GUARDIAN_SHIPPED_TRIANGLES[i]
+    }
+    for s in 0..GUARDIAN_STATUES {
+        let foot = g.transforms[s].m
+        let near = g.choose(s, raohe.core.v3(foot[12], 1.6, foot[14] + 2.0))
+        let distant = g.choose(s, raohe.core.v3(foot[12], 1.6, foot[14] + 40.0))
+        assert near.triangles >= 40000 && near.show_plaque
+        assert distant.triangles < 2000 && !distant.show_plaque
+    }
+}
+
+// The package declares no file access, so this stands in for the sculptures:
+// six spiral blobs with the shipped counts, and therefore the shipped size.
+test "a file with the shipped record sizes has the triangle counts the walkthrough checks" {
+    let data = std.bytes.Bytes.with_capacity(GUARDIANS_BIN_BYTES)
+    for record in 0..6 {
+        let count = GUARDIAN_SHIPPED_VERTICES[record]
+        data.push_u32_le(count)
+        data.push_u32_le(GUARDIAN_SHIPPED_TRIANGLES[record])
+        for i in 0..count {
+            let y = i.to_f32() / count.to_f32()
+            let (s, c) = (i.to_f32() * 2.39996).sin_cos()
+            let r = (0.25 - (y - 0.5) * (y - 0.5)).max(0.0).sqrt()
+            for x in [0.7 * r * s, 1.2 * y, 0.7 * r * c] { data.push_u16_le((x / 0.00005).to_i16().to_u16()) }
+            for n in [2.0 * r * s, 2.0 * y - 1.0, 2.0 * r * c] { data.push_byte((n * 127.0).to_i8().to_u8()) }
+            data.push_byte(255)
+        }
+        for i in 0..GUARDIAN_SHIPPED_TRIANGLES[record] {
+            for k in [0u32, 13u32, 21u32] { data.push_u16_le(((i + k) % count).to_u16()) }
+        }
+    }
+    assert data.len() == GUARDIANS_BIN_BYTES
+    assert_guardian_levels(parse_guardians_bin(data.view_of(), GUARDIAN_TEST_MATS)?)
+}
+
+// ---- Sculpting tools ------------------------------------------------------
+
+priv fn temple_position(chunk: raohe.geometry.MeshChunk, index: u32) -> raohe.core.Vec3 {
+    let i = index.to_u64() * raohe.core.VERTEX_BYTES
+    raohe.core.v3(std.f32.from_bits(std.bytes.load_u32_le(chunk.vertices, i)),
+                  std.f32.from_bits(std.bytes.load_u32_le(chunk.vertices, i + 4)),
+                  std.f32.from_bits(std.bytes.load_u32_le(chunk.vertices, i + 8)))
+}
+
+priv fn temple_normal(chunk: raohe.geometry.MeshChunk, index: u32) -> raohe.core.Vec3 {
+    let i = index.to_u64() * raohe.core.VERTEX_BYTES + 12
+    let x = std.bytes.load_u16_le(chunk.vertices, i).to_i16().to_f32() / 32767.0
+    let y = std.bytes.load_u16_le(chunk.vertices, i + 2).to_i16().to_f32() / 32767.0
+    let z = 1.0 - x.abs() - y.abs()
+    let t = (-z).max(0.0)
+    raohe.core.normalize(raohe.core.v3(x + (if x >= 0.0 { -t } else { t }), y + (if y >= 0.0 { -t } else { t }), z))
+}
+
+// Fraction of triangles whose winding agrees with their shading normals.
+priv fn temple_agreement(chunk: raohe.geometry.MeshChunk) -> f32 {
+    let good: u64 = 0
+    let count = chunk.indices.len() / 3
+    for i in 0..count {
+        let a = chunk.indices[i * 3]
+        let b = chunk.indices[i * 3 + 1]
+        let c = chunk.indices[i * 3 + 2]
+        let p = temple_position(chunk, a)
+        let face = raohe.core.cross(temple_position(chunk, b).sub(p), temple_position(chunk, c).sub(p))
+        let shade = temple_normal(chunk, a).add(temple_normal(chunk, b)).add(temple_normal(chunk, c))
+        if raohe.core.dot(face, shade) >= 0.0 { good += 1 }
+    }
+    good.to_f32() / count.to_f32()
+}
+
+test "carving tools emit outward surfaces without degenerate input" {
+    let scene = raohe.geometry.SceneBuilder.new()
+    scene.key.zone_z_bucket = 1
+    temple_taper(mut scene, [tv3(0.0, 0.0, 0.0), tv3(0.0, 1.0, 0.0), tv3(1.0, 1.0, 0.0)], 0.1, 0.02, 8, 4, 0)
+    scene.key.zone_z_bucket = 2
+    temple_rosette(mut scene, tv3(0.0, 0.0, 0.0), 0.1, 6, 0.03, 0)
+    temple_stud(mut scene, tv3(1.0, 0.0, 0.0), 0.1, 0.05, 10, 0)
+    scene.key.zone_z_bucket = 3
+    temple_beam(mut scene, tv3(0.0, 0.0, 0.0), tv3(0.0, 0.0, 2.0), 0.1, 0.2, 0.01, 0)
+    temple_beam(mut scene, tv3(1.0, 1.0, 1.0), tv3(1.0, 1.0, 1.0), 0.1, 0.2, 0.01, 0)
+    scene.key.zone_z_bucket = 4
+    temple_cloud(mut scene, tv3(0.0, 0.0, 0.0), 0.1, 1.0, 0)
+    temple_cloud(mut scene, tv3(0.0, 0.0, 0.0), 0.1, -1.0, 0)
+    assert scene.chunks.len() == 4
+    for chunk in scene.chunks { assert temple_agreement(chunk) > 0.99 }
+    // The flower faces the street.
+    let flower = scene.chunks[1]
+    for i in 0..flower.vertex_count() { assert temple_normal(flower, i).z > 0.0 }
+    let beam = scene.chunks[2].bounds
+    assert (beam.max.z - 2.0).abs() < 1e-5 && (beam.max.x - 0.05).abs() < 1e-5
+}
+
+test "a spine keeps an orthonormal frame and a column coil faces outwards" {
+    let path = Vec.with_capacity<raohe.core.Vec3>(20)
+    for i in 0..20 { path.push(temple_around(tv3(3.0, 0.0, 1.0), i.to_f32() * 0.451, 0.064 * i.to_f32(), 0.235)) }
+    let spine = temple_spine(path, 5, tv3(0.0, 0.0, 1.0), .Some(tv3(3.0, 0.0, 1.0)))
+    assert spine.points.len() == 96
+    for i in 0..spine.points.len() {
+        let out = raohe.core.normalize(tv3(spine.points[i].x - 3.0, 0.0, spine.points[i].z - 1.0))
+        assert (raohe.core.len(spine.ups[i]) - 1.0).abs() < 1e-3
+        assert raohe.core.dot(spine.ups[i], spine.tangents[i]).abs() < 1e-3
+        assert raohe.core.dot(spine.ups[i], out) > 0.95
+    }
+}
+
+// ---- Temple ---------------------------------------------------------------
+
+priv fn built_temple(seed: u32) -> raohe.geometry.SceneBuilder {
+    let scene = raohe.geometry.SceneBuilder.new()
+    let protos = raohe.geometry.register_prototypes(mut scene)
+    build_temple(mut scene, protos, seed)
+    scene
+}
+
+priv fn expect_temple_block(scene: raohe.geometry.SceneBuilder, x: f32, z: f32, w: f32, d: f32) {
+    let found = false
+    for b in scene.blocks {
+        if (b.x - x).abs() < 0.002 && (b.z - z).abs() < 0.002 && (b.w - w).abs() < 0.002 && (b.d - d).abs() < 0.002 { found = true }
+    }
+    assert found
+}
+
+test "the temple is a rich, bounded and well-wound mesh in every detail tier" {
+    let scene = built_temple(1)
+    let triangles: [u64; 4] = [0; 4]
+    let bounds = raohe.core.Aabb.empty()
+    assert scene.chunks.len() > 30
+    for chunk in scene.chunks {
+        let count = chunk.vertex_count()
+        assert !chunk.indices.is_empty() && chunk.indices.len() % 3 == 0
+        for i in chunk.indices { assert i < count }
+        for i in 0..count {
+            let id = std.bytes.load_u16_le(chunk.vertices, i.to_u64() * raohe.core.VERTEX_BYTES + 20)
+            assert id.to_u64() < scene.materials.rows.len()
+        }
+        assert_temple_bounds(chunk.bounds)
+        assert temple_agreement(chunk) > 0.985
+        bounds.include(chunk.bounds.min)
+        bounds.include(chunk.bounds.max)
+        triangles[chunk.key.lod_tier.to_u64()] += chunk.indices.len() / 3
+    }
+    assert triangles[0] > 100000 && triangles[0] < 170000
+    assert triangles[1] > 150000 && triangles[1] < 300000
+    assert triangles[2] > 60000 && triangles[2] < 130000
+    assert triangles[3] > 3000 && triangles[3] < 15000
+    // Seventeen metres wide, dragons and flames up to sixteen high, and not a
+    // vertex below the paving.
+    assert bounds.min.x > 5.5 && bounds.min.x < 7.3 && bounds.max.x < 25.9 && bounds.max.x > 24.1
+    assert bounds.min.y >= -0.02 && bounds.max.y > 14.5 && bounds.max.y < 17.0
+    assert bounds.max.z < 2.7 && bounds.min.z > -8.0
+}
+
+test "lamps, fixtures, smoke, collision and shadows are all registered" {
+    let scene = built_temple(1)
+    assert scene.lamps.len() == 44
+    let fixtures: u64 = 0
+    for lamp in scene.lamps {
+        assert lamp.power > 0.0 && lamp.radius > 1.0 && lamp.y > 1.0
+        if lamp.fixture { fixtures += 1 }
+    }
+    assert fixtures == 9 && scene.fixtures.len() == 9
+    // Three altars and the great censer.
+    assert scene.heat_sources.len() == 4
+    for h in scene.heat_sources { assert h.kind == .Smoke && h.strength > 0.0 && h.y > 1.3 }
+    assert scene.contacts.len() == 12
+    assert scene.roofs.len() == 1 && scene.roofs[0].y == 6.1
+    assert scene.occluders.len() == 40
+    for box in scene.occluders { assert_temple_bounds(box) }
+    assert scene.blocks.len() == 5
+    expect_temple_block(scene, 15.7, -4.3, 17.0, 7.8)
+    expect_temple_block(scene, 15.7, 0.25, 16.8, 1.487)
+    expect_temple_block(scene, 11.488, 1.915, 1.421, 1.061)
+    for s in 0..GUARDIAN_STATUES {
+        let m = guardian_transform(s).m
+        expect_temple_block(scene, m[12], m[14], 1.114, 1.124)
+    }
+}
+
+test "building leaves the scene's transform, key and shading as it found them" {
+    let scene = raohe.geometry.SceneBuilder.new()
+    let protos = raohe.geometry.register_prototypes(mut scene)
+    scene.key.lod_tier = 2
+    scene.ao = 190
+    scene.tint = 77
+    build_temple(mut scene, protos, 5)
+    assert scene.key == raohe.geometry.BucketKey { lod_tier: 2 }
+    assert scene.ao == 190 && scene.tint == 77
+    let identity = raohe.core.identity()
+    for i in 0..16 { assert scene.current_mat().m[i] == identity.m[i] }
+}
+
+priv fn same_temple_vertices(a: raohe.geometry.MeshChunk, b: raohe.geometry.MeshChunk) -> bool {
+    if a.vertices.len() != b.vertices.len() { return false }
+    for i in 0..a.vertices.len() / 4 {
+        if std.bytes.load_u32_le(a.vertices, i * 4) != std.bytes.load_u32_le(b.vertices, i * 4) { return false }
+    }
+    true
+}
+
+test "the same seed builds the same temple and another only moves loose things" {
+    let a = built_temple(3)
+    let b = built_temple(3)
+    let c = built_temple(4)
+    assert a.chunks.len() == b.chunks.len() && a.chunks.len() == c.chunks.len()
+    let moved = false
+    for i in 0..a.chunks.len() {
+        assert same_temple_vertices(a.chunks[i], b.chunks[i]) && a.chunks[i].indices == b.chunks[i].indices
+        assert a.chunks[i].vertex_count() == c.chunks[i].vertex_count()
+        if !same_temple_vertices(a.chunks[i], c.chunks[i]) { moved = true }
+    }
+    assert moved
+}
+
+test "signs carry the temple's names and point at their own jobs" {
+    let scene = built_temple(1)
+    let wanted: [str; 5] = ["宮祐慈山松", "天上聖母", "國泰民安", "風調雨順", "嘉慶癸亥"]
+    let seen: u64 = 0
+    let fortune = false
+    for job in scene.sign_jobs {
+        assert job.width > 0 && job.height > 0 && !job.glyphs.is_empty()
+        for g in job.glyphs { assert g.x > 0.0 && g.x < job.width.to_f32() && g.y > 0.0 && g.y < job.height.to_f32() }
+        // Sort out the reading order from the positions: left to right on the
+        // plaque, top to bottom on the banners. Even runs are the shadows.
+        let wide = job.width > job.height
+        let text = ""
+        let last: f32 = -1.0
+        for _ in 0..job.glyphs.len() / 2 {
+            let next: Option<u64> = .None
+            let best: f32 = 1e9
+            for i in 0..job.glyphs.len() / 2 {
+                let at = if wide { job.glyphs[2 * i + 1].x } else { job.glyphs[2 * i + 1].y }
+                if at > last && at < best {
+                    best = at
+                    next = .Some(i)
+                }
+            }
+            let .Some(i) = next else { break }
+            text = "${text}${job.glyphs[2 * i + 1].text}"
+            last = best
+        }
+        if text == "福" { fortune = true }
+        for w in wanted { if text == w { seen += 1 } }
+        let users: u64 = 0
+        for row in scene.materials.rows { if row.tex_source == 1 && row.tex_layer == job.id { users += 1 } }
+        assert users == 1
+    }
+    assert fortune && seen == 5 && scene.sign_jobs.len() == 6
+}
+
+test "stone is stone, tiles only reflect, and nothing here is wood" {
+    let scene = built_temple(1)
+    let used = Vec.filled<bool>(scene.materials.rows.len(), false)
+    for chunk in scene.chunks {
+        for i in 0..chunk.vertex_count() {
+            used[std.bytes.load_u16_le(chunk.vertices, i.to_u64() * raohe.core.VERTEX_BYTES + 20).to_u64()] = true
+        }
+    }
+    let stones: u64 = 0
+    let tiles: u64 = 0
+    let silks: u64 = 0
+    let golds: u64 = 0
+    for i in 0..scene.materials.rows.len() {
+        let m = scene.materials.rows[i]
+        if m.tex_source != 0 { continue }
+        assert m.tex_layer != raohe.art.MAT_DARK_WOOD && m.tex_layer != raohe.art.MAT_WOOD_COUNTER
+        let glow = m.emissive.x + m.emissive.y + m.emissive.z
+        match m.tex_layer {
+            raohe.art.MAT_TEMPLE_STONE => {
+                assert used[i] && m.shader_mode == 5 && m.metallic == 0.0 && glow == 0.0
+                assert m.porosity == 0.7 && m.roughness == 0.70 && m.wet_coat_strength == 0.85
+                stones += 1
+            }
+            raohe.art.MAT_GRANITE_LION => {
+                assert m.shader_mode == 5 && m.metallic == 0.0 && glow == 0.0
+                assert m.porosity == 0.7 && m.roughness == 0.68 && m.wet_coat_strength == 0.85
+                stones += 1
+            }
+            raohe.art.MAT_TEMPLE_ROOF_TILE => {
+                assert used[i] && glow == 0.0 && m.roughness == 0.26 && m.wet_coat_strength == 0.95
+                tiles += 1
+            }
+            raohe.art.MAT_RED_LACQUER => { assert m.porosity == 0.1 && m.roughness == 0.28 && m.wet_coat_strength == 0.75 && glow == 0.0 }
+            raohe.art.MAT_BRASS_GOLD => {
+                assert m.metallic == 0.92 && glow == 0.0
+                if m.roughness == 0.24 { golds += 1 }
+            }
+            raohe.art.MAT_LANTERN_SILK => {
+                if m.shader_mode == 1 {
+                    assert m.emissive.x == 0.50 && m.emissive_mirror_scale == 5.0 && m.emissive.x > 3.0 * m.emissive.y && m.sss_tint.x > m.sss_tint.z
+                    silks += 1
+                }
+            }
+            _ => ()
+        }
+    }
+    assert stones == 7 && tiles == 1 && silks == 1 && golds == 1
+}
+
+test "guardian materials are shared between the pedestals and the late asset" {
+    let scene = built_temple(1)
+    let rows = scene.materials.rows.len()
+    let mats = GuardianMaterials.register(mut scene)
+    assert scene.materials.rows.len() == rows
+    assert scene.materials.rows[mats.stone.to_u64()].tex_layer == raohe.art.MAT_GRANITE_LION
+    let sign = scene.materials.rows[mats.plaque.to_u64()]
+    assert sign.tex_source == 1 && scene.sign_jobs[sign.tex_layer.to_u64()].glyphs.len() == 8
+}

@@ -1,0 +1,1246 @@
+// Apartment houses, the shops at their feet and the signs that light them.
+//
+// A house is modelled in local +Z with its shop fronts at z = 0. Upper walls
+// are built around their openings, so windows sit in real reveals, and the
+// first floor's caged balconies project over the canopies.
+namespace raohe.world
+
+priv struct ArchShop {
+    name: str
+    sub: str
+    plate: u64
+}
+
+/// Neighbourhood businesses, in the register of illuminated box signs.
+priv const ARCH_SHOPS: [ArchShop; 32] = [
+    ArchShop { name: "韓國館", sub: "KOREAN BBQ", plate: 1 }, ArchShop { name: "健和藥局", sub: "PHARMACY", plate: 2 },
+    ArchShop { name: "永和鐘錶", sub: "WATCH & REPAIR", plate: 0 }, ArchShop { name: "金生珠寶銀樓", sub: "JEWELLERY", plate: 6 },
+    ArchShop { name: "美夢成真", sub: "BEAUTY", plate: 7 }, ArchShop { name: "手機配件", sub: "MOBILE", plate: 3 },
+    ArchShop { name: "饒河豆花", sub: "SINCE 1987", plate: 0 }, ArchShop { name: "路邊居酒屋", sub: "SAKE", plate: 4 },
+    ArchShop { name: "台灣伴手禮", sub: "TAIPEI", plate: 1 }, ArchShop { name: "正宗藥燉排骨", sub: "HERBAL SOUP", plate: 3 },
+    ArchShop { name: "松山冰果室", sub: "FRESH JUICE", plate: 5 }, ArchShop { name: "幸福鞋店", sub: "SHOES", plate: 8 },
+    ArchShop { name: "足體養生館", sub: "MASSAGE", plate: 2 }, ArchShop { name: "台灣茶行", sub: "TEA HOUSE", plate: 4 },
+    ArchShop { name: "金龍大旅社", sub: "HOTEL", plate: 9 }, ArchShop { name: "花枝羹", sub: "LOCAL FOOD", plate: 1 },
+    ArchShop { name: "阿婆麵線", sub: "HANDMADE", plate: 0 }, ArchShop { name: "韓式拍貼機", sub: "PHOTO", plate: 7 },
+    ArchShop { name: "美髮造型", sub: "HAIR SALON", plate: 8 }, ArchShop { name: "廣東粥", sub: "CONGEE", plate: 1 },
+    ArchShop { name: "傳統推拿", sub: "MASSAGE", plate: 3 }, ArchShop { name: "明德眼鏡", sub: "OPTICAL", plate: 5 },
+    ArchShop { name: "寶島牛肉麵", sub: "BEEF NOODLE", plate: 0 }, ArchShop { name: "台北皮鞋", sub: "LEATHER", plate: 4 },
+    ArchShop { name: "杏仁茶", sub: "ALMOND TEA", plate: 3 }, ArchShop { name: "彩虹冰屋", sub: "ICE DESSERT", plate: 6 },
+    ArchShop { name: "松山診所", sub: "CLINIC", plate: 5 }, ArchShop { name: "老街茶坊", sub: "TEA", plate: 2 },
+    ArchShop { name: "饒河百貨", sub: "DEPARTMENT", plate: 9 }, ArchShop { name: "深夜食堂", sub: "SINCE 1996", plate: 1 },
+    ArchShop { name: "冷飲專賣店", sub: "COLD DRINKS", plate: 7 }, ArchShop { name: "明新香舖", sub: "INCENSE", plate: 0 }
+]
+
+/// Background, lettering, accent, and the light the plate throws.
+priv const ARCH_PLATES: [[u32; 4]; 10] = [
+    [0xae1313, 0xfff09a, 0xffe076, 0xff3920], [0xfff8d9, 0xc02115, 0x14317b, 0xffc18a],
+    [0x02563e, 0xfffdd3, 0xffdc65, 0x44ecac], [0xffe031, 0x141427, 0xbe2b11, 0xffb636],
+    [0xfffcf2, 0x170f0d, 0xad1910, 0xffdbcb], [0x1457a3, 0xf6ffff, 0x95fff1, 0x6ebeff],
+    [0x25164c, 0xffd534, 0xe89614, 0xac73ff], [0xba1850, 0xffebdc, 0xffeb86, 0xff4c76],
+    [0x161614, 0xffeec8, 0xe09d58, 0xffb956], [0x6e0b12, 0xf65423, 0xffe85d, 0xff3816]
+]
+
+/// Tube age: a closed shop's dead box, then dim to freshly relamped.
+priv const ARCH_LEVELS: [f32; 5] = [0.4, 0.95, 1.5, 1.85, 2.4]
+
+priv const ARCH_ROOMS: [u32; 32] = [
+    2, 1, 0, 0, 5, 3, 2, 2, 3, 2, 3, 5, 0, 0, 0, 2, 2, 5, 5, 2, 0, 1, 2, 5, 0, 3, 1, 0, 3, 2, 3, 4
+]
+
+/// Slots of ArchKit.signs past the 32 blades and 32 fascia signs.
+pub const ARCH_SLOT_NOTICE: u64 = 64
+pub const ARCH_SLOT_STICKER: u64 = 72
+pub const ARCH_SLOT_PAINTED: u64 = 80
+
+pub fn arch_tint(shop: u64) -> u32 { ARCH_PLATES[ARCH_SHOPS[shop].plate][3] }
+
+priv fn arch_glyph_count(text: str) -> u64 { text.len() / 3 }
+priv fn arch_glyph_at(text: str, i: u64) -> str { text[i * 3..i * 3 + 3].clone() }
+
+// Latin captions are letterspaced on fascia signs.
+priv fn arch_spaced(text: str) -> str {
+    let out: str = ""
+    for i in 0..text.len() {
+        if i > 0 { out.push(" ") }
+        out.push(text[i..i + 1])
+    }
+    out
+}
+
+priv fn arch_blade_caption(shop: u64) -> str {
+    match shop {
+        0 => "韓 式 料 理"
+        2 => "專 業 維 修"
+        5 => "保 護 貼"
+        8 => "台 北 松 山"
+        13 => "高 山 茶"
+        25 => "新 鮮 現 做"
+        _ => ARCH_SHOPS[shop].sub.clone()
+    }
+}
+
+priv fn arch_fascia_caption(shop: u64) -> str {
+    match shop {
+        5 => "手 機 維 修 • 配 件"
+        13 => "阿里山高山茶 • 東方美人"
+        22 => "紅 燒  清 燉  牛 肉 湯"
+        _ => arch_spaced(ARCH_SHOPS[shop].sub)
+    }
+}
+
+priv fn arch_has_emblem(shop: u64) -> bool { shop % 4 == 1 || shop % 4 == 2 || shop == 0 }
+
+// The same proportions as the 216 x 864 and 696 x 192 canvas plates.
+priv fn ArchKit.blade_job(mut k: ArchKit, shop: u64) -> u32 {
+    if k.signs[shop] != std.u32.MAX { return k.signs[shop] }
+    let plate = ARCH_SHOPS[shop].plate
+    let bg = ARCH_PLATES[plate][0]
+    let fg = ARCH_PLATES[plate][1]
+    let accent = ARCH_PLATES[plate][2]
+    let glyphs: Vec<raohe.geometry.GlyphRun> = []
+    let n = arch_glyph_count(ARCH_SHOPS[shop].name)
+    let step = 670.0 * 0.8889 / n.to_f32()
+    let size = (step * 0.948).min(153.0)
+    for i in 0..n {
+        let ink = if shop != 5 { fg } else if i < 2 { 0x1265bd } else { 0xdc2b1b }
+        let run = arch_glyph(arch_glyph_at(ARCH_SHOPS[shop].name, i), 96.0, 81.0 + (i.to_f32() + 0.5) * step, size, ink)
+        if plate == 9 {
+            run.stroke_color = accent
+            run.stroke_width = size * 0.05
+        } else if shop % 3 == 0 {
+            run.stroke_color = 0x1c0f0c
+            run.stroke_width = size * 0.06
+        }
+        glyphs.push(run)
+    }
+    let caption = arch_blade_caption(shop)
+    let small = (150.0 / (caption.len().to_f32() * 0.56)).clamp(13.0, 24.0)
+    glyphs.push(arch_glyph(move caption, 96.0, 716.0, small, accent))
+    k.signs[shop] = k.sign_job(192, 768, bg, accent, move glyphs)
+    k.signs[shop]
+}
+
+priv fn ArchKit.fascia_job(mut k: ArchKit, shop: u64) -> u32 {
+    let slot = shop + 32
+    if k.signs[slot] != std.u32.MAX { return k.signs[slot] }
+    let plate = ARCH_SHOPS[shop].plate
+    let bg = ARCH_PLATES[plate][0]
+    let fg = ARCH_PLATES[plate][1]
+    let accent = ARCH_PLATES[plate][2]
+    let text: str = if shop == 5 { "專業貼膜" } else { ARCH_SHOPS[shop].name.clone() }
+    let emblem = arch_has_emblem(shop)
+    let center: f32 = if emblem { 367.0 } else { 320.0 }
+    let span: f32 = if emblem { 484.0 } else { 566.0 }
+    let size = (span / arch_glyph_count(text).to_f32()).min(106.0)
+    let caption = arch_fascia_caption(shop)
+    k.signs[slot] = k.sign_job(640, 176, bg, accent, [
+        arch_glyph(move text, center, 76.0, size, fg), arch_glyph(move caption, center, 149.0, 22.0, accent)
+    ])
+    k.signs[slot]
+}
+
+/// Part of a disc facing +Z, from angle a0 to a1.
+pub fn ArchKit.arc(mut k: ArchKit, mat: u16, x: f32, y: f32, z: f32, inner: f32, outer: f32, a0: f32, a1: f32, segments: u64) {
+    for j in 0..segments {
+        let (s0, c0) = (a0 + (a1 - a0) * j.to_f32() / segments.to_f32()).sin_cos()
+        let (s1, c1) = (a0 + (a1 - a0) * (j + 1).to_f32() / segments.to_f32()).sin_cos()
+        k.quad(mat, raohe.core.v3(x + inner * c0, y + inner * s0, z), raohe.core.v3(x + outer * c0, y + outer * s0, z),
+               raohe.core.v3(x + outer * c1, y + outer * s1, z), raohe.core.v3(x + inner * c1, y + inner * s1, z), 0.2, 0.2, 0.8, 0.8)
+    }
+}
+
+/// Trade emblem laid over the acrylic: cross, phone, clock, leaf, bowl.
+priv fn ArchKit.crest(mut k: ArchKit, shop: u64, x: f32, y: f32, z: f32, r: f32, level: f32) {
+    let ink = k.glow(ARCH_PLATES[ARCH_SHOPS[shop].plate][1], level * 0.9, 4.0)
+    let pi = raohe.core.PI
+    match shop {
+        1 | 26 => {
+            k.slat(ink, x, y, z, r * 0.6, r * 1.85, 0.008)
+            k.slat(ink, x, y, z, r * 1.85, r * 0.6, 0.008)
+        }
+        5 => {
+            for s in ARCH_SIDES {
+                k.slat(ink, x + s * r * 0.55, y, z, r * 0.17, r * 1.7, 0.006)
+                k.slat(ink, x, y + s * r * 0.8, z, r * 1.2, r * 0.17, 0.006)
+            }
+            k.stud(ink, x, y - r * 0.55, z, r * 0.11, 0.004)
+        }
+        2 => {
+            k.ring(ink, x, y, z, r * 0.72, r * 0.86, 24)
+            k.slat(ink, x, y + r * 0.27, z, r * 0.12, r * 0.6, 0.004)
+            k.slat(ink, x + r * 0.2, y - r * 0.03, z, r * 0.44, r * 0.12, 0.004)
+            for s in ARCH_SIDES { k.slat(ink, x, y + s * r * 0.93, z, r * 0.7, r * 0.13, 0.004) }
+        }
+        13 | 24 | 27 => {
+            k.ring(ink, x, y, z, r * 0.86, r * 0.95, 24)
+            k.petal(ink, x, y - r * 0.45, z, pi * 0.32, 0.0, r * 1.15, r * 0.2)
+            k.petal(ink, x, y - r * 0.45, z, pi * 0.68, 0.0, r * 1.15, r * 0.2)
+            k.slat(ink, x, y - r * 0.4, z, r * 0.08, r * 0.7, 0.004)
+        }
+        10 | 25 => {
+            for i in 0..3 {
+                let hue: [u32; 3] = [0xfe8c5f, 0xffcf56, 0x539e94]
+                let band = k.glow(hue[i], level, 4.0)
+                let outer = r * (0.9 - 0.2 * i.to_f32())
+                k.arc(band, x, y - r * 0.05, z, outer - r * 0.14, outer, 0.0, pi, 10)
+            }
+            k.arc(ink, x, y - r * 0.12, z, 0.0, r * 0.8, pi, 2.0 * pi, 10)
+        }
+        0 | 7 | 9 | 15 | 16 | 19 | 22 | 29 => {
+            k.arc(ink, x, y - r * 0.05, z, 0.0, r * 0.86, pi, 2.0 * pi, 12)
+            for i in 0..3 {
+                let u = x + (i.to_f32() - 1.0) * r * 0.35
+                k.pipe(ink, [raohe.core.v3(u, y + r * 0.1, z), raohe.core.v3(u + r * 0.15, y + r * 0.38, z),
+                             raohe.core.v3(u - r * 0.12, y + r * 0.62, z), raohe.core.v3(u + r * 0.04, y + r * 0.92, z)], r * 0.05, 5, 3)
+            }
+        }
+        _ => {
+            k.ring(ink, x, y, z, r * 0.62, r * 0.78, 4)
+            k.ring(ink, x, y, z, 0.0, r * 0.4, 4)
+        }
+    }
+}
+
+/// A fascia sign facing local +Z.
+pub fn ArchKit.fascia_sign(mut k: ArchKit, shop: u64, x: f32, y: f32, z: f32, w: f32, h: f32, grade: u64) {
+    let job = k.fascia_job(shop)
+    let level = ARCH_LEVELS[grade]
+    let face = k.lightbox(job, level, 2.0)
+    k.panel(face, x, y, z, w, h)
+    if arch_has_emblem(shop) { k.crest(shop, x - w * 0.391, y + h * 0.06, z + 0.006, (h * 0.27).min(w * 0.075), level) }
+}
+
+priv fn ArchKit.blade_sign(mut k: ArchKit, shop: u64, z: f32, w: f32, h: f32, grade: u64) {
+    let job = k.blade_job(shop)
+    let level = ARCH_LEVELS[grade]
+    let face = k.lightbox(job, level, (h * 1.1).round())
+    k.panel(face, 0.0, 0.0, z, w, h)
+    k.crest(shop, 0.0, h * 0.441, z + 0.006, (w * 0.144).min(h * 0.05), level)
+}
+
+// ---- Shutters --------------------------------------------------------------
+
+/// Small printed notices on tin or card. Slots are shared by every wall.
+pub fn ArchKit.notice_job(mut k: ArchKit, n: u64) -> u32 {
+    let slot = ARCH_SLOT_NOTICE + n
+    if k.signs[slot] != std.u32.MAX { return k.signs[slot] }
+    let text: str = match n {
+        0 => "門前禁止停車"
+        1 => "私人車位"
+        2 => "小心階梯"
+        3 => "內有住戶"
+        4 => "請勿堆放雜物"
+        5 => "今日公休"
+        6 => "暫停營業"
+        _ => "請按門鈴"
+    }
+    let bg: u32 = if n % 3 == 1 { 0x87211a } else if n == 3 { 0x32777b } else { 0xede2bd }
+    let fg: u32 = if n % 3 == 1 || n == 3 { 0xfff4e4 } else if n % 2 == 1 { 0x222629 } else { 0x86251c }
+    let size = (224.0 / arch_glyph_count(text).to_f32()).min(48.0)
+    k.signs[slot] = k.sign_job(256, 88, bg, fg, [arch_glyph(move text, 128.0, 45.0, size, fg)])
+    k.signs[slot]
+}
+
+pub fn ArchKit.notice(mut k: ArchKit, n: u64, x: f32, y: f32, z: f32, w: f32) {
+    let print = k.notice_job(n)
+    let face = k.printed(print, 0.42, 0.1)
+    let m = k.m
+    k.tilt(x, y, z, 0.0, 0.0, k.wear.range(-0.061, 0.061))
+    k.box(m.dirty, 0.0, 0.0, -0.006, w + 0.018, w * 0.344 + 0.018, 0.012)
+    k.panel(face, 0.0, 0.0, 0.004, w, w * 0.344)
+    for s in ARCH_SIDES { k.stud(m.zinc, s * (w * 0.5 - 0.021), 0.0, 0.005, 0.008, 0.004) }
+    k.pop()
+}
+
+/// A roll-up shutter: real slats in register with the eleven the texture
+/// holds per repeat, in tracks, with hood, bottom rail, hasp and padlock.
+pub fn ArchKit.roller(mut k: ArchKit, x: f32, y: f32, z: f32, w: f32, h: f32, art: Option<u64>) {
+    let m = k.m
+    let seq = k.shutters
+    let habit: [u64; 7] = [0, 3, 1, 0, 1, 3, 0]
+    let index = art ?? habit[seq % 7]
+    let shades: [u32; 4] = [0xdfe8e4, 0xf0d9ca, 0xa3c4c9, 0xffede1]
+    let sheet = k.mat(raohe.MaterialDef {
+        base_color: raohe.core.hex_to_linear_rgb(shades[(seq + index) % 4]), ..k.s.materials.rows[m.shutter.to_u64()]
+    })
+    let slats = (h / 0.0826).round()
+    let bow = index.to_f32()
+    let bottom = y - h * 0.5
+    let left = x - w * 0.5
+    k.skin(sheet, 2, slats.to_u64() * 5, raohe.core.v2(w * 1.1, slats / 11.0)) { u, v =>
+        let f = (v * slats + 0.001).fract()
+        let curl = 0.021 * (1.0 - (1.6 * f - 0.7).abs().pow(2.5)) * raohe.core.smoothstep(0.0, 0.2, f)
+        raohe.core.v3(left + u * w, bottom + v * h, z + curl + 0.018 * (v * 5.0 + bow).sin() * (1.0 - (2.0 * u - 1.0).abs()))
+    }
+    for s in ARCH_SIDES {
+        let u = x + s * (w * 0.5 - 0.026)
+        k.eased(m.rusty, u, y, z + 0.046, 0.086, h, 0.071, 0.006)
+        k.slat(m.zinc, u - s * 0.035, y, z + 0.09, 0.021, h, 0.031)
+        for j in 0..4 { k.stud(m.black, u, bottom + 0.198 + j.to_f32() * (h - 0.394) / 3.0, z + 0.083, 0.013, 0.008) }
+    }
+    k.eased(m.zinc, x, bottom + 0.042, z + 0.052, w, 0.082, 0.093, 0.008)
+    k.slat(m.black, x, bottom + 0.016, z + 0.099, w, 0.014, 0.022)
+    k.eased(m.rusty, x, y + h * 0.5 - 0.035, z + 0.062, w + 0.124, 0.157, 0.233, 0.014)
+    k.slat(m.zinc, x, y + h * 0.5 - 0.079, z + 0.182, w + 0.142, 0.077, 0.021)
+    let lock = left + w * k.wear.range(0.24, 0.71)
+    k.eased(m.zinc, lock, bottom + 0.179, z + 0.085, 0.122, 0.137, 0.044, 0.006)
+    k.box(m.black, lock, bottom + 0.177, z + 0.112, 0.067, 0.015, 0.013)
+    k.pipe(m.stainless, [raohe.core.v3(lock - 0.022, bottom + 0.124, z + 0.122), raohe.core.v3(lock - 0.02, bottom + 0.178, z + 0.122),
+                         raohe.core.v3(lock + 0.02, bottom + 0.178, z + 0.122), raohe.core.v3(lock + 0.022, bottom + 0.124, z + 0.122)], 0.007, 6, 3)
+    k.eased(m.brass, lock, bottom + 0.11, z + 0.125, 0.07, 0.061, 0.037, 0.005)
+    if index == 1 || index == 2 {
+        let slot = ARCH_SLOT_PAINTED + index
+        if k.signs[slot] == std.u32.MAX {
+            let ink: u32 = if index == 1 { 0x8c2c18 } else { 0x293b38 }
+            let small: u32 = if index == 1 { 0x9a4a36 } else { 0x4b5b56 }
+            let title: str = if index == 1 { "禁止停車" } else { "台灣茶行" }
+            let below: str = if index == 1 { "請勿堆放雜物" } else { "烏龍茶 東方美人 高山茶" }
+            k.signs[slot] = k.sign_job(512, 224, 0xb9b8ac, ink, [
+                arch_glyph(move title, 256.0, 88.0, 112.0, ink), arch_glyph(move below, 256.0, 184.0, 33.0, small)
+            ])
+        }
+        let plate = k.printed(k.signs[slot], 0.5, 0.1)
+        let wide = (w * 0.72).min(1.9)
+        k.box(m.sheet, x, y + 0.18, z + 0.03, wide + 0.03, wide * 0.4375 + 0.03, 0.012)
+        k.panel(plate, x, y + 0.18, z + 0.042, wide, wide * 0.4375)
+        for s in ARCH_SIDES {
+            for t in ARCH_SIDES { k.stud(m.zinc, x + s * (wide * 0.5 - 0.03), y + 0.18 + t * (wide * 0.219 - 0.03), z + 0.042, 0.012, 0.006) }
+        }
+    } else if seq % 3 != 1 {
+        let n: u64 = if seq % 4 == 0 { 0 } else if seq % 4 == 2 { 4 } else { 5 }
+        k.notice(n, left + w * k.wear.range(0.24, 0.76), y + k.wear.range(-0.065, 0.423), z + 0.066, k.wear.range(0.454, 0.782))
+    }
+    k.shutters += 1
+}
+
+// ---- Shop interiors --------------------------------------------------------
+
+/// The six interiors of architecture/shops.webp, 2 x 3, v = 1 at the top.
+/// `left` and `right` crop the panel horizontally.
+priv fn ArchKit.photo(mut k: ArchKit, room: u32, left: f32, right: f32, x: f32, y: f32, z: f32, w: f32, h: f32, level: f32) {
+    let mat = k.mat(raohe.MaterialDef {
+        emissive: raohe.core.v3(level, level, level), emissive_mirror_scale: 1.8, roughness: 0.6,
+        tex_source: 2, tex_layer: 4, flags: ARCH_UNLIT
+    })
+    let inset: f32 = 0.011
+    let col = (room % 2).to_f32()
+    let row = (room / 2).to_f32()
+    let u0 = (col + inset + left * (1.0 - 2.0 * inset)) * 0.5
+    let u1 = (col + inset + right * (1.0 - 2.0 * inset)) * 0.5
+    k.panel_uv(mat, x, y, z, w, h, u0, 1.0 - (row + 1.0 - inset) / 3.0, u1, 1.0 - (row + inset) / 3.0)
+}
+
+priv fn ArchKit.sticker(mut k: ArchKit, n: u64, x: f32, y: f32, z: f32, w: f32, h: f32, tilt: f32) {
+    let slot = ARCH_SLOT_STICKER + n
+    if k.signs[slot] == std.u32.MAX {
+        let title: str = match n {
+            0 => "營業中"
+            1 => "冷氣開放"
+            2 => "今日特價"
+            3 => "禁止吸菸"
+            4 => "內用外帶"
+            5 => "請 推"
+            6 => "請 拉"
+            _ => "營業時間"
+        }
+        let below: str = match n {
+            0 => "OPEN"
+            1 => "歡迎光臨"
+            2 => "現金優惠"
+            3 => "NO SMOKING"
+            4 => "請先點餐"
+            5 => "PUSH"
+            6 => "PULL"
+            _ => "17:00 – 24:00"
+        }
+        let inks: [u32; 8] = [0xb7170d, 0x174f89, 0xae1c08, 0x8c1e1a, 0x632719, 0x285847, 0x2b617c, 0x2b3331]
+        let size: f32 = if n == 0 { 54.0 } else if n == 5 || n == 6 { 62.0 } else { 40.0 }
+        k.signs[slot] = k.sign_job(176, 192, inks[n], 0xfeecc7, [
+            arch_glyph(move title, 88.0, 72.0, size, 0xfcf7e4), arch_glyph(move below, 88.0, 142.0, 22.0, 0xffe6a8)
+        ])
+    }
+    let print = k.printed(k.signs[slot], 0.5, 0.3)
+    k.tilt(x, y, z, 0.0, 0.0, tilt)
+    k.panel(print, 0.0, 0.0, 0.0, w, h)
+    k.pop()
+}
+
+/// Gondola of packets and tins with price rails, for shops that stock goods.
+priv fn ArchKit.shelving(mut k: ArchKit, x: f32, z: f32, w: f32, food: bool) {
+    let m = k.m
+    let foods: [u32; 6] = [0xb94421, 0xe2c172, 0x3a7755, 0x94573b, 0xcb9412, 0x6c2238]
+    let drugs: [u32; 6] = [0xf4ebcf, 0x6987b4, 0xf8f1db, 0x557a60, 0xecdfba, 0xc9856e]
+    let wraps: [u16; 6] = [0; 6]
+    for i in 0..6 { wraps[i] = k.paint(if food { foods[i] } else { drugs[i] }, 0.36, 0.0) }
+    for s in ARCH_SIDES { k.slat(m.stainless, x + s * w * 0.5, 1.276, z, 0.026, 2.308, 0.037) }
+    let n = (w / 0.178).ceil().to_u64()
+    let step = w / n.to_f32()
+    for j in 0..4 {
+        let y = 0.907 + j.to_f32() * 0.326
+        k.eased(m.sheet, x, y, z, w, 0.03, 0.314, 0.004)
+        k.slat(m.paper, x, y, z + 0.162, w, 0.039, 0.011)
+        let tall = k.wear.range(0.134, 0.244)
+        for i in 0..n {
+            let u = x - w * 0.5 + step * (i.to_f32() + 0.5)
+            let h = tall * k.wear.range(0.783, 1.136)
+            let wrap = wraps[(i + j * 2) / 2 % 6]
+            if food && j % 2 == 1 {
+                k.post(wrap, u, y + h * 0.5 + 0.019, z, 0.068, h)
+                k.post(m.stainless, u, y + h + 0.021, z, 0.069, 0.015)
+            } else {
+                k.box(wrap, u, y + h * 0.5 + 0.019, z, step * 0.87, h, 0.141)
+            }
+            k.panel(if i % 3 == 0 { m.black } else { m.paper }, u, y + 0.074, z + 0.0745, step * 0.69, 0.039)
+        }
+    }
+    let cool = k.glow(0xe7faff, 13.0, 1.0)
+    k.box(cool, x, 2.209, z, w, 0.028, 0.062)
+}
+
+/// A formica table laid for the next party: sauces, tissues, chopsticks.
+priv fn ArchKit.table_setting(mut k: ArchKit, x: f32, z: f32, len: f32) {
+    let m = k.m
+    let tray = k.paint(0x962416, 0.34, 0.0)
+    let sauce = k.paint(0x3c1c13, 0.19, 0.0)
+    k.push(x, 0.855, z, 0.0)
+    k.eased(tray, -len * 0.17, 0.024, -0.091, 0.41, 0.038, 0.22, 0.006)
+    for j in 0..3 {
+        let u = -len * 0.17 + (j.to_f32() - 1.0) * 0.116
+        k.post(if j == 2 { m.cream } else { sauce }, u, 0.124, -0.101, 0.046, 0.164)
+        k.post(if j == 1 { m.black } else { tray }, u, 0.219, -0.101, 0.049, 0.042)
+        k.post(tray, u, 0.248, -0.101, 0.017, 0.033)
+    }
+    let u = len * 0.271
+    k.eased(m.wood, u, 0.067, -0.126, 0.244, 0.137, 0.172, 0.005)
+    k.turned(m.cream, u, 0.177, -0.126, 0.129, 0.079, 0.004, 0.217, 0.0, 0.0)
+    k.post(m.stainless, 0.085, 0.083, -0.105, 0.073, 0.169)
+    for j in 0..12 {
+        let (s, c) = (j.to_f32() * 2.36).sin_cos()
+        k.rod(m.oak, raohe.core.v3(0.085 + 0.042 * c, 0.089, -0.105 + 0.049 * s),
+              raohe.core.v3(0.085 + 0.061 * c, 0.263 + 0.018 * (j % 3).to_f32(), -0.105 + 0.069 * s), 0.005)
+    }
+    let bowl = k.p.bowl
+    for s in ARCH_SIDES {
+        k.place(bowl, len * 0.29 * s, 0.115, 0.116, 0.0, 0.28, m.cream)
+        for t in ARCH_SIDES {
+            k.rod(m.wood, raohe.core.v3(len * 0.29 * s - 0.149, 0.176, 0.069 + t * 0.009), raohe.core.v3(len * 0.29 * s + 0.096, 0.176, 0.167 + t * 0.009), 0.005)
+        }
+    }
+    k.pop()
+    for s in ARCH_SIDES {
+        k.push(x + len * 0.29 * s, 0.0, z + 0.391, 0.0)
+        k.eased(m.wood, 0.0, 0.529, 0.0, 0.371, 0.044, 0.342, 0.012)
+        k.eased(m.wood, 0.0, 0.923, 0.148, 0.34, 0.108, 0.026, 0.008)
+        k.pipe(m.stainless, [raohe.core.v3(-0.162, 0.132, 0.166), raohe.core.v3(-0.162, 1.0, 0.146), raohe.core.v3(-0.13, 1.03, 0.144),
+                             raohe.core.v3(0.13, 1.03, 0.144), raohe.core.v3(0.162, 1.0, 0.146), raohe.core.v3(0.162, 0.132, 0.166)], 0.014, 7, 2)
+        for t in ARCH_SIDES { k.rod(m.stainless, raohe.core.v3(t * 0.162, 0.132, -0.151), raohe.core.v3(t * 0.162, 0.513, -0.123), 0.014) }
+        k.pop()
+    }
+}
+
+/// Counter in front of the photographed back wall. The photo is only a
+/// dressing: counter, shelves, table, lamps, door and glass have depth.
+priv fn ArchKit.shop_fittings(mut k: ArchKit, room: u32, shop: u64, half: f32, door: f32, depth: f32, base: u16, trim: u16) {
+    let m = k.m
+    let offset = (half + door) * 0.5
+    let len = half - door - 0.086
+    let z: f32 = -0.37
+    k.eased(base, -offset, 0.551, z, len, 0.857, 0.56, 0.006)
+    k.eased(m.stainless, -offset, 0.991, z, len + 0.056, 0.057, 0.59, 0.006)
+    k.slat(trim, -offset, 0.872, z + 0.297, len, 0.063, 0.031)
+    for s in ARCH_SIDES { k.slat(trim, -offset + s * (len * 0.5 - 0.029), 0.562, z + 0.292, 0.041, 0.787, 0.067) }
+    if room == 2 || room == 0 {
+        let bowl = k.p.bowl
+        for j in 0..4 { k.place(bowl, -offset - 0.258, 1.085 + j.to_f32() * 0.046, z, 0.0, 0.28, m.cream) }
+        k.post(m.stainless, -offset + 0.09, 1.121, z, 0.082, 0.206)
+        for i in 0..11 {
+            k.rod(m.oak, raohe.core.v3(-offset + 0.09 + k.wear.range(-0.03, 0.03), 1.167, z),
+                  raohe.core.v3(-offset + 0.09 + k.wear.range(-0.09, 0.085), 1.328 + k.wear.range(0.0, 0.053), z + k.wear.range(-0.073, 0.082)), 0.006)
+        }
+        let cap = k.paint(0x931e15, 0.3, 0.0)
+        k.post(m.wood, -offset + 0.318, 1.117, z, 0.063, 0.189)
+        k.post(cap, -offset + 0.318, 1.223, z, 0.035, 0.049)
+    } else {
+        let screen = k.glow(0x9fd4e8, 0.9, 1.5)
+        k.eased(m.black, -offset, 1.055, z, 0.366, 0.074, 0.205, 0.008)
+        k.box(m.sheet, -offset, 1.169, z, 0.054, 0.163, 0.048)
+        k.turned(m.black, -offset, 1.294, z, 0.421, 0.273, 0.032, 0.137, 0.0, 0.0)
+        k.tilt(-offset, 1.294, z, 0.137, 0.0, 0.0)
+        k.panel(screen, 0.0, 0.0, 0.0175, 0.385, 0.235)
+        k.pop()
+    }
+    if room != 2 && room != 5 {
+        k.shelving(offset, -depth * 0.46, len * 0.874, room == 3 || room == 0)
+        return
+    }
+    let formica = k.paint(0xd6aa6f, 0.3, 0.0)
+    k.eased(if room == 2 { formica } else { m.wood }, offset, 0.823, -depth * 0.432, len, 0.064, 0.567, 0.006)
+    for s in ARCH_SIDES { k.box(m.sheet, offset + s * (len * 0.5 - 0.044), 0.47, -depth * 0.432, 0.059, 0.64, 0.48) }
+    if room == 2 && depth > 1.0 {
+        k.table_setting(offset, -depth * 0.432, len)
+        return
+    }
+    for i in 0..3 {
+        let u = offset + (i.to_f32() - 1.0) * len * 0.27
+        if room == 2 { k.post(m.cream, u, 0.943, -depth * 0.435, 0.098, 0.184) } else {
+            k.eased(m.paper, u, 0.935, -depth * 0.43, len * 0.23, 0.163, 0.291, 0.004)
+            k.slat(m.black, u, 0.935, -depth * 0.43 + 0.147, len * 0.1, 0.05, 0.004)
+        }
+    }
+}
+
+/// An open shop behind its glass. `at` is the house's origin on the ground.
+priv fn ArchKit.room(mut k: ArchKit, at: ArchLot, x: f32, w: f32, shop: u64, depth: f32) {
+    let m = k.m
+    let room = ARCH_ROOMS[shop]
+    let hot = room == 0 || room == 2 || room == 4
+    let width = w - 0.393
+    let half = width * 0.5
+    let back = -depth
+    let side = if hot { m.wood } else { m.sheet }
+    let plaster = k.mat(arch_layer(3, 0xfff6e8, 0.6, 0.8, 0.0, 0.3, 0.5))
+    let base = if hot { m.oak } else { plaster }
+    let tiles = k.mat(arch_layer(9, 0xb9b2a4, 0.5, 0.3, 0.0, 0.25, 0.8))
+    let door = width * 0.168
+    let levels: [f32; 3] = [0.68, 0.95, 1.3]
+    let warm = k.glow(0xffc16c, 14.0, 1.0)
+    let cool = k.glow(0xe7faff, 14.0, 1.0)
+    k.push(x, 0.0, 0.0, 0.0)
+    k.s.ao = 205
+    k.box(base, 0.0, 0.062, -depth * 0.5, width, 0.117, depth)
+    k.box(m.black, 0.0, 2.817, -depth * 0.5, width, 0.124, depth)
+    if at.details {
+        k.floor(tiles, 0.0, 0.1235, -depth * 0.5, width, depth)
+        k.eased(m.rubber, 0.0, 0.133, -0.36, door * 1.768, 0.017, 0.62, 0.004)
+    }
+    let crop: f32 = if room == 4 { 0.245 } else { 1.0 }
+    k.photo(room, if room == 4 { 0.006 } else { 0.0 }, crop, 0.0, 1.428, back + 0.016, width, 2.686, levels[shop % 3])
+    for s in ARCH_SIDES {
+        k.box(base, s * half, 1.475, -depth * 0.5, 0.049, 2.829, depth)
+        k.slat(side, 0.0, if s > 0.0 { 0.172 } else { 2.661 }, back + 0.05, width, 0.058, 0.049)
+        k.eased(m.stainless, s * (half - 0.044), 1.44, 0.044, 0.046, 2.74, 0.084, 0.005)
+        k.eased(m.zinc, s * door, 1.44, 0.024, 0.048, 2.718, 0.063, 0.005)
+        k.eased(side, s * (half - 0.125), 0.262, -depth * 0.5, 0.185, 0.223, depth, 0.006)
+        if depth <= 1.0 { continue }
+        k.push(s * (half - 0.038), 1.454, -depth * 0.5, -s * raohe.core.PI * 0.5)
+        if room == 2 {
+            let glazed = k.mat(arch_layer(9, 0xe6dcc6, 0.45, 0.28, 0.0, 0.25, 0.8))
+            k.panel(glazed, 0.0, 0.0, 0.004, depth - 0.025, 2.598)
+            k.slat(m.stainless, 0.0, 0.17, 0.046, depth - 0.055, 0.026, 0.032)
+            k.slat(m.stainless, 0.0, 0.613, 0.046, depth - 0.055, 0.026, 0.032)
+        } else {
+            let from: f32 = if room == 4 { 0.006 } else if s > 0.0 { 0.636 } else { 0.008 }
+            k.photo(room, from, from + (if room == 4 { 0.239 } else { 0.362 }), 0.0, 0.0, 0.0, depth - 0.025, 2.598, 0.68)
+        }
+        k.pop()
+    }
+    k.s.ao = 255
+    k.slat(m.zinc, 0.0, 2.303, 0.039, width, 0.069, 0.067)
+    k.eased(m.stainless, 0.0, 0.187, 0.048, width, 0.093, 0.082, 0.006)
+    k.eased(m.black, 0.0, 2.746, 0.15, width, 0.118, 0.48, 0.008)
+    k.box(if hot { warm } else { cool }, 0.0, 2.672, 0.271, width - 0.318, 0.036, 0.05)
+    if hot {
+        let n: u64 = if width > 4.1 { 3 } else { 2 }
+        for j in 0..n {
+            let u = (j.to_f32() - (n - 1).to_f32() * 0.5) * width * 0.288
+            let y = 2.231 + k.wear.range(-0.039, 0.03)
+            let z = -depth * 0.45
+            k.rod(m.black, raohe.core.v3(u, 2.827, z), raohe.core.v3(u, y, z), 0.009)
+            k.grade(m.oak, 0.17, y)
+            raohe.geometry.add_lathe(mut k.s, raohe.core.v3(u, y, z), [
+                raohe.core.v2(0.0, 0.05), raohe.core.v2(0.035, 0.048), raohe.core.v2(0.113, -0.018), raohe.core.v2(0.161, -0.066),
+                raohe.core.v2(0.168, -0.063), raohe.core.v2(0.12, -0.01),
+                raohe.core.v2(0.041, 0.063), raohe.core.v2(0.0, 0.066)
+            ], 16, if j % 2 == 1 { m.black } else { m.brass })
+            k.bulb(m.filament, u, y - 0.07, z, 0.045)
+        }
+    } else {
+        for i in 0..2 { k.box(cool, 0.0, 2.72, -0.512 - i.to_f32() * depth * 0.36, width * 0.64, 0.046, 0.061) }
+    }
+    // Narrow hinged door with a heavy polished pull, usually ajar.
+    k.push(-door, 0.0, 0.057, if shop % 3 == 1 { 0.413 } else { 0.081 })
+    k.eased(m.stainless, door * 2.0, 1.23, 0.0, 0.047, 2.068, 0.038, 0.005)
+    k.slat(m.stainless, door, 2.255, 0.0, door * 2.0, 0.027, 0.044)
+    k.eased(m.stainless, door, 0.219, 0.0, door * 2.0, 0.049, 0.045, 0.005)
+    let pull = door * 2.0 - 0.097
+    k.pipe(m.stainless, [raohe.core.v3(pull, 0.875, 0.0), raohe.core.v3(pull, 0.89, 0.066), raohe.core.v3(pull, 0.96, 0.071),
+                         raohe.core.v3(pull, 1.262, 0.071), raohe.core.v3(pull, 1.332, 0.066), raohe.core.v3(pull, 1.347, 0.0)], 0.017, 8, 3)
+    k.sticker(if shop % 2 == 1 { 5 } else { 6 }, door * 2.0 - 0.142, 1.52, 0.022, 0.117, 0.128, 0.0)
+    let near = at.details || at.z.abs() < 1.5
+    if near { k.panel(m.glass, door, 1.231, 0.0, door * 2.0 - 0.041, 1.984) }
+    k.pop()
+    if near {
+        let offset = (half + door) * 0.5
+        for s in ARCH_SIDES { k.panel(m.glass, s * offset, 1.232, 0.047, half - door - 0.042, 1.984) }
+        k.shop_fittings(room, shop, half, door, depth, base, side)
+        k.sticker(if room == 2 { 4 } else if room == 5 { 2 } else { shop % 2 }, offset, 1.668, 0.053, 0.366, 0.399, k.wear.range(-0.044, 0.044))
+        k.sticker(if shop % 2 == 1 { 7 } else { 3 }, -door - 0.246, 1.541, 0.056, 0.223, 0.243, 0.0)
+    }
+    k.pop()
+    let (sn, cs) = at.yaw.sin_cos()
+    k.light(at.x + x * cs - sn * depth * 0.39, 2.134, at.z - x * sn - cs * depth * 0.39, if hot { 0xffc080 } else { 0xd9edff }, 2.65, 3.2)
+}
+
+// ---- Windows ---------------------------------------------------------------
+
+/// What shows through an apartment window: lamplight behind curtains and
+/// blinds, or dark glass holding the reflection of the street.
+priv fn ArchKit.window_interior(mut k: ArchKit, x: f32, y: f32, z: f32, w: f32, h: f32, dim: bool) {
+    let n = k.wear.pick_u64(6)
+    if dim {
+        let glass = k.mat(raohe.MaterialDef {
+            base_color: raohe.core.v3(0.018, 0.024, 0.032), emissive: raohe.core.v3(0.004, 0.008, 0.014), roughness: 0.07,
+            metallic: 0.0, wet_coat_strength: 0.9, tex_layer: ARCH_UNTEXTURED
+        })
+        k.panel(glass, x, y, z, w, h)
+        if n >= 4 { return }
+        let cloth = k.mat(raohe.MaterialDef { base_color: raohe.core.v3(0.10, 0.085, 0.075), roughness: 0.14, ..k.s.materials.rows[glass.to_u64()] })
+        let cover = w * k.wear.range(0.12, 0.42)
+        k.panel(cloth, x - 0.5 * (w - cover), y, z + 0.014, cover, h)
+        if n < 2 { k.panel(cloth, x + 0.5 * (w - cover * 0.6), y, z + 0.014, cover * 0.6, h) }
+        return
+    }
+    let lamps: [u32; 6] = [0xffc97d, 0xfcdfb6, 0xf5e6c6, 0xc7e9e9, 0xe3f1fd, 0xffe8aa]
+    let level: f32 = if k.wear.next_f32() < 0.45 { 0.85 } else { 0.45 }
+    let glow = k.glow(lamps[n], level, 1.6)
+    let drape = k.glow(0xa77a5c, level * 0.62, 1.4)
+    let fold = k.glow(0x7d5744, level * 0.46, 1.4)
+    let shade = k.glow(0x3a2a22, level * 0.30, 1.0)
+    k.panel(glow, x, y, z, w, h)
+    k.panel(shade, x, y + h * 0.455, z + 0.012, w, h * 0.09)
+    if n % 3 != 2 {
+        // Bookcase or kitchen shelf standing against the glass.
+        let u = x + w * k.wear.range(-0.2, 0.2)
+        k.panel(shade, u, y - h * 0.30, z + 0.012, w * 0.27, h * 0.4)
+        k.panel(fold, u, y - h * 0.18, z + 0.020, w * 0.25, h * 0.022)
+        k.panel(fold, u, y - h * 0.34, z + 0.020, w * 0.25, h * 0.022)
+    }
+    if n % 3 == 0 {
+        let drop = k.wear.range(0.35, 0.85)
+        let slats = (drop * h / 0.105).ceil().to_u64()
+        for i in 0..slats { k.panel(drape, x, y + h * 0.5 - (i.to_f32() + 0.5) * 0.105, z + 0.028, w, 0.068) }
+        return
+    }
+    for s in ARCH_SIDES {
+        let cover = w * k.wear.range(0.12, 0.34)
+        for i in 0..4 {
+            let u = x + s * (w * 0.5 - cover * (i.to_f32() + 0.5) * 0.25)
+            k.panel(if i % 2 == 0 { drape } else { fold }, u, y, z + 0.028 + (i % 2).to_f32() * 0.01, cover * 0.25, h)
+        }
+    }
+}
+
+@derive(Copy)
+pub struct ArchBay {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    /// Glazed-in balcony that projects from the wall.
+    pub balcony: bool = false
+    /// Steel anti-theft cage, the city's favourite balcony.
+    pub bars: bool = false
+    pub cooler: bool = false
+    pub detail: bool = true
+    /// The wall was built around this opening.
+    pub reveal: bool = false
+}
+
+pub fn ArchKit.window_bay(mut k: ArchKit, b: ArchBay) {
+    let m = k.m
+    let dim = k.chance(0.69)
+    let frame = k.choose([m.stainless, m.cast, m.cast, m.rusty, m.black])
+    let (x, y, w) = (b.x, b.y, b.w)
+    let h: f32 = if b.balcony { 1.93 } else { 1.43 }
+    let proud: f32 = if b.balcony { 0.389 } else { 0.018 }
+    let z = if b.reveal && !b.balcony { -0.185 } else { proud }
+    if z > 0.0 { k.box(m.black, x, y, z * 0.47, w + 0.164, h + 0.173, z + 0.078) }
+    k.window_interior(x, y, z + 0.066, w, h, dim)
+    for s in ARCH_SIDES {
+        k.slat(frame, x + s * w * 0.5, y, z + 0.125, 0.052, h + 0.12, 0.081)
+        k.slat(frame, x, y + s * h * 0.5, z + 0.126, w + 0.073, 0.054, 0.076)
+    }
+    k.slat(frame, x, y, z + 0.124, 0.06, h, 0.053)
+    k.slat(frame, x, y + h * 0.246, z + 0.121, w, 0.045, 0.039)
+    if b.reveal && !b.balcony && !b.bars { k.eased(m.concrete, x, y - h * 0.5 - 0.075, 0.02, w + 0.2, 0.07, 0.2, 0.012) }
+    if b.balcony || b.bars {
+        let out = proud + 0.338
+        let base = y - h * 0.51 - 0.095
+        k.eased(if b.balcony { m.concrete } else { frame }, x, base, out * 0.5, w + 0.28, 0.126, out + 0.115, 0.012)
+        k.turned(m.sheet, x, y + h * 0.54 + 0.094, out * 0.5, w + 0.24, 0.068, out + 0.133, 0.067, 0.0, 0.0)
+        if b.detail {
+            let n = (w / 0.178).round()
+            let i: f32 = 0.0
+            while i <= n {
+                k.slat(frame, x + (i / n - 0.5) * (w + 0.129), y, out, 0.018, h + 0.217, 0.019)
+                i += 1.0
+            }
+            for j in 0..5 {
+                let v = base + 0.1 + (h + 0.176) * j.to_f32() * 0.246
+                k.slat(frame, x, v, out, w + 0.164, 0.024, 0.026)
+                if j % 2 != 0 { continue }
+                for s in ARCH_SIDES { k.beam(frame, raohe.core.v3(x + s * (w * 0.5 + 0.075), v, 0.0), raohe.core.v3(x + s * (w * 0.5 + 0.075), v, out), 0.027) }
+            }
+            if b.balcony && k.chance(0.32) {
+                let blue = k.paint(0x46607b, 0.8, 0.0)
+                k.rod(m.cable, raohe.core.v3(x - w * 0.5, y + 0.412, out - 0.12), raohe.core.v3(x + w * 0.5, y + 0.412, out - 0.12), 0.01)
+                for i in 0..3 {
+                    let cloth = k.choose([m.faded, m.cast, m.lacquer, blue])
+                    let lean = k.random(-0.075, 0.093)
+                    k.turned(cloth, x + (i.to_f32() - 1.0) * 0.413, y + 0.088, out - 0.115, 0.365, 0.65, 0.028, 0.0, 0.0, lean)
+                }
+            }
+        }
+    }
+    if b.cooler {
+        let unit = k.condenser()
+        k.place(unit, x + w * 0.22, y - h * 0.5 - 0.427, proud * 0.544, 0.0, 1.0, ARCH_OWN_MATERIALS)
+    }
+}
+
+// ---- Houses ----------------------------------------------------------------
+
+@derive(Copy)
+pub struct ArchLot {
+    pub x: f32
+    pub z: f32
+    pub yaw: f32
+    pub w: f32
+    pub storeys: u64
+    pub shop: u64
+    pub depth: f32
+    pub details: bool = true
+    pub shut: bool = false
+    /// Solid ground floor behind the shop. The corner house goes without:
+    /// its mass would stand inside the two shops around the corner.
+    pub ground: bool = true
+    /// Side wall left exposed by a lower neighbour: -1, 1, or 0 for none.
+    pub gable: f32 = 0.0
+}
+
+priv fn ArchKit.shop_front(mut k: ArchKit, lot: ArchLot, x: f32, w: f32, shop: u64, shut: bool) {
+    let m = k.m
+    let brown = k.paint(0x6f5248, 0.78, 0.05)
+    let jamb = k.choose([m.concrete, m.dirty, m.cast, brown])
+    let center: f32 = 1.46
+    let depth: f32 = if lot.x.abs() < 6.6 && lot.z > -5.0 { 0.738 } else { 1.937 }
+    k.box(jamb, x, center, -depth - 0.084, w, center * 2.0, 0.156)
+    for s in ARCH_SIDES {
+        k.eased(jamb, x + s * (w * 0.5 - 0.115), center, -0.15, 0.24, center * 2.0, 0.424, 0.014)
+        k.slat(m.cast, x + s * (w * 0.5 - 0.206), center, 0.087, 0.059, center * 2.0, 0.093)
+        // Party walls keep each shop's light at home.
+        k.occlude(x + s * (w * 0.5 - 0.02), center, -depth * 0.5 - 0.2, 0.08, center * 2.0, depth)
+    }
+    if shut {
+        k.roller(x, 1.39, 0.01, w - 0.432, 2.78, if shop == 13 { .Some(2) } else { .None })
+        k.occlude(x, 1.39, -0.15, w - 0.432, 2.78, 0.24)
+    } else {
+        k.room(lot, x, w, shop, depth)
+        k.occlude(x, center, -depth - 0.12, w, center * 2.0, 0.156)
+    }
+    let h = k.random(0.757, 1.016)
+    k.eased(m.black, x, 3.301, 0.188, w - 0.099, h + 0.078, 0.463, 0.01)
+    let grades: [u64; 4] = [1, 2, 2, 3]
+    let grade = if shut { 0 } else { grades[k.rng.pick_u64(4)] }
+    k.fascia_sign(shop, x, 3.301, 0.424, w - 0.152, h, grade)
+    for s in ARCH_SIDES {
+        k.slat(m.stainless, x, 3.301 + s * h * 0.511, 0.433, w - 0.103, 0.024, 0.079)
+        k.slat(m.cast, x + s * (w * 0.5 - 0.051), 3.301, 0.449, 0.044, h + 0.083, 0.124)
+    }
+}
+
+/// One storey of tiled wall around its openings, front face at z = 0.
+priv fn ArchKit.storey_wall(mut k: ArchKit, wall: u16, w: f32, y0: f32, y1: f32, bays: u64, center: f32, solid: bool) {
+    if solid {
+        k.box(wall, 0.0, 0.5 * (y0 + y1), -0.11, w, y1 - y0, 0.22)
+        return
+    }
+    let pitch = w / bays.to_f32()
+    let open = pitch - 0.476 + 0.06
+    let lo = center - 0.755
+    let hi = center + 0.755
+    k.box(wall, 0.0, 0.5 * (y0 + lo), -0.11, w, lo - y0, 0.22)
+    k.box(wall, 0.0, 0.5 * (hi + y1), -0.11, w, y1 - hi, 0.22)
+    for i in 0..=bays {
+        let mid = pitch * i.to_f32() - 0.5 * w
+        let left = if i == 0 { -0.5 * w } else { mid - 0.5 * (pitch - open) }
+        let right = if i == bays { 0.5 * w } else { mid + 0.5 * (pitch - open) }
+        k.box(wall, 0.5 * (left + right), center, -0.11, right - left, hi - lo, 0.22)
+    }
+}
+
+/// Corrugated sunshade on struts over one storey.
+priv fn ArchKit.sunshade(mut k: ArchKit, y: f32, w: f32, reach: f32, shift: f32, cover: u16) {
+    let m = k.m
+    let ribs = (w / 0.19).round()
+    for side in ARCH_SIDES {
+        k.skin(cover, ribs.to_u64() * 4, 1, raohe.core.v2(ribs / 2.0, 1.0)) { u, v =>
+            let a = if side > 0.0 { u } else { 1.0 - u }
+            raohe.core.v3(shift + (a - 0.5) * (w - 0.212), y - 0.195 + 0.235 * v + 0.02 * (a * ribs * raohe.core.TAU).sin() + 0.004 * side, reach * (1.0 - v))
+        }
+        let a = shift + side * (w * 0.5 - 0.26)
+        k.beam(m.rusty, raohe.core.v3(a, y - 0.2, reach - 0.042), raohe.core.v3(a, y - 0.876, 0.0), 0.035)
+    }
+    k.slat(m.rusty, shift, y - 0.215, reach - 0.03, w - 0.2, 0.035, 0.035)
+}
+
+/// Blind side wall: stair windows, condensers, drains, a sheet-metal repair
+/// and the ghost of a painted advertisement. Draws only from `wear`.
+priv fn ArchKit.gable(mut k: ArchKit, lot: ArchLot, h: f32, floor: f32) {
+    let m = k.m
+    let depth = lot.depth
+    k.push(lot.gable * lot.w * 0.5, 0.0, -depth * 0.5, lot.gable * raohe.core.PI * 0.5)
+    for j in 0..lot.storeys {
+        let v = 3.82 + j.to_f32() * floor
+        k.eased(m.concrete, 0.0, v + 0.05, 0.03, depth - 0.1, 0.11, 0.1, 0.014)
+        let x = -depth * 0.27
+        let y = v + floor * 0.55
+        k.box(m.black, x, y, 0.012, 1.06, 1.16, 0.05)
+        k.window_interior(x, y, 0.042, 0.94, 1.04, k.wear.next_f32() < 0.6)
+        k.eased(m.concrete, x, y - 0.62, 0.06, 1.16, 0.07, 0.16, 0.012)
+        for s in ARCH_SIDES {
+            k.slat(m.stainless, x + s * 0.49, y, 0.07, 0.05, 1.12, 0.07)
+            k.slat(m.stainless, x, y + s * 0.54, 0.07, 1.0, 0.05, 0.07)
+        }
+        k.slat(m.stainless, x, y, 0.066, 0.045, 1.04, 0.05)
+        for i in 0..6 { k.slat(m.rusty, x + (i.to_f32() - 2.5) * 0.18, y, 0.2, 0.016, 1.2, 0.016) }
+        for i in 0..3 { k.slat(m.rusty, x, y + (i.to_f32() - 1.0) * 0.55, 0.2, 1.06, 0.022, 0.022) }
+        let unit = k.condenser()
+        k.place(unit, x + 1.35, v + floor * 0.42, 0.0, 0.0, 1.0, ARCH_OWN_MATERIALS)
+        if j % 2 == 1 { k.place(unit, depth * 0.36, v + floor * 0.5, 0.0, 0.0, 1.0, ARCH_OWN_MATERIALS) }
+    }
+    for i in 0..3 {
+        let x = -depth * 0.5 + 0.42 + i.to_f32() * 0.19
+        k.post(if i == 1 { m.rusty } else { m.faded }, x, h * 0.5 + 1.9, 0.09, 0.045 + 0.012 * (i % 2).to_f32(), h - 3.8)
+        for j in 0..lot.storeys { k.box(m.zinc, x, 4.6 + j.to_f32() * floor, 0.06, 0.15, 0.03, 0.1) }
+    }
+    let wide = depth * 0.22
+    let ribs = (wide / 0.12).round()
+    k.skin(m.sheet, ribs.to_u64() * 4, 1, raohe.core.v2(1.0, 1.0)) { u, v =>
+        raohe.core.v3(depth * 0.36 + (u - 0.5) * wide, h - 1.75 + v * 1.7, 0.03 + 0.014 * (u * ribs * raohe.core.TAU).sin())
+    }
+    let ad = k.sign_job(240, 720, 0x8d8272, 0x6b3a2c, [
+        arch_glyph("台", 120.0, 100.0, 158.0, 0x6b3a2c), arch_glyph("灣", 120.0, 270.0, 158.0, 0x6b3a2c),
+        arch_glyph("茶", 120.0, 440.0, 158.0, 0x6b3a2c), arch_glyph("行", 120.0, 610.0, 158.0, 0x6b3a2c)
+    ])
+    let paint = k.printed(ad, 0.85, 0.7)
+    let tall = (h - 5.6).min(6.0)
+    k.panel(paint, depth * 0.12, h - 0.9 - tall * 0.5, 0.012, tall / 3.0, tall)
+    k.pop()
+}
+
+/// A tiled apartment house over one or two shops.
+pub fn ArchKit.building(mut k: ArchKit, lot: ArchLot, walls: [u16; 9]) {
+    let m = k.m
+    let wall = k.choose(walls)
+    let floor = k.random(2.73, 3.04)
+    let (w, depth) = (lot.w, lot.depth)
+    let h = 3.866 + lot.storeys.to_f32() * floor
+    let (dx, dz) = lot.yaw.sin_cos()
+    let across = dx.abs() > 0.5
+    let (wide_x, wide_z) = if across { (depth, w) } else { (w, depth) }
+    let bx = lot.x - dx * depth * 0.5
+    let bz = lot.z - dz * depth * 0.5
+    k.block(bx, bz, wide_x, wide_z)
+    k.shelter(bx, bz, wide_x, wide_z, h)
+    k.push(lot.x, 0.0, lot.z, lot.yaw)
+    k.s.tint = 215 + k.wear.pick_u64(41).to_u8()
+    if depth > 2.2 && lot.ground {
+        k.box(wall, 0.0, 1.962, -1.44 - depth * 0.5, w, 3.92, depth - 1.254)
+        k.occlude(0.0, 1.95, -1.44 - depth * 0.5, w, 3.9, depth - 1.254)
+    }
+    k.box(wall, 0.0, h * 0.5 + 1.891, -(depth + 0.22) * 0.5, w, h - 3.782, depth - 0.22)
+    // The shallow corner shop carries a blade sign on its end wall, whose
+    // lamp would be buried by a full-width mass.
+    k.occlude(0.0, h * 0.5 + 1.891, -(depth + 0.1) * 0.5, if depth > 2.2 { w } else { w - 0.6 }, h - 3.782, depth - 0.1)
+    k.s.tint = 255
+    let gates: u64 = if w > 7.32 { 2 } else { 1 }
+    let span = w / gates.to_f32()
+    for i in 0..gates {
+        let u = span * (i.to_f32() + 0.5) - w * 0.5
+        let shop = (lot.shop + i * 13) % 32
+        let closed = lot.shut || (lot.z.abs() > 2.0 && k.chance(0.113))
+        k.shop_front(lot, u, span, shop, closed)
+        let px = lot.x + u * dz
+        let pz = lot.z - u * dx
+        if !lot.shut {
+            k.light(px + 0.823 * dx, 3.165, pz + 0.823 * dz, arch_tint(shop), 1.98, 4.6)
+            let hues: [u32; 3] = [0xc5deff, 0xffc77d, 0xffd9bc]
+            let hue = hues[k.rng.pick_u64(3)]
+            k.light(px + 0.672 * dx, 2.211, pz + 0.672 * dz, hue, 1.39, 4.1)
+        }
+        k.contact(px, pz, if across { 1.58 } else { span }, if across { span } else { 1.58 }, 0.65)
+    }
+    let bays = std.num.max((w / 2.76).round().to_u64(), 2)
+    let full = lot.details && k.chance(0.48)
+    let fascia = k.choose([m.concrete, m.sheet, m.faded, m.rusty])
+    for j in 0..lot.storeys {
+        let v = 3.82 + j.to_f32() * floor
+        let balcony = if j == 0 { k.chance(0.56) } else { full && k.chance(0.76) }
+        let bars = lot.details && k.chance(0.65)
+        let top = if j + 1 == lot.storeys { h } else { v + floor }
+        k.s.tint = 210 + k.wear.pick_u64(46).to_u8()
+        k.storey_wall(wall, w, if j == 0 { 3.782 } else { v }, top, bays, v + floor * 0.55, balcony)
+        k.s.tint = 255
+        k.eased(fascia, 0.0, v + 0.049, 0.052, w + 0.032, 0.121, 0.204, 0.014)
+        for i in 0..bays {
+            let cooler = lot.details && k.chance(0.384)
+            k.window_bay(ArchBay {
+                x: w * ((i.to_f32() + 0.5) / bays.to_f32() - 0.5), y: v + floor * 0.55, w: w / bays.to_f32() - 0.476,
+                balcony, bars, cooler, detail: lot.details, reveal: true
+            })
+        }
+        if lot.details && k.chance(0.3) {
+            let reach = k.random(0.62, 1.213)
+            let covers: [u16; 5] = [m.sheet, k.paint(0x5a7879, 0.6, 0.3), k.paint(0x6d4944, 0.6, 0.3), k.paint(0x3f5552, 0.6, 0.3), k.paint(0x545861, 0.6, 0.3)]
+            let cover = k.choose(covers)
+            let shift = k.random(-0.105, 0.105)
+            k.sunshade(v + floor, w, reach, shift, cover)
+        }
+    }
+    if lot.gable != 0.0 { k.gable(lot, h, floor) }
+    // Stained edge pilasters and external drainage.
+    for s in ARCH_SIDES {
+        let u = s * (w * 0.5 - 0.098)
+        k.s.tint = 188
+        k.eased(wall, u, h * 0.5 + 1.922, 0.052, 0.2, h - 3.844, 0.112, 0.01)
+        k.s.tint = 255
+        if lot.details && (s == 1.0 || k.chance(0.47)) {
+            let pipe = k.choose([m.rusty, m.faded, m.sheet])
+            k.post(pipe, u, h * 0.5 + 1.775, 0.227, 0.058, h - 3.52)
+            for j in 0..lot.storeys { k.post(m.cast, u, 4.156 + j.to_f32() * floor, 0.227, 0.078, 0.112) }
+            k.pipe(pipe, [raohe.core.v3(u, 3.786, 0.227), raohe.core.v3(u, 3.542, 0.223), raohe.core.v3(u - s * 0.235, 3.325, 0.064),
+                          raohe.core.v3(u - s * 0.247, 2.673, -0.008)], 0.041, 7, 4)
+        }
+    }
+    k.eased(m.concrete, 0.0, h + 0.134, -0.043, w + 0.146, 0.277, 0.498, 0.016)
+    k.eased(m.sheet, 0.0, h + 0.288, -0.025, w + 0.166, 0.037, 0.608, 0.006)
+    if k.chance(0.66) {
+        let u = k.random(-w * 0.27, w * 0.27)
+        k.push(u, h + 0.497, -1.217, 0.0)
+        k.post(m.stainless, 0.0, 0.934, 0.0, 0.805, 1.779)
+        for j in 0..5 { k.post(m.zinc, 0.0, 0.067 + 0.42 * j.to_f32(), 0.0, 0.833, 0.05) }
+        k.orb(m.stainless, 0.0, 1.833, 0.0, 0.81, 0.155, 0.822)
+        k.rod(m.sheet, raohe.core.v3(0.741, 0.128, 0.071), raohe.core.v3(0.746, -0.493, 0.543), 0.054)
+        k.pop()
+    }
+    if k.chance(0.61) {
+        let u = k.random(-w * 0.351, w * 0.351)
+        k.post(m.cast, u, h + 1.269, -0.53, 0.028, 2.63)
+        for j in 0..5 { k.box(m.cast, u, h + 2.52 - j.to_f32() * 0.152, -0.53, 0.858 + 0.104 * j.to_f32(), 0.021, 0.022) }
+    }
+    k.pop()
+}
+
+// ---- Projecting signs ------------------------------------------------------
+
+@derive(Copy)
+priv struct ArchBlade {
+    x: f32
+    z: f32
+    shop: u64
+    base: f32
+    h: f32
+    w: f32
+    grade: u64
+    side: f32
+    reach: f32
+    yaw: f32 = 0.0
+}
+
+priv fn arch_neon_hue(shop: u64) -> Option<u32> {
+    match shop {
+        1 => .Some(0x14e990)
+        4 => .Some(0xff5f99)
+        7 => .Some(0xff6238)
+        8 => .Some(0x61ceff)
+        10 => .Some(0x42bfef)
+        17 => .Some(0xee5eae)
+        26 => .Some(0x65cbff)
+        _ => .None
+    }
+}
+
+/// A double-sided light box on arms, seen along the length of the street.
+priv fn ArchKit.blade(mut k: ArchKit, b: ArchBlade) {
+    let m = k.m
+    let border = k.choose([m.cast, m.black, m.rusty, m.stainless])
+    let d = k.random(0.168, 0.361)
+    k.push(b.x, b.base + b.h * 0.5, b.z, b.yaw)
+    k.eased(border, 0.0, 0.0, 0.0, b.w + 0.109, b.h + 0.102, d, 0.014)
+    let power: [f32; 5] = [0.54, 0.81, 1.82, 2.71, 3.25]
+    for s in ARCH_SIDES {
+        k.push(0.0, 0.0, 0.0, if s > 0.0 { 0.0 } else { raohe.core.PI })
+        k.blade_sign(b.shop, d * 0.5 + 0.006, b.w, b.h, b.grade)
+        for t in ARCH_SIDES {
+            k.slat(m.stainless, t * (b.w * 0.5 + 0.018), 0.0, d * 0.5, 0.035, b.h + 0.047, 0.031)
+            k.slat(border, 0.0, t * (b.h * 0.5 + 0.013), d * 0.5, b.w + 0.051, 0.035, 0.034)
+        }
+        k.pop()
+        let y = s * (b.h * 0.5 - 0.368)
+        k.eased(m.cast, b.side * b.reach * 0.5, y, 0.0, b.reach, 0.065, 0.081, 0.006)
+        k.beam(m.rusty, raohe.core.v3(b.side * 0.5 * b.w, y, 0.0), raohe.core.v3(b.side * b.reach, y - 0.487, -0.164), 0.044)
+        if b.z > 0.0 {
+            // Signs ahead of the corner hang from outriggers off the facade.
+            k.beam(m.cast, raohe.core.v3(b.side * b.reach, y, 0.0), raohe.core.v3(b.side * b.reach, y, -b.z - 0.21), 0.061)
+            k.beam(m.rusty, raohe.core.v3(b.side * b.reach, y, 0.0), raohe.core.v3(b.side * b.reach, y - 0.539, -b.z - 0.21), 0.043)
+        }
+        k.light(b.x, b.base + b.h * 0.5 + s * b.h * 0.233, b.z + 0.4 * s, arch_tint(b.shop), power[b.grade], 5.77)
+    }
+    if arch_neon_hue(b.shop) is .Some(hue) {
+        let wire = k.glow(hue, 14.0, 1.6)
+        for s in ARCH_SIDES {
+            let z = s * (d * 0.5 + 0.036)
+            let a = b.w * 0.5 + 0.019
+            let c = b.h * 0.5
+            k.pipe(wire, [raohe.core.v3(-a, -c, z), raohe.core.v3(a, -c, z), raohe.core.v3(a, c, z), raohe.core.v3(-a, c, z), raohe.core.v3(-a, -c, z)], 0.014, 6, 1)
+        }
+        k.light(b.x, b.base, b.z, hue, 2.9, 4.6)
+    }
+    if b.shop % 3 == 1 || b.shop == 5 {
+        k.eased(m.black, 0.0, -b.h * 0.5 - 0.147, 0.0, b.w + 0.144, 0.247, d + 0.022, 0.01)
+        for s in ARCH_SIDES { k.box(m.tube, 0.0, -b.h * 0.5 - 0.143, (d * 0.5 + 0.018) * s, b.w - 0.033, 0.034, 0.024) }
+    }
+    k.pop()
+}
+
+// ---- The street ------------------------------------------------------------
+
+/// Three tilings of small ceramic tile in the city's nine weathered colours.
+priv fn ArchKit.weathered(mut k: ArchKit) -> [u16; 9] {
+    let hues: [u32; 9] = [0xa89d92, 0x7b6d66, 0xbdbdae, 0x7f8c84, 0x9a7870, 0xd0c8ba, 0xa5a3a0, 0x7f6052, 0xc2bbad]
+    let tiles: [f32; 3] = [1.1, 1.6, 0.8]
+    let walls: [u16; 9] = [0; 9]
+    for i in 0..9 { walls[i] = k.mat(arch_layer(9, hues[i], tiles[i % 3], 0.42, 0.0, 0.25, 0.8)) }
+    walls
+}
+
+priv const ARCH_BLOCKS: [(f32, f32); 3] = [(0.25, -19.48), (-23.54, -42.86), (-46.94, -68.223)]
+
+/// Lots divided independently on each side, preserving the two cross alleys.
+priv fn ArchKit.row(mut k: ArchKit, side: f32, walls: [u16; 9]) {
+    let slices: [f32; 3] = if side < 0.0 { [0.29, 0.402, 0.308] } else { [0.281, 0.336, 0.383] }
+    let shops: [u64; 9] = if side > 0.0 { [5, 1, 2, 7, 12, 4, 11, 9, 16] } else { [22, 3, 25, 13, 15, 21, 23, 6, 18] }
+    let j: u64 = 0
+    for stretch in ARCH_BLOCKS {
+        let (start, end) = stretch
+        let z = start
+        for f in slices {
+            let w = (start - end) * f
+            let gap = if j == 0 { 0.0 } else { k.random(-0.034, 0.586) }
+            let special = side > 0.0 && j == 0
+            let heights: [u64; 5] = [2, 3, 3, 4, 5]
+            let floors = if special { 1 } else if j == 0 { 5 } else { heights[k.rng.pick_u64(5)] }
+            // The restaurant turns the corner onto Bade Road. Its rear wall
+            // must clear the first longitudinal shop and its display case.
+            let setback: f32 = if side < 0.0 && j == 0 { 2.152 } else { 0.0 }
+            let depth = if special { 1.61 } else { k.random(9.8, 12.69) }
+            k.building(ArchLot {
+                x: side * (5.718 + gap), z: z - (w + setback) * 0.5, yaw: -side * raohe.core.PI * 0.5,
+                w: w - setback, storeys: floors, shop: shops[j], depth, gable: if side > 0.0 && j == 1 { 1.0 } else { 0.0 }
+            }, walls)
+            z -= w
+            j += 1
+        }
+    }
+    // The closest signs copy the phone shop and jeweller on Bade Road.
+    if side > 0.0 {
+        k.blade(ArchBlade { x: 6.251, z: 0.638, shop: 5, base: 5.085, h: 3.37, w: 1.011, grade: 3, side: 1.0, reach: 1.145 })
+        k.blade(ArchBlade { x: 4.566, z: -5.417, shop: 1, base: 4.037, h: 4.45, w: 1.087, grade: 2, side: 1.0, reach: 1.69 })
+        k.blade(ArchBlade { x: 3.751, z: -8.686, shop: 2, base: 5.628, h: 5.559, w: 0.933, grade: 1, side: 1.0, reach: 2.523 })
+    } else {
+        k.blade(ArchBlade { x: -6.48, z: 1.29, shop: 0, base: 4.83, h: 4.383, w: 1.203, grade: 2, side: -1.0, reach: 2.345 })
+        k.blade(ArchBlade { x: -4.497, z: -3.646, shop: 4, base: 6.633, h: 4.559, w: 1.065, grade: 2, side: -1.0, reach: 1.72 })
+        k.blade(ArchBlade { x: -3.704, z: -7.335, shop: 3, base: 4.248, h: 5.96, w: 0.963, grade: 3, side: -1.0, reach: 2.448 })
+    }
+    let z: f32 = -10.825 + (if side > 0.0 { -1.156 } else { 0.312 })
+    for i in 0..13 {
+        let shop = 6 + (i * 7 + (if side > 0.0 { 12 } else { 0 })) % 26
+        let x = side * k.random(3.18, 4.576)
+        let w = k.random(0.73, 1.196)
+        let h = w * arch_glyph_count(ARCH_SHOPS[shop].name).to_f32() * k.random(0.802, 1.052)
+        let base = k.random(3.719, 5.211)
+        let grades: [u64; 7] = [1, 2, 2, 2, 3, 3, 4]
+        let grade = grades[k.rng.pick_u64(7)]
+        k.blade(ArchBlade { x, z, shop, base, h, w, grade, side, reach: 6.24 - x.abs(), yaw: k.random(-0.08, 0.085) })
+        z -= k.random(3.55, 4.594)
+        if (z + 21.5).abs() < 2.1 { z = -23.986 }
+        if (z + 44.9).abs() < 2.1 { z = -47.334 }
+    }
+}
+
+/// The phone shop's pylon on the corner by the gate.
+priv fn ArchKit.corner_kiosk(mut k: ArchKit) {
+    let m = k.m
+    k.push(6.528, 0.0, 0.34, 0.0)
+    k.eased(m.cast, 0.0, 3.886, 0.188, 1.661, 1.022, 0.373, 0.014)
+    k.fascia_sign(5, 0.0, 3.886, 0.384, 1.612, 0.926, 3)
+    k.eased(m.sheet, 0.0, 1.679, 0.117, 1.591, 3.357, 0.372, 0.01)
+    k.roller(0.0, 1.688, 0.351, 1.492, 3.29, .Some(0))
+    for s in ARCH_SIDES {
+        k.eased(m.cast, s * 0.799, 2.211, 0.32, 0.067, 4.401, 0.11, 0.008)
+        k.eased(m.cast, s * 0.732, 6.258, 0.034, 0.079, 4.34, 0.087, 0.008)
+        for j in 0..4 { k.box(m.cast, s * 0.742, 4.745 + j.to_f32() * 0.994, -0.253, 0.083, 0.077, 0.654) }
+    }
+    k.occlude(0.0, 2.2, 0.117, 1.591, 4.4, 0.372)
+    k.pop()
+    k.block(6.528, 0.286, 1.63, 0.752)
+    k.light(6.412, 3.86, 1.087, 0xffb33d, 1.61, 4.2)
+}
+
+/// Pedestrian-zone sign: vehicles and parking barred from 16:00 to 24:00.
+priv fn ArchKit.pedestrian_sign(mut k: ArchKit) {
+    let m = k.m
+    let glyphs: Vec<raohe.geometry.GlyphRun> = []
+    let right = "徒步區內"
+    let left = "禁止停車"
+    for i in 0..4 {
+        glyphs.push(arch_glyph(arch_glyph_at(right, i), 141.0, 66.0 + 104.0 * i.to_f32(), 78.0, 0xfff6d7))
+        glyphs.push(arch_glyph(arch_glyph_at(left, i), 52.0, 66.0 + 104.0 * i.to_f32(), 78.0, 0xfff6d7))
+    }
+    let zone = k.sign_job(192, 440, 0xa61118, 0xfff6d7, move glyphs)
+    let hours = k.sign_job(192, 72, 0xfff6d7, 0xa61118, [arch_glyph("16:00–24:00", 96.0, 37.0, 32.0, 0x16181b)])
+    let x: f32 = -4.91
+    let z: f32 = 0.878
+    k.post(m.stainless, x, 1.816, z, 0.051, 3.633)
+    // Both faces stand clear of the pole on a pair of clamps.
+    k.eased(m.stainless, x, 2.537, z + 0.072, 0.563, 1.386, 0.028, 0.008)
+    for h in [2.1f32, 2.95] { k.eased(m.zinc, x, h, z + 0.02, 0.13, 0.05, 0.1, 0.006) }
+    let zone_print = k.printed(zone, 0.35, 0.0)
+    let hour_print = k.printed(hours, 0.35, 0.0)
+    k.panel(zone_print, x, 2.632, z + 0.0865, 0.529, 1.161)
+    k.panel(hour_print, x, 1.957, z + 0.0865, 0.529, 0.19)
+    // No-entry roundel, retroreflective: a disc, a rim and the white bar.
+    let red = k.mat(raohe.MaterialDef { emissive: raohe.core.v3(0.10, 0.004, 0.003), ..arch_paint(0xc4161a, 0.32, 0.0) })
+    let white = k.mat(raohe.MaterialDef { emissive: raohe.core.v3(0.06, 0.06, 0.055), ..arch_paint(0xf4f0e4, 0.32, 0.0) })
+    k.tilt(x, 3.721, z + 0.07, raohe.core.PI * 0.5, 0.0, 0.0)
+    k.post(m.zinc, 0.0, 0.0, 0.0, 0.441, 0.03)
+    k.pop()
+    k.ring(red, x, 3.721, z + 0.0865, 0.0, 0.436, 40)
+    k.ring(white, x, 3.721, z + 0.0885, 0.405, 0.425, 40)
+    k.eased(white, x, 3.721, z + 0.091, 0.639, 0.162, 0.01, 0.003)
+    k.block(x, z, 0.161, 0.153)
+}
+
+/// Both rows, the corner, the alleys and Bade Road, in draw order.
+pub fn ArchKit.market(mut k: ArchKit) {
+    let m = k.m
+    let walls = k.weathered()
+    let quarter = raohe.core.PI * 0.5
+    for side in ARCH_SIDES { k.row(side, walls) }
+    k.corner_kiosk()
+    k.building(ArchLot { x: -9.634, z: 0.329, yaw: 0.0, w: 6.753, storeys: 5, shop: 22, depth: 7.595, ground: false, gable: -1.0 }, walls)
+    k.box(walls[3], -5.993, 7.686, -0.791, 0.593, 15.371, 2.227)
+    k.occlude(-5.993, 7.686, -0.791, 0.593, 15.371, 2.227)
+    k.eased(m.cast, -5.995, 3.779, 0.347, 0.619, 0.18, 0.094, 0.008)
+    k.block(-5.993, -0.791, 0.593, 2.227)
+    // Green awning facing out across the intersection.
+    let green = k.mat(raohe.MaterialDef { ..arch_layer(11, 0x3f6b57, 3.0, 0.5, 0.0, 0.15, 0.8) })
+    let hem = k.mat(raohe.MaterialDef { ..arch_layer(11, 0x47705a, 3.0, 0.5, 0.0, 0.15, 0.8) })
+    k.push(-9.634, 0.0, 0.329, 0.0)
+    k.turned(green, 0.0, 2.762, 0.923, 6.691, 0.122, 2.113, 0.132, 0.0, 0.0)
+    k.eased(hem, 0.0, 2.543, 1.969, 6.724, 0.255, 0.082, 0.01)
+    for i in 0..17 {
+        let u = (i.to_f32() - 8.0) * 0.388
+        k.rod(m.cast, raohe.core.v3(u, 2.929, 0.0), raohe.core.v3(u, 2.651, 1.985), 0.024)
+    }
+    k.pop()
+    k.shelter(-9.634, 1.366, 6.721, 2.093, 2.752)
+    k.blade(ArchBlade { x: -10.423, z: 1.307, shop: 25, base: 4.125, h: 3.825, w: 1.198, grade: 2, side: -1.0, reach: 1.308, yaw: -0.054 })
+    for side in ARCH_SIDES {
+        if side < 0.0 {
+            k.building(ArchLot { x: -16.71, z: 0.251, yaw: 0.0, w: 7.375, storeys: 3, shop: 11, depth: 7.298, details: false }, walls)
+        }
+        let alleys: [f32; 2] = [-21.5, -44.9]
+        for n in 0..2 {
+            let z = alleys[n]
+            for dir in ARCH_SIDES { k.alley_front(side, z, n, dir, walls) }
+            k.building(ArchLot { x: 18.23 * side, z, yaw: -side * quarter, w: 4.106, storeys: 3, shop: 13 + n, depth: 4.273, details: false, shut: true }, walls)
+        }
+    }
+    // The far end of the street, and Bade Road behind the visitor.
+    for j in 0..7 {
+        let u = j.to_f32() - 3.0
+        let z = 18.985 + k.random(0.0, 0.33)
+        let tall: [u64; 4] = [2, 3, 4, 4]
+        let up = tall[k.rng.pick_u64(4)]
+        k.building(ArchLot { x: u * 6.91, z, yaw: raohe.core.PI, w: 6.912, storeys: up, shop: j * 4 + 2, depth: 8.064, details: false }, walls)
+        if u.abs() > 2.0 { continue }
+        let low: [u64; 3] = [2, 3, 4]
+        let end = low[k.rng.pick_u64(3)]
+        k.building(ArchLot { x: u * 6.91, z: -71.548, yaw: 0.0, w: 6.912, storeys: end, shop: j * 4, depth: 7.461, details: false }, walls)
+    }
+    k.pedestrian_sign()
+}
+
+/// Office towers over the roofs, their windows mostly dark.
+pub fn ArchKit.towers(mut k: ArchKit) {
+    let m = k.m
+    let walls = k.weathered()
+    let fin = k.paint(0x716960, 0.78, 0.05)
+    let rib = k.paint(0x656261, 0.78, 0.05)
+    let slab = k.paint(0x535458, 0.78, 0.05)
+    let beacon = k.mat(arch_bulb(0xff1308, 9.0, 1.0))
+    let sites: [[f32; 4]; 6] = [
+        [11.45, -7.32, 9.74, 26.82], [-15.17, -29.55, 8.941, 24.778], [-3.717, -79.591, 14.68, 32.48],
+        [-26.155, -5.719, 9.82, 18.28], [28.11, -6.537, 8.71, 21.8], [3.941, 29.5, 12.25, 28.87]
+    ]
+    for n in 0..6 {
+        let site = sites[n]
+        // The first tower stands on a street lot, so it starts above the shops.
+        let foot: f32 = if n == 0 { 3.9 } else { 0.0 }
+        let x = site[0]
+        let z = site[1]
+        let w = site[2]
+        let h = site[3]
+        // The last one closes Bade Road from behind its shops, facing back.
+        k.push(x, 0.0, z, if n == 5 { raohe.core.PI } else { 0.0 })
+        k.box(walls[7], 0.0, (h + foot) * 0.5, -5.823, w, h - foot, 11.646)
+        for c in 0..5 {
+            let u = w * (c.to_f32() - 2.0) * 0.19
+            k.slat(fin, u - w * 0.086, (h + foot) * 0.5, 0.015, 0.213, h - foot, 0.529)
+            let y: f32 = 4.377
+            while y < h - 1.82 {
+                k.slat(m.black, u, y, 0.041, w * 0.15, 1.85, 0.176)
+                let dim = k.rng.next_f64() > 0.243
+                k.window_interior(u, y, 0.142, w * 0.14, 1.78, dim)
+                k.slat(m.cast, u, y, 0.186, 0.053, 1.809, 0.059)
+                k.slat(m.cast, u, y + 0.488, 0.19, w * 0.14, 0.038, 0.064)
+                k.slat(slab, u, y - 0.984, 0.125, w * 0.173, 0.221, 0.638)
+                y += 2.644
+            }
+        }
+        for s in ARCH_SIDES {
+            k.box(rib, s * (w * 0.5 - 0.203), (h + foot) * 0.5, 0.203, 0.438, h - foot, 0.565)
+            k.box(m.tungsten, s * (w * 0.5 - 0.203), h - 0.24, 0.504, 0.189, 0.482, 0.074)
+            k.box(slab, s * w * 0.362, h + 0.423, -2.453, w * 0.278, 0.865, 5.794)
+            k.box(m.tungsten, s * w * 0.362, h + 0.821, 0.478, w * 0.292, 0.092, 0.131)
+            k.box(rib, s * w * 0.507, h - 0.278, -5.654, 0.27, 0.492, 11.73)
+        }
+        k.box(m.tungsten, 0.0, h, 0.305, w, 0.122, 0.133)
+        k.box(fin, 0.0, h + 1.008, -2.72, w * 0.429, 2.019, 6.03)
+        k.box(m.tungsten, 0.0, h + 1.778, 0.359, w * 0.456, 0.089, 0.252)
+        k.bulb(beacon, 0.0, h + 2.284, 0.199, 0.106)
+        k.pop()
+    }
+}
+
+/// Close the horizon along Bade Road, beyond the walkable plaza.
+pub fn ArchKit.horizon(mut k: ArchKit) {
+    let m = k.m
+    let walls = k.weathered()
+    for side in ARCH_SIDES {
+        for j in 0..2 {
+            let f = j.to_f32()
+            k.building(ArchLot { x: side * (27.95 + f * 7.73), z: -0.272 + f * 0.529, yaw: 0.0, w: 7.748, storeys: 3 + j,
+                                 shop: (if side > 0.0 { 11 } else { 24 }) + j, depth: 7.381, details: false }, walls)
+            k.building(ArchLot { x: side * 39.32, z: 4.712 + f * 9.445, yaw: -side * raohe.core.PI * 0.5, w: 9.46, storeys: 2 + j,
+                                 shop: j * 6 + 3, depth: 4.75, details: false }, walls)
+        }
+        let pole: f32 = if side > 0.0 { 19.8 } else { -13.6 }
+        for j in 0..3 {
+            let f = j.to_f32()
+            k.pipe(m.cable, [raohe.core.v3(pole, 7.914 - 0.144 * f, 4.223), raohe.core.v3(side * 27.372, 6.037 - 0.276 * f, 3.918),
+                             raohe.core.v3(side * 39.841, 7.678 - f * 0.114, 4.093)], 0.024, 4, 9)
+        }
+    }
+}

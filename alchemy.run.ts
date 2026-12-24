@@ -26,7 +26,18 @@ export default Alchemy.Stack(
         zone,
       },
       memo: {
-        include: ["index.html", "package.json", "vite.config.js", "src/**", "public/**"],
+        // The build compiles the Blood engine to raohe.wasm, so its sources and
+        // compiler settings are inputs just like the browser host.
+        include: [
+          "index.html",
+          "package.json",
+          "vite.config.js",
+          "tools/blood.mjs",
+          "engine/package.blood",
+          "engine/src/**",
+          "src/**",
+          "public/**",
+        ],
         lockfile: true,
       },
     });

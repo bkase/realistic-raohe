@@ -1,0 +1,214 @@
+namespace raohe.lighting
+
+pub const PROBE_SIZE: u32 = 192
+priv const PROBE_DISTANCE: [f32; 4] = [0.8, 1.05, 1.4, 1.85]
+
+/// A single render job. Render into cube even on face 5, when the scheduler
+/// has already rotated the three handles for subsequent sampling. Generate
+/// mipmaps on complete, before the main pass.
+pub struct ProbeFace {
+    pub cube: u32
+    pub face: u32
+    pub eye: raohe.core.Vec3
+    pub view: raohe.core.Mat4
+    pub view_proj: raohe.core.Mat4
+    pub complete: bool
+}
+
+pub struct CubeProbe {
+    pub prev: u32 = 0
+    pub curr: u32 = 1
+    pub writing: u32 = 2
+    pub ready: bool = false
+    pub shop_fade: f32 = 0.0
+    /// The part of `shop_fade` already drawn onto the visible cube.
+    pub drawn: f32 = 0.0
+    pub center: raohe.core.Vec3 = raohe.core.Vec3 {}
+    pub last_center: raohe.core.Vec3 = raohe.core.Vec3 {}
+    pub bounds: raohe.core.Aabb
+    pub last_bounds: raohe.core.Aabb
+    pub proj: raohe.core.Mat4
+    pub view_proj: [raohe.core.Mat4; 6]
+    priv pending: raohe.core.Vec3 = raohe.core.Vec3 {}
+    priv next_face: u32 = 0
+    priv progress: f32 = 0.0
+    priv snap: bool = false
+}
+
+pub fn CubeProbe.new() -> CubeProbe {
+    CubeProbe {
+        bounds: raohe.core.Aabb.empty(), last_bounds: raohe.core.Aabb.empty(),
+        proj: raohe.core.perspective(std.f32.HALF_PI, 1.0, 0.12, 19.0),
+        view_proj: [raohe.core.identity(); 6]
+    }
+}
+
+/// Storefront bounds narrow under the awnings. Downward rays always hit
+/// the street plane, including when the eye is above the nominal box.
+pub fn parallax_bounds(center: raohe.core.Vec3) -> raohe.core.Aabb {
+    let covered = raohe.core.smoothstep(0.3, 3.5, -center.z)
+        * (1.0 - raohe.core.smoothstep(3.0, 6.0, center.x.abs()))
+    let extent = raohe.core.v3(raohe.core.lerp(6.3, 2.45, covered),
+                                raohe.core.lerp(5.8, 1.95, covered),
+                                raohe.core.lerp(6.0, 4.4, covered))
+    let floor = center.sub(extent)
+    floor.y = 0.0
+    raohe.core.Aabb { min: floor, max: center.add(extent) }
+}
+
+// WebGL cubemap face order +X, -X, +Y, -Y, +Z, -Z.
+priv fn cube_view(eye: raohe.core.Vec3, face: u32) -> raohe.core.Mat4 {
+    let axis = match face {
+        0 => raohe.core.v3(1.0, 0.0, 0.0)
+        1 => raohe.core.v3(-1.0, 0.0, 0.0)
+        2 => raohe.core.v3(0.0, 1.0, 0.0)
+        3 => raohe.core.v3(0.0, -1.0, 0.0)
+        4 => raohe.core.v3(0.0, 0.0, 1.0)
+        _ => raohe.core.v3(0.0, 0.0, -1.0)
+    }
+    let up = if axis.y != 0.0 { raohe.core.v3(0.0, 0.0, axis.y) } else { raohe.core.v3(0.0, -1.0, 0.0) }
+    raohe.core.look_at(eye, eye.add(axis), up)
+}
+
+/// Reflections take 0.4 s to change over, just less than it takes to walk to
+/// the next capture.
+priv const FADE_RATE: f32 = 2.5
+
+/// Weight that takes the visible cube from what was drawn before to the
+/// current fade, when the new capture is laid over it. Repeated blends then
+/// add up to the same mix as a single one. 0 when nothing changed.
+pub fn CubeProbe.advance(mut p: CubeProbe) -> f32 {
+    let step = p.shop_fade - p.drawn
+    if step <= 0.0 { return 0.0 }
+    let weight = if p.shop_fade >= 1.0 { 1.0 } else { step / (1.0 - p.drawn) }
+    p.drawn = p.shop_fade
+    weight
+}
+
+/// Advance the fade even while the shadow pass is busy. A partial capture
+/// keeps its original centre unless a teleport invalidates all six faces.
+pub fn CubeProbe.step(mut p: CubeProbe, eye: raohe.core.Vec3, dt: f32, quality: u32, busy: bool) -> Option<ProbeFace> {
+    if p.ready {
+        p.progress = (p.progress + dt.max(0.0) * FADE_RATE).min(1.0)
+        p.shop_fade = p.progress * p.progress * (3.0 - 2.0 * p.progress)
+    }
+    let reference = if p.next_face == 0 { p.center } else { p.pending }
+    let dx = eye.x - reference.x
+    let dz = eye.z - reference.z
+    let dist2 = dx * dx + dz * dz
+    let jumped = dist2 > 25.0
+    if jumped { p.next_face = 0 }
+    if p.next_face == 0 {
+        let limit = PROBE_DISTANCE[std.num.min(quality, 3).to_u64()]
+        p.snap = !p.ready || jumped
+        if !p.snap && (dist2 < limit * limit || p.progress < 1.0 || busy) { return .None }
+        p.pending = raohe.core.v3(eye.x, (eye.y - 0.13).max(0.87), eye.z)
+        for i in 0..6 { p.view_proj[i] = raohe.core.mul(p.proj, cube_view(p.pending, i.to_u32())) }
+    }
+    if busy && !p.snap { return .None }
+    let job = ProbeFace {
+        cube: p.writing, face: p.next_face, eye: p.pending, view: cube_view(p.pending, p.next_face),
+        view_proj: p.view_proj[p.next_face.to_u64()], complete: p.next_face == 5
+    }
+    p.next_face += 1
+    if job.complete {
+        let spare = p.prev
+        p.prev = p.curr
+        p.curr = p.writing
+        p.writing = spare
+        p.last_center = p.center
+        p.last_bounds = p.bounds
+        p.center = p.pending
+        p.bounds = parallax_bounds(p.center)
+        p.progress = if p.snap { 1.0 } else { 0.0 }
+        p.shop_fade = p.progress
+        p.drawn = 0.0
+        p.next_face = 0
+        p.ready = true
+        p.snap = false
+    }
+    .Some(job)
+}
+
+/// The saved view-projection belongs to the last rendered mirror. Reuse it
+/// unchanged when update returns false. Scissor is x, y, width, height in
+/// bottom-left-origin framebuffer pixels.
+pub struct PlanarMirror {
+    pub eye: raohe.core.Vec3 = raohe.core.Vec3 {}
+    pub view: raohe.core.Mat4
+    pub proj: raohe.core.Mat4
+    pub view_proj: raohe.core.Mat4
+    pub scissor: [u32; 4] = [0; 4]
+    priv age: u32 = 0
+    priv quality: u32 = 0
+}
+
+pub fn PlanarMirror.new() -> PlanarMirror {
+    PlanarMirror { view: raohe.core.identity(), proj: raohe.core.identity(), view_proj: raohe.core.identity() }
+}
+
+priv fn camera_origin(view: raohe.core.Mat4) -> raohe.core.Vec3 {
+    // A rigid camera transform has inverse translation -R^T * t.
+    let m = view.m
+    raohe.core.v3(-(m[0] * m[12] + m[1] * m[13] + m[2] * m[14]),
+                   -(m[4] * m[12] + m[5] * m[13] + m[6] * m[14]),
+                   -(m[8] * m[12] + m[9] * m[13] + m[10] * m[14]))
+}
+
+priv fn fast_turn(a: raohe.core.Mat4, b: raohe.core.Mat4) -> bool {
+    // trace(Ra^T Rb) = 1 + 2 cos(angle). Threshold is 0.029 radians.
+    let trace: f32 = 0.0
+    for col in 0..3 {
+        for row in 0..3 { trace += a.m[col * 4 + row] * b.m[col * 4 + row] }
+    }
+    trace < 2.999159
+}
+
+/// Input is the main camera's rigid view and WebGL projection, including
+/// its subpixel jitter. A footfall forces an immediate refresh.
+pub fn PlanarMirror.update(mut m: PlanarMirror, view: raohe.core.Mat4, proj: raohe.core.Mat4,
+                           width: u32, height: u32, quality: u32, stepped: bool) -> bool {
+    if width == 0 || height == 0 { return false }
+    m.age = std.num.min(m.age + 1, 12)
+    let sin_pitch = (-view.m[6]).clamp(-1.0, 1.0)
+    let cos_pitch = (1.0 - sin_pitch * sin_pitch).max(0.0).sqrt()
+    let f = proj.m[5]
+    // No pavement enters the frustum above half-FOV + 0.07 radians.
+    if f * (sin_pitch - 0.07011456 * cos_pitch) >= cos_pitch + 0.07011456 * sin_pitch { return false }
+    // Reflect world and camera Y together. This preserves winding and
+    // negates pitch and roll while keeping yaw fixed.
+    let flip = raohe.core.scale(raohe.core.v3(1.0, -1.0, 1.0))
+    let mirrored = raohe.core.mul(flip, raohe.core.mul(view, flip))
+    let eye = camera_origin(mirrored)
+    let shift = eye.sub(m.eye)
+    let resized = m.scissor[2] != width || m.scissor[1] + m.scissor[3] != height
+    let zoomed = proj.m[5] != m.proj.m[5] || proj.m[0] != m.proj.m[0]
+    // The pavement projects through the saved matrix, including its own
+    // jitter. Small movements can reuse it. Real jumps, zooms and fast
+    // turns refresh immediately, regardless of how input was delivered.
+    let d2 = raohe.core.dot(shift, shift)
+    if !resized && !stepped && !zoomed && m.quality == quality && !fast_turn(mirrored, m.view) {
+        let interval: u32 = if quality >= 2 { 2 } else if d2 < 0.000025 { 12 } else { 3 }
+        if d2 <= 0.0036 && m.age < interval { return false }
+    }
+    m.quality = quality
+    let horizon = 0.5 + 0.5 * f * sin_pitch / cos_pitch.max(0.00001)
+    let bottom = ((horizon - 0.2) * height.to_f32()).floor().clamp(0.0, (height - 1).to_f32()).to_u32()
+    m.scissor = [0, bottom, width, height - bottom]
+    m.eye = eye
+    m.view = mirrored
+    m.proj = proj
+    m.proj.m[9] = -proj.m[9]
+    m.view_proj = raohe.core.mul(m.proj, m.view)
+    // Oblique near plane at y = -4 mm. Replace just clip Z, keeping XY/W
+    // identical for pavement reprojection. Bound the slope by the longest
+    // corner ray so even a rolled camera keeps the full visible sky.
+    let rx = (1.0 + m.proj.m[8].abs()) / m.proj.m[0]
+    let ry = (1.0 + m.proj.m[9].abs()) / m.proj.m[5]
+    let slope = 2.0 / (1.0 + rx * rx + ry * ry).sqrt()
+    for j in 0..4 { m.view_proj.m[j * 4 + 2] = -m.view_proj.m[j * 4 + 3] }
+    m.view_proj.m[6] += slope
+    m.view_proj.m[14] += slope * 0.004
+    m.age = 0
+    true
+}

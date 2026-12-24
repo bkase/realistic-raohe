@@ -1,0 +1,104 @@
+namespace raohe.geometry
+
+pub struct CullParams {
+    pub planes: [raohe.core.Vec4; 6]
+    pub eye: raohe.core.Vec3
+    pub pass_mask: u32 = PASS_MAIN
+    pub max_distance: [f32; 4] = [72.0, 33.0, 17.0, 8.0]
+}
+
+@derive(Copy, Eq)
+pub struct DrawRange {
+    pub first_index: u32
+    pub index_count: u32
+    pub bucket: u8
+}
+
+priv fn append_range(b: Batches, i: u64, mut out: Vec<DrawRange>) {
+    let first = b.first_index[i]
+    let count = b.index_count[i]
+    let bucket = b.bucket[i]
+    if count == 0 { return }
+    if !out.is_empty() {
+        let j = out.len() - 1
+        let prev = out[j]
+        if prev.bucket == bucket && prev.first_index + prev.index_count == first {
+            out[j].index_count += count
+            return
+        }
+    }
+    out.push(DrawRange { first_index: first, index_count: count, bucket })
+}
+
+priv fn gap4(low: simd<f32, 4>, high: simd<f32, 4>, origin: f32) -> simd<f32, 4> {
+    let p = std.simd.f32x4.splat(origin)
+    std.simd.f32x4.max(std.simd.f32x4.splat(0.0), std.simd.f32x4.max(low - p, p - high))
+}
+
+priv fn visible4(b: Batches, params: CullParams, i: u64) -> u32 {
+    let passes = std.simd.u32x4.load_slice(b.pass_mask, i) & std.simd.u32x4.splat(params.pass_mask)
+    let mask = std.simd.boolx4.bitmask(passes != std.simd.u32x4.splat(0))
+    if mask == 0 { return 0 }
+    let x0 = std.simd.f32x4.load_slice(b.min_x, i)
+    let y0 = std.simd.f32x4.load_slice(b.min_y, i)
+    let z0 = std.simd.f32x4.load_slice(b.min_z, i)
+    let x1 = std.simd.f32x4.load_slice(b.max_x, i)
+    let y1 = std.simd.f32x4.load_slice(b.max_y, i)
+    let z1 = std.simd.f32x4.load_slice(b.max_z, i)
+    let dx = gap4(x0, x1, params.eye.x)
+    let dy = gap4(y0, y1, params.eye.y)
+    let dz = gap4(z0, z1, params.eye.z)
+    let limit = std.simd.f32x4.from_array([
+        params.max_distance[b.lod_tier[i].to_u64()],
+        params.max_distance[b.lod_tier[i + 1].to_u64()],
+        params.max_distance[b.lod_tier[i + 2].to_u64()],
+        params.max_distance[b.lod_tier[i + 3].to_u64()]
+    ]) * std.simd.f32x4.load_slice(b.range_scale, i)
+    mask &= std.simd.boolx4.bitmask(dx * dx + dy * dy + dz * dz < limit * limit)
+    for plane in params.planes {
+        if mask == 0 { break }
+        // Test the corner farthest along the inward plane normal.
+        let x = if plane.x < 0.0 { x0 } else { x1 }
+        let y = if plane.y < 0.0 { y0 } else { y1 }
+        let z = if plane.z < 0.0 { z0 } else { z1 }
+        let distance = x * std.simd.f32x4.splat(plane.x) + y * std.simd.f32x4.splat(plane.y)
+            + z * std.simd.f32x4.splat(plane.z) + std.simd.f32x4.splat(plane.w)
+        mask &= std.simd.boolx4.bitmask(distance >= std.simd.f32x4.splat(0.0))
+    }
+    mask
+}
+
+// Scalar remainder avoids padding and out-of-range loads on the final group.
+priv fn visible_one(b: Batches, params: CullParams, i: u64) -> bool {
+    if b.pass_mask[i] & params.pass_mask == 0 { return false }
+    let dx = (b.min_x[i] - params.eye.x).max(params.eye.x - b.max_x[i]).max(0.0)
+    let dy = (b.min_y[i] - params.eye.y).max(params.eye.y - b.max_y[i]).max(0.0)
+    let dz = (b.min_z[i] - params.eye.z).max(params.eye.z - b.max_z[i]).max(0.0)
+    let limit = params.max_distance[b.lod_tier[i].to_u64()] * b.range_scale[i]
+    if dx * dx + dy * dy + dz * dz >= limit * limit { return false }
+    for plane in params.planes {
+        let x = if plane.x < 0.0 { b.min_x[i] } else { b.max_x[i] }
+        let y = if plane.y < 0.0 { b.min_y[i] } else { b.max_y[i] }
+        let z = if plane.z < 0.0 { b.min_z[i] } else { b.max_z[i] }
+        if x * plane.x + y * plane.y + z * plane.z + plane.w < 0.0 { return false }
+    }
+    true
+}
+
+/// Reuse a Vec.with_capacity<DrawRange>(batches.len()) per pass. Only
+/// surviving, adjacent ranges with the same pipeline bucket can coalesce.
+pub fn cull(batches: Batches, params: CullParams, mut out: Vec<DrawRange>) {
+    out.clear()
+    let i: u64 = 0
+    while i + 4 <= batches.len() {
+        let mask = visible4(batches, params, i)
+        for lane in 0..4 {
+            if mask & (1u32 << lane.to_u32()) != 0 { append_range(batches, i + lane, mut out) }
+        }
+        i += 4
+    }
+    while i < batches.len() {
+        if visible_one(batches, params, i) { append_range(batches, i, mut out) }
+        i += 1
+    }
+}

@@ -1,0 +1,252 @@
+namespace raohe.art
+
+// The smallest size that ships, so every octave the phone sees is covered.
+priv const TEST_SIZE: u64 = 256
+
+priv fn mean_of(plane: [u8], channel: u64) -> f64 {
+    let sum: u64 = 0
+    for i in 0..plane.len() / 4 {
+        sum += plane[i * 4 + channel].to_u64()
+    }
+    sum.to_f64() / (plane.len() / 4).to_f64()
+}
+
+priv fn deviation(plane: [u8], channel: u64) -> f64 {
+    let mean = mean_of(plane, channel)
+    let sum: f64 = 0.0
+    for i in 0..plane.len() / 4 {
+        let d = plane[i * 4 + channel].to_f64() - mean
+        sum += d * d
+    }
+    (sum / (plane.len() / 4).to_f64()).sqrt()
+}
+
+priv fn highest(plane: [u8], channel: u64) -> u8 {
+    let best: u8 = 0
+    for i in 0..plane.len() / 4 {
+        best = std.num.max(best, plane[i * 4 + channel])
+    }
+    best
+}
+
+priv fn gap_between(a: u8, b: u8) -> u64 { if a > b { (a - b).to_u64() } else { (b - a).to_u64() } }
+
+/// How much two rows (or columns) of a plane differ in total.
+priv fn difference(plane: [u8], n: u64, one: u64, other: u64, rows: bool) -> u64 {
+    let sum: u64 = 0
+    for k in 0..n {
+        let a = if rows { one * n + k } else { k * n + one }
+        let b = if rows { other * n + k } else { k * n + other }
+        for c in 0..4u64 {
+            sum += gap_between(plane[a * 4 + c], plane[b * 4 + c])
+        }
+    }
+    sum
+}
+
+/// FNV-1a over a plane.
+@overflow(wrap)
+priv fn digest(plane: [u8]) -> u64 {
+    let h: u64 = 0xCBF29CE484222325
+    for b in plane {
+        h = (h ^ b.to_u64()) * 0x100000001B3
+    }
+    h
+}
+
+test "every layer is the right size and is not flat" {
+    let s = Synth.new(TEST_SIZE)
+    for layer in 0..LAYER_COUNT {
+        s.render(layer)
+        assert s.albedo_height.len() == TEST_SIZE * TEST_SIZE * 4
+        assert s.normal_rough_metal.len() == TEST_SIZE * TEST_SIZE * 4
+        // Colour, relief, normals and gloss must all vary.
+        assert deviation(s.albedo_height, 1) > 1.0
+        assert deviation(s.albedo_height, 3) > 3.0
+        // Brushed steel only tilts across its lines, so one axis is enough.
+        assert deviation(s.normal_rough_metal, 0).max(deviation(s.normal_rough_metal, 1)) > 1.5
+        assert deviation(s.normal_rough_metal, 2) > 1.0
+    }
+}
+
+test "normals are unit length and average to straight up" {
+    let s = Synth.new(TEST_SIZE)
+    for layer in 0..MAT_BLUE_NOISE {
+        s.render(layer)
+        let worst: f64 = 0.0
+        for i in 0..TEST_SIZE * TEST_SIZE {
+            let x = s.normal_rough_metal[i * 4].to_f64() / 127.5 - 1.0
+            let y = s.normal_rough_metal[i * 4 + 1].to_f64() / 127.5 - 1.0
+            worst = worst.max(x * x + y * y)
+        }
+        // z is rebuilt as sqrt(1 - x^2 - y^2), so xy must stay inside the disc,
+        // and nothing should lean further than about 80 degrees.
+        assert worst < 0.97
+        // A height field that wraps has no net slope.
+        assert (mean_of(s.normal_rough_metal, 0) - 127.5).abs() < 2.5
+        assert (mean_of(s.normal_rough_metal, 1) - 127.5).abs() < 2.5
+    }
+}
+
+test "layers tile without a seam" {
+    let s = Synth.new(TEST_SIZE)
+    for layer in 0..LAYER_COUNT {
+        s.render(layer)
+        for rows in [false, true] {
+            // The wrap must look like any other pair of neighbours. Some pairs
+            // straddle a joint or a hoop, so compare with the roughest one. The
+            // slack covers joints that land on a texel edge only at the wrap.
+            let worst: u64 = 0
+            for at in 1..TEST_SIZE {
+                worst = std.num.max(worst, difference(s.normal_rough_metal, TEST_SIZE, at - 1, at, rows))
+            }
+            assert difference(s.normal_rough_metal, TEST_SIZE, TEST_SIZE - 1, 0, rows) * 4 <= worst * 5
+        }
+    }
+    // The measure does notice a cut: lines half a tile apart fail it.
+    s.render(MAT_WATER_NOISE)
+    let near = difference(s.normal_rough_metal, TEST_SIZE, 40, 41, true)
+    assert difference(s.normal_rough_metal, TEST_SIZE, 40, 168, true) > near * 3
+}
+
+test "rendering is deterministic and leaves nothing behind" {
+    let s = Synth.new(TEST_SIZE)
+    let first: Vec<u64> = []
+    for layer in 0..LAYER_COUNT {
+        s.render(layer)
+        first.push(digest(s.albedo_height) ^ digest(s.normal_rough_metal).rotate_left(7))
+    }
+    // Backwards, so every layer follows a different neighbour.
+    for k in 0..LAYER_COUNT {
+        let layer = LAYER_COUNT - 1 - k
+        s.render(layer)
+        assert digest(s.albedo_height) ^ digest(s.normal_rough_metal).rotate_left(7) == first[layer.to_u64()]
+    }
+    // Every layer is its own surface.
+    for i in 0..first.len() {
+        for j in 0..i {
+            assert first[i] != first[j]
+        }
+    }
+    let alone = generate_layer(MAT_BRASS_GOLD, TEST_SIZE)
+    assert digest(alone.albedo_height) ^ digest(alone.normal_rough_metal).rotate_left(7) == first[MAT_BRASS_GOLD.to_u64()]
+}
+
+test "roughness modulation stays centred on one" {
+    // The shader multiplies material.roughness by b * 2.
+    let s = Synth.new(TEST_SIZE)
+    for layer in 0..LAYER_COUNT {
+        s.render(layer)
+        let scale = mean_of(s.normal_rough_metal, 2) / 127.5
+        assert scale > 0.85 && scale < 1.18
+    }
+}
+
+test "metal appears only where a surface has some" {
+    let s = Synth.new(TEST_SIZE)
+    for layer in 0..MAT_BLUE_NOISE {
+        s.render(layer)
+        let mean = mean_of(s.normal_rough_metal, 3) / 255.0
+        let top = highest(s.normal_rough_metal, 3)
+        match layer {
+            MAT_BRASS_GOLD => { assert mean > 0.8 }
+            MAT_BRUSHED_STEEL => { assert mean > 0.9 }
+            MAT_CORRUGATED_SHUTTER => { assert mean > 0.7 }
+            // Gold flecks, bare scratches and mica: present, but rare.
+            MAT_RED_LACQUER | MAT_PAINTED_METAL | MAT_GRANITE_LION => { assert top > 100 && mean < 0.08 }
+            _ => { assert top == 0 }
+        }
+    }
+}
+
+test "pigments keep their hue" {
+    let s = Synth.new(TEST_SIZE)
+    // Vermilion is far redder than anything else.
+    s.render(MAT_RED_LACQUER)
+    assert mean_of(s.albedo_height, 0) > 3.0 * mean_of(s.albedo_height, 1)
+    // Stone is grey: this is what stops the lions looking carved from wood.
+    for layer in [MAT_GRANITE_LION, MAT_TEMPLE_STONE, MAT_ASPHALT_MICRO, MAT_CONCRETE] {
+        s.render(layer)
+        assert mean_of(s.albedo_height, 0) - mean_of(s.albedo_height, 2) < 24.0
+    }
+    // Amber, brass, kraft and crust run red, then green, then blue.
+    for layer in [MAT_TEMPLE_ROOF_TILE, MAT_BRASS_GOLD, MAT_CARDBOARD, MAT_FOOD_CRUST, MAT_DARK_WOOD, MAT_TERRACOTTA] {
+        s.render(layer)
+        assert mean_of(s.albedo_height, 0) > mean_of(s.albedo_height, 1) + 10.0
+        assert mean_of(s.albedo_height, 1) > mean_of(s.albedo_height, 2) + 5.0
+    }
+    // Tintable layers must not fight baseColor.
+    for layer in 0..LAYER_COUNT {
+        if layer_info(layer).tintable {
+            s.render(layer)
+            assert mean_of(s.albedo_height, 0) > 185.0
+            assert (mean_of(s.albedo_height, 0) - mean_of(s.albedo_height, 2)).abs() < 8.0
+        }
+    }
+}
+
+test "layer info stays in physical range" {
+    for layer in 0..LAYER_COUNT {
+        let info = layer_info(layer)
+        assert info.porosity >= 0.0 && info.porosity <= 1.0
+        assert info.roughness >= 0.04 && info.roughness <= 1.0
+        assert info.metallic >= 0.0 && info.metallic <= 1.0
+        assert info.tiles_per_metre > 0.0 && info.shader_mode <= 7
+        for c in info.base_color {
+            assert c > 0.0 && c <= 1.0
+        }
+    }
+    assert layer_info(MAT_GRANITE_LION).porosity == 0.7
+    assert layer_info(MAT_BRASS_GOLD).metallic == 0.92
+    assert layer_info(MAT_CORRUGATED_SHUTTER).metallic == 0.78
+}
+
+test "blue noise is uniform and has no low frequencies" {
+    let s = Synth.new(TEST_SIZE)
+    s.render(MAT_BLUE_NOISE)
+    let tile: u64 = 128
+    let first: Vec<f32> = []
+    for channel in 0..4u64 {
+        let histogram: Vec<u32> = Vec.filled(256, 0)
+        let f: Vec<f32> = Vec.filled(tile * tile, 0.0)
+        for i in 0..tile * tile {
+            let v = s.normal_rough_metal[(i / tile * TEST_SIZE + i % tile) * 4 + channel]
+            histogram[v.to_u64()] += 1
+            f[i] = v.to_f32() - 127.5
+        }
+        // Ranking puts exactly the same number of texels at every level.
+        for level in histogram {
+            assert level == 64
+        }
+        // Independent channels: a rotation and its radius must not agree.
+        if channel == 0 {
+            first = f.clone()
+        } else {
+            let dot: f64 = 0.0
+            for i in 0..f.len() {
+                dot += (f[i] * first[i]).to_f64()
+            }
+            assert (dot / f.len().to_f64() / 5461.0).abs() < 0.05
+        }
+        // White noise through a 3 texel gaussian keeps 73.9 / (6 * sqrt(pi)),
+        // or 6.9 levels. Blue noise must lose nearly everything.
+        let tmp: Vec<f32> = Vec.filled(tile * tile, 0.0)
+        blur(mut f, mut tmp, tile, 3.0)
+        let sum: f64 = 0.0
+        for x in f {
+            sum += (x * x).to_f64()
+        }
+        assert (sum / f.len().to_f64()).sqrt() < 0.35
+    }
+}
+
+test "the whole set renders quickly" {
+    let s = Synth.new(SIZE_MOBILE)
+    let start = std.perf.now_ns()
+    for layer in 0..LAYER_COUNT {
+        s.render(layer)
+    }
+    // About 0.2 s in a release build. The bound leaves room for test builds
+    // and a busy machine, but still catches a generator that went quadratic.
+    assert std.perf.now_ns() - start < 20000000000
+}

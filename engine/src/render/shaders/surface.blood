@@ -1,0 +1,340 @@
+// The forward surface shader: one program per vertex layout covers every
+// opaque material. The second also handles alpha cutouts and blending.
+//   opaque     LEQUAL with depth writes, including detail omitted from GTAO
+//   bulbs      depth LEQUAL, writes depth; not part of the prepass
+//   blended    (ONE, ONE_MINUS_SRC_ALPHA, ZERO, ONE), no depth write
+//
+// uScreenAux (unit 15) is the blurred GTAO target for the opaque variant:
+// rg = octahedral world bent normal, b = visibility, a = contact shadow.
+// Cutouts sample AO before the blended pass repurposes the same unit.
+//
+// `extraParam` (column 5, w) by shader mode:
+//   1 lantern     number of bamboo hoops, 0 means 9
+//   2 parasol     transmission strength, 0 means .5; sssTint is the colour
+//   3 food        0 = solid; above 0 = liquid, and the height of its meniscus
+//   4 steel       brush direction in radians from the U axis
+//   6 emissive    fluorescent tubes behind the face, 0 = evenly lit
+//   6 bulb        0 = clear tungsten, 1 = frosted
+//
+// Lanterns want lathe UVs: v runs 0 to 1 from the bottom to the top.
+// Liquids want a disc in UV space, centred on (.5, .5).
+// Bulbs draw an instanced quad whose UVs run 0 to 1. The instance's X scale
+// is the radius and local +Y points into the socket.
+namespace raohe.shaders
+
+priv const SURFACE_VS: str = r#"
+out vec3 vP;
+out vec3 vN;
+out vec2 vUv;
+out vec3 vAux;
+flat out uint vMat;
+flat out uint vFlags;
+void main(){Vtx v=fetchVtx();vP=v.P;vN=v.N;vUv=aUv;vAux=v.aux.xyz;vMat=v.mat;vFlags=uint(v.aux.w+.5);gl_Position=uViewProj*vec4(v.P,1.);}
+"#
+
+/// Exact evaluation of the four brightest lamps of a cell. Needs MATH, BRDF,
+/// GI and SHADOW before it.
+pub const GLSL_LIGHTS: str = r#"
+uniform usampler3D uLightIds;
+uniform sampler2D uLightTable;
+struct Surf{vec3 P,V,N,Nw,T,B,alb,f0,sss,trans,facet;float a2,at,ab,coat,ca2,cf0,glint;};
+// A spherical source broadens the specular lobe with its angular size.
+vec3 shade(Surf s,vec3 L,vec3 E,float grow){
+  float nl=dot(s.N,L),nv=max(dot(s.N,s.V),.02),wv=max(dot(s.Nw,s.V),.02);vec3 w=s.sss,H=normalize(s.V+L);
+  vec3 o=s.alb/PI*sat((nl+w)/((1.+w)*(1.+w)))+s.trans/PI*sat((.2-nl)/1.44);
+  float sl=sat(nl),nh=sat(dot(s.N,H)),vh=sat(dot(s.V,H)),wl=sat(dot(s.Nw,L)),wh=sat(dot(s.Nw,H));
+  if(sl>0.){float dv=s.at>0.?D_aniso(nh,dot(s.T,H),dot(s.B,H),s.at+grow,s.ab+grow)*V_aniso(sl,nv,dot(s.T,L),dot(s.B,L),dot(s.T,s.V),dot(s.B,s.V),s.at,s.ab):D_ggx(nh,sat(s.a2+grow))*V_smith(sl,nv,sat(s.a2+grow));
+    o+=min(dv,64.)*sl*F_schlick(s.f0,vh);}
+  if(s.glint>0.)o+=s.f0*s.glint*pow(sat(dot(s.facet,H)),700.)*sat(nl)*90.;
+  if(s.coat<=0.)return E*o;
+  float ka=1.-s.cf0,f=s.cf0+ka*pow(1.-vh,5.);
+  o*=(1.-s.coat*(s.cf0+ka*pow(1.-sat(wl),5.)))*(1.-s.coat*(s.cf0+ka*pow(1.-wv,5.)));
+  return E*(o+min(D_ggx(wh,sat(s.ca2+grow))*V_smith(wl,wv,sat(s.ca2+grow))*f*s.coat,48.)*wl);}
+uvec4 cellLights(ivec3 p,ivec3 n){return texelFetch(uLightIds,clamp(p,ivec3(0),n-1),0);}
+// Zero repeated IDs before entering the costly shadow/BRDF loop. Each
+// cell contains distinct nonzero IDs. Retain the first occurrence and its
+// original index so the dither and interpolation weights stay identical.
+uvec4 withoutIds(uvec4 a,uvec4 b){
+  return a*uvec4(notEqual(a,b.xxxx))*uvec4(notEqual(a,b.yyyy))*uvec4(notEqual(a,b.zzzz))*uvec4(notEqual(a,b.wwww));}
+uint liveLights(uvec4 a){return uint(dot(vec4(notEqual(a,uvec4(0))),vec4(1.,2.,4.,8.)));}
+vec3 localLights(Surf s,vec3 Ng,vec2 rnd,float contact,float dist){
+  bool full=MAIN_PASS;int n=full?(uParams.z>1.5?3:4):2;vec3 o=vec3(0.);
+  ivec3 size=textureSize(uLightIds,0);vec3 p=gridUvw(s.P+Ng*.12)*vec3(size);
+  uvec4 ids0,ids1=uvec4(0),ids2=uvec4(0),ids3=uvec4(0);vec4 weights=vec4(1,0,0,0);
+  // Large differences in lamp visibility across a canopy can overwhelm
+  // temporal filtering. Interpolate the four enclosing tetrahedron vertices
+  // up close, merging repeated IDs so each lamp is only shaded once.
+  if(full&&dist<10.&&uGridInvExtent.w>0.){
+    ivec3 lo=ivec3(floor(p-.5));vec3 f=fract(p-.5),ge=step(f.yzx,f);
+    float hi=max(f.x,max(f.y,f.z)),low=min(f.x,min(f.y,f.z)),mid=f.x+f.y+f.z-hi-low;
+    weights=max(vec4(1.-hi,hi-mid,mid-low,low),0.);
+    ids0=cellLights(lo,size);ids1=cellLights(lo+ivec3(min(ge,1.-ge.zxy)),size);
+    ids2=cellLights(lo+ivec3(max(ge,1.-ge.zxy)),size);ids3=cellLights(lo+1,size);
+    n=16;
+  }else ids0=cellLights(ivec3(p+(full?vec3(rnd,fract(rnd.x+rnd.y))-.5:vec3(0.))),size);
+  uint todo=liveLights(ids0)&((1u<<uint(n))-1u);
+  if(n>4){
+    uvec4 b=withoutIds(ids1,ids0),c=withoutIds(withoutIds(ids2,ids0),ids1);
+    uvec4 d=withoutIds(withoutIds(withoutIds(ids3,ids0),ids1),ids2);
+    todo|=(liveLights(b)<<4)|(liveLights(c)<<8)|(liveLights(d)<<12);
+  }
+  bool opaque=peak(s.sss)==0.&&peak(s.trans)==0.;
+  while(todo!=0u){
+    // The isolated low bit is an exact power of two. GLSL ES 3.00 has
+    // floatBitsToUint but no findLSB.
+    int j=int(floatBitsToUint(float(todo&(~todo+1u)))>>23)-127;
+    todo&=todo-1u;
+    uvec4 ids=j<4?ids0:j<8?ids1:j<12?ids2:ids3;
+    int id=int(ids[j&3]);
+    float weight=j==0?contact:1.;
+    if(n>4){
+      uvec4 k=uvec4(id);
+      bvec4 found=bvec4(any(equal(ids0,k)),any(equal(ids1,k)),any(equal(ids2,k)),any(equal(ids3,k)));
+      vec4 first=vec4(equal(uvec4(ids0.x,ids1.x,ids2.x,ids3.x),k));
+      weight=dot(weights,vec4(found)-(1.-contact)*first);
+      if(weight<.001)continue;
+    }
+    vec4 a=texelFetch(uLightTable,ivec2(0,id),0),b=texelFetch(uLightTable,ivec2(1,id),0),c=texelFetch(uLightTable,ivec2(2,id),0);
+    // All local sources uploaded by ShadowAtlas are spherical.
+    vec3 d=a.xyz-s.P;float d2=dot(d,d);if(d2>a.w*a.w)continue;
+    // The diffuse, base specular and clear coat all vanish at grazing
+    // incidence. Translucent materials still receive light from behind.
+    if(opaque&&dot(d,s.N)<=0.&&(s.coat<=0.||dot(d,s.Nw)<=0.))continue;
+    vec3 L=d*inversesqrt(d2+1e-6);
+    float srcR=max(c.w,.03),win=sq(1.-d2/(a.w*a.w)),sh=1.;
+    if(full&&dist<14.&&b.a>.5&&d.y>=.12){bool pcss=uParams.z<1.5&&dist<9.;sh=shadowPCSS(d,Ng,b.a,max(srcR,.04),fract(rnd+float(j)*vec2(.7549,.5698)),pcss?(uParams.z<.5?5:4):0,pcss?(uParams.z<.5?8:5):4);sh=mix(sh,1.,smoothstep(11.,14.,dist));}
+    sh*=weight;
+    if(sh>0.)o+=shade(s,L,b.rgb*win/(d2+.02)*sh,min(.25*srcR*srcR/(d2+.01),.2));}
+  return o;}
+"#
+
+priv const SURFACE_FS: str = r#"
+in vec3 vP;
+in vec3 vN;
+in vec2 vUv;
+in vec3 vAux;
+flat in uint vMat;
+flat in uint vFlags;
+uniform sampler2D uScreenAux;
+layout(location=0) out vec4 oColor;
+
+// Half-res occlusion, upsampled by agreement with this pixel's own normal.
+void readAO(vec3 N,out vec3 bent,out float ao,out float contact){
+  vec2 q=gl_FragCoord.xy*uViewport.zw*vec2(textureSize(uScreenAux,0))-.5;ivec2 b=ivec2(floor(q)),m=textureSize(uScreenAux,0)-1;vec2 f=q-vec2(b);
+  vec3 s=vec3(0.);vec2 v=vec2(0.);float W=0.;
+  for(int i=0;i<4;i++){ivec2 o=ivec2(i&1,i>>1);vec4 a=texelFetch(uScreenAux,clamp(b+o,ivec2(0),m),0);vec3 n=octD(a.rg);
+    float w=mix(1.-f.x,f.x,float(o.x))*mix(1.-f.y,f.y,float(o.y))*pow(sat(.5+.5*dot(n,N)),6.)+1e-5;s+=n*w;v+=a.ba*w;W+=w;}
+  bent=normalize(s+N*1e-3);ao=v.x/W;contact=v.y/W;}
+
+// Dyed silk over bamboo. Light scattered once in the cloth gives a broad glow
+// in the dye's own colour. Light that crosses it between the threads keeps the
+// filament's colour: a small amber heart, seen only along the line of sight.
+// Where the cloth is seen edge-on its path is longer and the red deepens.
+vec3 lantern(vec3 N,vec3 V,vec3 dye,float hoops,float h){
+  float y=vUv.y*2.-1.;vec3 p=vec3(normalize(N.xz+1e-5)*sqrt(max(1.-y*y,0.)),y).xzy,d=p-vec3(0.,-.12,0.);
+  float r2=dot(d,d);vec3 l=d/sqrt(r2);float E=max(dot(l,N),0.)/r2,c=max(dot(l,V),0.),s=vUv.y*hoops,w=abs(fract(s)-.5);
+  float px=fwidth(s),near=smoothstep(.6,.15,px),wire=mix(.88,mix(.045,1.,smoothstep(.022,.080+px,.5-w)),near),pleat=mix(.86,.70+.30*cos(s*2.*PI),near);
+  float seam=1.-.35*smoothstep(.985,1.,cos(atan(p.z,p.x)*8.)),lit=E*pleat*wire*(.80+.40*h),edge=1.-sat(dot(N,V));
+  vec3 cloth=.84*dye*mix(vec3(1.),vec3(.42,.20,.18),edge*edge);
+  return (cloth*lit+vec3(1.,.40,.070)*peak(dye)*(1.70*pow(c,60.)+.34*pow(c,10.))*wire)*seam*smoothstep(1.,.93,abs(y));}
+
+void main(){
+  Mat m=fetchMat(vMat,vFlags);
+  // The oblique mirror projection clips below the pavement. The solid
+  // shader stays discard-free so the GPU can reject occluded work early.
+  vec3 px=dFdx(vP),py=dFdy(vP),V=eyePos()-vP;float dist=length(V);V/=dist;
+  vec3 Ng=normalize(vN);if((m.flags&F_DOUBLE)!=0u&&dot(Ng,V)<0.)Ng=-Ng;
+  // The silk layer is drawn with eight hoops a tile: stretch it to this lamp's.
+  float hoops=m.extra>.5?m.extra:9.;if(m.mode==1&&m.src==0)m.uvS.y*=hoops/8.;
+  Tex t=sampleTex(m,vUv,vP,Ng,px,py);
+  float alpha=m.opacity*t.a;
+#ifdef BLENDED
+  if((m.flags&F_TEST)!=0u&&alpha<.5)discard;
+  bool blend=(m.flags&(F_TEST|F_BLEND))!=F_TEST;
+#else
+  const bool blend=false;
+#endif
+  bool full=MAIN_PASS;
+  float ao=vAux.x,contact=1.;vec3 bent=t.N,emit=twoLuminance(m.emit*vAux.z,m.mirrorScale);
+  if(m.src==1||m.src==2)emit*=t.alb;
+  if(full&&!blend){float g;readAO(Ng,bent,g,contact);ao=min(ao,g)*mix(1.,max(ao,g),.5);bent=normalize(bent+(t.N-Ng)*.8);}
+  float outA=MIRROR_PASS?dist:1./gl_FragCoord.w;
+  if((m.flags&F_UNLIT)!=0u){
+    if(blend){outA=alpha;emit*=alpha;}
+    oColor=vec4(emit,outA);return;}
+
+  vec3 alb=t.alb*m.base*vAux.y;
+  vec2 rnd=full?blueR2(gl_FragCoord.xy,0.):vec2(.5);
+
+  // Where water goes: flat tops hold a film, walls carry threads below open
+  // sky, and the lowest 25 cm catches splash-back from the street.
+  vec3 side=normalize(vec3(-Ng.z,1e-4,Ng.x));float u=dot(vP,side),wall=1.-abs(Ng.y);
+  float sky=openSky(vP.xz+Ng.xz*.16,vP.y)*uParams.w,film=sky*smoothstep(.05,.75,Ng.y);vec2 st=vec2(0.);
+  if(wall>.25&&uParams.w>0.){
+    float curtain=smoothstep(.34,.72,vn(vec2(u*5.,vP.y*.7)).x);
+    if(full&&dist<16.&&sky>.02)st=streaks(u,vP.y,uTime)*sky;
+    float back=(1.-smoothstep(.02,.25,vP.y-.12*(vn(vec2(u*11.,3.)).x-.3)))*openSky(vP.xz+Ng.xz*.45,vP.y)*uParams.w;
+    film=max(film,wall*max(sky*(.22+.38*curtain)+.62*st.x,.85*back));
+  }
+  film=sat(film)*sat(m.coat);
+  float beady=1.-smoothstep(.08,.3,m.por);vec3 N=t.N,Nw=normalize(mix(t.N,Ng,.65*film)),drop=vec3(0.);
+  vec3 b1=Ng.y>.6||Ng.y<-.6?vec3(1,0,0):side,b2=Ng.y>.6||Ng.y<-.6?vec3(0,0,1):vec3(0,1,0);
+  if(full&&beady*film>.02&&m.mode!=3){vec2 q=vec2(dot(vP,b1),dot(vP,b2));float k=1.-smoothstep(.12,.36,length(fwidth(q))*74.);if(k>0.){drop=beads(q,uTime);drop.z*=k*beady*smoothstep(.02,.3,film);}}
+  Nw=normalize(Nw+(b1*drop.x+b2*drop.y)*drop.z*.9+side*st.y*.35);
+  float coat=film*mix(mix(.55,1.,sat(Ng.y)),max(drop.z,.35*film+st.x*.6),beady),cr=.10+.25*m.por*m.por,ca=mix(cr*cr,.012,max(drop.z,st.x*.7)),cf0=.02;
+
+  Surf s;s.P=vP;s.V=V;s.T=vec3(0.);s.B=vec3(0.);s.sss=vec3(0.);s.trans=vec3(0.);s.facet=N;s.at=0.;s.ab=0.;s.glint=0.;
+  float rough=clamp(t.rough,.045,1.),metal=t.metal;
+
+  if(m.mode==1){
+    emit=lantern(Ng,V,emit,hoops,t.h);s.trans=alb*.35;alb*=.6;rough=max(rough,.46);
+  }else if(m.mode==2){
+    s.trans=m.sss*(m.extra>0.?m.extra:.5)*(.7+.6*t.h)*(1.+.35*film);
+  }else if(m.mode==3){
+    s.sss=m.sss*.6;s.trans=m.sss*.16;coat=m.coat;cf0=.034;ca=.016;
+    if(m.extra>0.){
+      vec2 d=vUv*2.-1.;float r=length(d);mat3 F=cotangent(Ng,px,py,dFdx(vUv),dFdy(vUv));vec2 o=vec2(0.);float disc=0.,rim=0.;
+      for(int i=0;i<3;i++){float k=6.+float(i)*(5.+4.*float(i));vec2 c=vUv*k+uTime*.01*float(i+1),e=h22(floor(c)+k),v=fract(c)-.5-(e-.5)*.5;float R=.05+.27*e.x*e.x,l=length(v)/R;if(e.y>.42&&l<1.){disc=smoothstep(1.,.9,l);rim=smoothstep(.62,.88,l)*disc;o=v/R*smoothstep(.6,1.,l);}}
+      N=normalize(mix(N,Ng,.85));Nw=normalize(Ng+F[0]*o.x*.35+F[1]*o.y*.35-(F[0]*d.x+F[1]*d.y)/max(r,.01)*smoothstep(.84,1.,r)*m.extra);
+      alb=mix(alb,m.sss*.8,.07*disc+.30*rim);cf0=mix(.02,.036,disc);coat=1.;ca=.0025;
+    }else{coat*=smoothstep(.12,.5,vn(vP.xz*170.+vP.y*90.).x+.35*(1.-t.h));}
+  }else if(m.mode==4){
+    mat3 F=cotangent(Ng,px,py,dFdx(vUv),dFdy(vUv));vec3 T0=F[0]*cos(m.extra)+F[1]*sin(m.extra);
+    s.T=normalize(T0-N*dot(T0,N)+vec3(1e-6));s.B=cross(N,s.T);s.at=max(rough*rough,.004);s.ab=clamp(sqrt(rough)*.45,.03,.6);
+  }else if(m.mode==5){
+    float cav=sat(vAux.x*mix(.55,1.15,t.h));alb*=mix(vec3(.36,.35,.28),vec3(1.),smoothstep(.18,.8,cav));
+    film=sat(film*(.75+.7*(1.-cav)));// Spray keeps carved stone wet even under the eaves: a broken skin of water.
+    float skin=max(film,uParams.w*smoothstep(.30,.62,vn(vP.xz*7.+vP.y*3.1).x+.25*Ng.y)*.62);coat=max(coat,skin*(.6+.4*(1.-cav)));ca=mix(.030,.010,skin);rough=mix(rough,rough*.75,skin);
+    if(full&&dist<5.){vec3 c=floor(vP*620.);float r=h31(c);s.facet=normalize(N+(vec3(r,h31(c+7.),h31(c+13.))-.5)*1.5);s.glint=step(.965,r)*(1.-smoothstep(2.,5.,dist))*(1.-.6*film);}
+  }else if(m.mode==6){
+    vec2 e=min(vUv,1.-vUv);float n=floor(m.extra+.5),band=n>.5?mix(.62,1.06,exp(-sq((fract(vUv.y*n)-.5)*2.6))):1.;
+    // Calibrate surface luminance before the mirror boost. Sphere impostors
+    // take their full ~16 tungsten intensity through the separate bulb pass.
+    float ceiling=m.src==1?.91:(min(m.emit.g,m.emit.b)<.14*peak(m.emit)?1.05:3.35);
+    emit*=min(1.,ceiling/max(peak(m.emit),.001))*band*(.8+.2*smoothstep(0.,.09,min(e.x,e.y)));coat=max(coat,.75);ca=mix(.006,ca,film);cf0=.04;
+  }
+  s.f0=wetF0(mix(vec3(.04),alb,metal),film,metal);
+  alb=wetAlbedo(alb,film,m.por)*(1.-metal);
+  s.N=N;s.Nw=Nw;s.alb=alb;s.coat=coat;s.cf0=cf0;s.ca2=specAA(Nw,ca*ca);s.a2=specAA(N,sq(rough*rough));
+
+  GI gi=gather(vP,Ng,bent);
+  float nv=max(dot(N,V),.02),wv=max(dot(Nw,V),.02),Fc=(cf0+(1.-cf0)*pow(1.-wv,5.))*coat;
+  vec3 fe=envBRDF(s.f0,rough,nv),diffuse=(alb*gi.E*aoMultiBounce(ao,alb)*(1.-fe)+s.trans*gi.back*.8+s.sss*alb*gi.back*.35)*(1.-Fc),spec=vec3(0.);
+  if(full){
+    float loc=envLocal(gi,Ng);vec3 R=reflect(-V,N),Rw=reflect(-V,Nw);R+=Ng*max(0.,-dot(R,Ng));Rw+=Ng*max(0.,-dot(Rw,Ng));
+    if(m.mode==4){vec3 acc=vec3(0.);for(int i=-1;i<2;i++){vec3 b=normalize(N+s.B*float(i)*s.ab*.8+s.T*float(i)*s.at*.3);acc+=envSpec(vP,reflect(-V,b),rough);}spec=acc/3.*fe;}
+    else spec=envSpec(vP,R,rough)*fe;
+    spec*=loc*specOcc(bent,ao,R,rough)*(1.-Fc);
+    if(Fc>.0005)spec+=envSpec(vP,Rw,sqrt(ca))*mix(1.,loc,.6)*Fc*specOcc(bent,ao,Rw,sqrt(ca));
+    // Ironwork set flush in the street mirrors its far end, like the asphalt
+    // around it, not the foot of the nearest stall. Seen edge-on, a rough lobe
+    // also peaks above the mirror direction.
+    float flush=(1.-smoothstep(.02,.035,vP.y))*smoothstep(.7,.9,Ng.y);
+    if(flush>0.){vec3 up=reflect(-V,Ng);up.y+=.10+.25*rough;
+      spec=mix(spec,textureLod(uEnvCube,up,.55*envLods()).rgb*(fe*(1.-Fc)+Fc)*ao*mix(.34,1.,smoothstep(.25,.80,t.h)),flush);}
+  }else spec=fe*gi.E*ao;
+  vec3 lamps=localLights(s,Ng,rnd,contact,dist);
+  vec3 c=diffuse+spec+lamps+emit;
+  if(blend){c=(diffuse+lamps+emit)*alpha+spec;outA=alpha;}
+  if(!(c.r+c.g+c.b<1e4))c=vec3(0.);
+  oColor=vec4(min(c,vec3(64.)),outA);
+}
+"#
+
+priv const BULB_VS: str = r#"
+out vec3 vP;
+flat out vec3 vC;
+flat out vec3 vAxis;
+flat out vec3 vSide;
+flat out vec4 vBall;
+flat out uint vMat;
+void main(){
+  vec3 C=vec3(aRow0.w,aRow1.w,aRow2.w),X=vec3(aRow0.x,aRow1.x,aRow2.x),Y=vec3(aRow0.y,aRow1.y,aRow2.y),w=C-eyePos();float d=max(length(w),1e-3),R=length(X);w/=d;
+  // A far bulb is smaller than a pixel. Hold it at .8 px and dim it to match.
+  float r=max(R,.8*2.*d/(uProj[1][1]*uViewport.y));r=min(r,d*.7);
+  vec3 a=abs(w.y)>.95?vec3(1,0,0):vec3(0,1,0),e0=normalize(cross(w,a)),e1=cross(e0,w);vec2 q=(aUv*2.-1.)*r*d/sqrt(d*d-r*r)*1.02;
+  vP=C+e0*q.x+e1*q.y;vC=C;vAxis=normalize(Y+vec3(0.,1e-6,0.));vSide=normalize(X+vec3(1e-6,0.,0.));vBall=vec4(r,sq(R/r),aInstMeta.y,aInstMeta.z);
+  vMat=aInstMeta.x>=65534.5?aMatId:uint(aInstMeta.x+.5);gl_Position=uViewProj*vec4(vP,1.);
+}
+"#
+
+priv const BULB_FS: str = r#"
+in vec3 vP;
+flat in vec3 vC;
+flat in vec3 vAxis;
+flat in vec3 vSide;
+flat in vec4 vBall;
+flat in uint vMat;
+layout(location=0) out vec4 oColor;
+float wireDist(vec3 ro,vec3 rd,vec3 a,vec3 b){vec3 e=b-a,o=ro-a;float ee=dot(e,e),er=dot(e,rd),t=sat((dot(e,o)-er*dot(rd,o))/max(ee-er*er,1e-9));vec3 q=a+e*t-ro;return length(q-rd*dot(q,rd));}
+void main(){
+  if(MIRROR_PASS&&vC.y<0.)discard;
+  Mat m=fetchMat(vMat,0u);
+  vec3 eye=eyePos(),rd=normalize(vP-eye),oc=eye-vC;float r=vBall.x,b=dot(oc,rd);vec3 near=oc-rd*b;float h=r*r-dot(near,near);
+  if(h<0.)discard;
+  vec3 p=near-rd*sqrt(h),N=p/r;float nv=sat(dot(N,-rd)),cap=dot(N,vAxis);
+  vec3 emit=twoLuminance(m.emit*vBall.w,m.mirrorScale),hot=mix(emit,vec3(1.,.80,.52)*peak(emit),.45);
+  float pxR=r*uProj[1][1]*uViewport.y*.5/max(-b,.05),clear=(1.-sat(m.extra))*smoothstep(4.,10.,pxR);
+  // Frosted: a soft ball, limb-darkened. Clear: an incandescent M of wire.
+  vec3 c=emit*(.38+.62*pow(nv,.8));
+  if(clear>0.){vec3 o=near/r;float d=1e3;vec2 w[5]=vec2[5](vec2(-.42,-.16),vec2(-.21,.2),vec2(0.,-.12),vec2(.21,.2),vec2(.42,-.16));
+    for(int i=0;i<4;i++)d=min(d,wireDist(o,rd,vSide*w[i].x+vAxis*w[i].y,vSide*w[i+1].x+vAxis*w[i+1].y));
+    float px=1./pxR,wd=max(.022,px*.7);
+    c=mix(c,hot*(1.7*exp(-sq(d/wd))*.022/wd+.55*exp(-d*7.))+emit*(.10+.22*nv),clear);}
+  float F=.04+.96*pow(1.-nv,5.);
+  GI gi=gather(vC-rd*r*2.,-rd,-rd);
+  vec3 env=MAIN_PASS?envSpec(vC,reflect(rd,N),.08)*envLocal(gi,-rd):gi.E;
+  c=c*(1.-F)*mix(1.,.72+.28*smoothstep(0.,.35,nv),clear)+env*F;
+  float sock=smoothstep(.76,.80,cap)*smoothstep(3.,7.,pxR);vec3 brass=vec3(.42,.31,.16)*(gi.E*.6+env*.5+emit*.012)*(.6+.4*sin(cap*90.));
+  c=mix(c,brass,sock)*vBall.y;
+  if(!(c.r+c.g+c.b<1e4))c=vec3(0.);
+  oColor=vec4(min(c,vec3(64.)),MIRROR_PASS?-b:1./gl_FragCoord.w);
+}
+"#
+
+/// Forward surface, vertex stage. Pairs with both fragment variants.
+pub fn surface_vs(instanced: bool) -> str {
+    let s = vertex_stage(instanced)
+    s.push(SURFACE_VS)
+    s
+}
+
+/// Forward surface. The second variant supports alpha testing and
+/// premultiplied blending. Only the latter skips GTAO.
+pub fn surface_fs(blended: bool) -> str {
+    let s: str = GLSL_HEADER.clone()
+    if blended {
+        s.push("#define BLENDED\n")
+    }
+    s.push(GLSL_FRAME_UBO)
+    s.push(GLSL_MATH)
+    s.push(GLSL_MATERIAL)
+    s.push(GLSL_BLUE_NOISE)
+    s.push(GLSL_BRDF)
+    s.push(GLSL_GI)
+    s.push(GLSL_SHADOW)
+    s.push(GLSL_RAIN_MASK)
+    s.push(GLSL_PROBE_BOX)
+    s.push(GLSL_ENV)
+    s.push(GLSL_LIGHTS)
+    s.push(SURFACE_FS)
+    s
+}
+
+/// Sphere-impostor bulb, vertex stage (instanced only).
+pub fn bulb_vs() -> str {
+    let s = vertex_stage(true)
+    s.push(BULB_VS)
+    s
+}
+
+/// Sphere-impostor bulb, fragment stage.
+pub fn bulb_fs() -> str {
+    let s = begin()
+    s.push(GLSL_MATERIAL)
+    s.push(GLSL_GI)
+    s.push(GLSL_PROBE_BOX)
+    s.push(GLSL_ENV)
+    s.push(BULB_FS)
+    s
+}

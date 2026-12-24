@@ -1,0 +1,307 @@
+namespace raohe
+
+// Texture handles 1..15 correspond to the fixed sampler units 0..14.
+// Framebuffers use the handle of their colour attachment unless noted.
+priv const MATERIAL: u32 = 1
+priv const ALBEDO: u32 = 2
+priv const NORMAL_RM: u32 = 3
+priv const PHOTO: u32 = 4
+priv const SIGN: u32 = 5
+priv const ROOF: u32 = 6
+priv const LIGHTS: u32 = 12
+priv const SHADOW: u32 = 13
+priv const ENV: u32 = 15
+priv const MIRROR: u32 = 16
+priv const SCENE: u32 = 17
+priv const DEPTH: u32 = 18
+priv const NORMAL: u32 = 19
+priv const HALF_Z: u32 = 20
+priv const AO_RAW: u32 = 21
+priv const AO: u32 = 22
+priv const OPAQUE: u32 = 23
+priv const AIR: u32 = 24
+priv const HISTORY: u32 = 25
+priv const METER: u32 = 27
+priv const EXPOSURE: u32 = 28
+priv const DOWN: u32 = 30
+priv const UP: u32 = 36
+priv const PROBE: u32 = 41
+priv const CAPTURE: u32 = 44
+priv const CUBE_DEPTH: u32 = 45
+priv const MIRROR_DEPTH: u32 = 46
+priv const NO_DEPTH: u32 = 47
+priv const CUBE_FBO: u32 = 48
+priv const STEAM_NOISE: u32 = 49
+priv const FILTER_FBO: u32 = 50
+
+// Sized GL formats. Texture flags: linear 1, mipmaps 2, repeat 4.
+priv const RG8: u32 = 0x822b
+priv const R11G11B10F: u32 = 0x8c3a
+priv const R8: u32 = 0x8229
+priv const SRGB: u32 = 0x8c43
+priv const RGBA: u32 = 0x8058
+priv const HDR: u32 = 0x881a
+priv const FLOAT4: u32 = 0x8814
+priv const UINT4: u32 = 0x8d76
+priv const Z16: u32 = 0x81a5
+priv const Z24: u32 = 0x81a6
+priv const FLOAT1: u32 = 0x822e
+priv const HALF2: u32 = 0x822f
+
+pub const STATIC: u32 = 1
+priv const STREET: u32 = 2
+priv const PLUME: u32 = 3
+priv const BEAD: u32 = 4
+priv const LION: u32 = 5
+priv const PLAQUE: u32 = 11
+priv const PROTOTYPE: u32 = 13
+
+pub fn CommandWriter.cmd(mut w: CommandWriter, mut out: [u32], op: u32, a: u32, b: u32 = 0, c: u32 = 0,
+                          d: u32 = 0, e: u32 = 0, f: u32 = 0, g: u32 = 0) {
+    w.push(mut out, [op, a, b, c, d, e, f, g])
+}
+
+priv fn CommandWriter.tex(mut w: CommandWriter, mut out: [u32], id: u32, format: u32, width: u32, height: u32,
+                          flags: u32 = 0, target: u32 = 0, layers: u32 = 1) {
+    w.cmd(mut out, CMD_CREATE_TEXTURE, id, target, format, width, height, layers, flags)
+}
+
+pub fn CommandWriter.bind(mut w: CommandWriter, mut out: [u32], unit: u32, id: u32, sampler: u32 = 0) {
+    w.cmd(mut out, CMD_BIND_TEXTURES, unit, id, sampler)
+}
+
+priv fn CommandWriter.upload(mut w: CommandWriter, mut out: [u32], id: u32, offset: u32, layer: u32 = 0) {
+    w.cmd(mut out, CMD_UPLOAD_TEXTURE, id, offset, layer)
+}
+
+pub fn CommandWriter.mips(mut w: CommandWriter, mut out: [u32], id: u32) {
+    w.cmd(mut out, CMD_GEN_MIPS, id)
+}
+
+pub fn programs(mut w: CommandWriter, mut out: [u32]) {
+    let names = std.bytes.Bytes.new()
+    for i in 0..raohe.shaders.SAMPLER_UNITS.len() {
+        assert raohe.shaders.SAMPLER_UNITS[i].1 == i.to_u32()
+        names.push_str(raohe.shaders.SAMPLER_UNITS[i].0)
+        names.push_byte(32)
+    }
+    let units = w.write_bytes(mut out, names)
+    for i in 0..raohe.shaders.PROGRAM_COUNT.to_u64() {
+        let s = raohe.shaders.program_source(i.to_u32())
+        let vs = w.write_bytes(mut out, std.bytes.of_str(s.vertex))
+        let fs = w.write_bytes(mut out, std.bytes.of_str(s.fragment))
+        w.cmd(mut out, CMD_CREATE_PROGRAM, i.to_u32(), vs, s.vertex.len().to_u32(), fs, s.fragment.len().to_u32(),
+              units, names.len().to_u32())
+    }
+}
+
+pub fn surface_arrays(mut w: CommandWriter, mut out: [u32], size: u32, small: bool) {
+    w.tex(mut out, ALBEDO, SRGB, size, size, 7, 1, raohe.art.LAYER_COUNT)
+    w.tex(mut out, NORMAL_RM, RGBA, size, size, 7, 1, raohe.art.LAYER_COUNT)
+    let side: u32 = if small { 768 } else { 1536 }
+    w.tex(mut out, PHOTO, SRGB, side, side, 3, 1, 5)
+    for i in 0..5 { w.cmd(mut out, CMD_REQUEST_IMAGE, PHOTO, i.to_u32()) }
+    w.mips(mut out, PHOTO)
+}
+
+pub fn upload_layer(mut w: CommandWriter, mut out: [u32], s: raohe.art.Synth, layer: u32) {
+    let a = w.write_bytes(mut out, s.albedo_height)
+    let b = w.write_bytes(mut out, s.normal_rough_metal)
+    w.upload(mut out, ALBEDO, a, layer)
+    w.upload(mut out, NORMAL_RM, b, layer)
+    if layer == raohe.art.LAYER_COUNT - 1 {
+        w.mips(mut out, ALBEDO)
+        w.mips(mut out, NORMAL_RM)
+    }
+}
+
+// Keep the asphalt synth's relief and fine grain. The two decoded images
+// provide the broader diffuse variation, GL normal XY and roughness.
+pub fn asphalt(mut s: raohe.art.Synth, bytes: [u8]) {
+    s.render(0)
+    let plane = s.size * s.size * 4
+    for i in 0..s.size * s.size {
+        let p = i * 4
+        for j in 0..3 {
+            let k = p + j
+            s.albedo_height[k] = ((bytes[k].to_u32() * 3 + s.albedo_height[k].to_u32()) / 4).to_u8()
+            let photo = bytes[plane + k].to_f32() * (if j == 2 { 0.59 } else { 1.0 })
+            s.normal_rough_metal[k] = (0.75 * photo + 0.25 * s.normal_rough_metal[k].to_f32()).to_u8()
+        }
+    }
+}
+
+pub fn materials(mut w: CommandWriter, mut out: [u32], mut scene: raohe.geometry.SceneBuilder, small: bool) {
+    let width: u32 = if small { 2048 } else { 4096 }
+    w.tex(mut out, SIGN, SRGB, width, width / 2, 3)
+    pack_signs(mut scene, width, mut w, mut out)
+    w.upload(mut out, SIGN, 0)
+    w.mips(mut out, SIGN)
+    let data: Vec<f32> = []
+    scene.materials.pack_f32(mut data)
+    let at = w.write_f32(mut out, data)
+    w.tex(mut out, MATERIAL, FLOAT4, 6, scene.materials.rows.len().to_u32())
+    w.upload(mut out, MATERIAL, at)
+}
+
+priv fn volume(mut w: CommandWriter, mut out: [u32], id: u32, grid: raohe.lighting.Grid, at: u32, format: u32) {
+    w.tex(mut out, id, format, grid.width.to_u32(), grid.height.to_u32(), if format == UINT4 { 0 } else { 1 },
+          2, grid.depth.to_u32())
+    w.upload(mut out, id, at)
+}
+
+pub fn lighting(mut w: CommandWriter, mut out: [u32], scene: raohe.geometry.SceneBuilder, small: bool) -> bool {
+    let grid = if small { raohe.lighting.Grid.mobile() } else { raohe.lighting.Grid.desktop() }
+    let gi = raohe.lighting.solve_irradiance(grid, scene.occluders, scene.roofs, scene.lamps)
+    let r = w.write_u16(mut out, gi.sh_r)
+    let g = w.write_u16(mut out, gi.sh_g)
+    let b = w.write_u16(mut out, gi.sh_b)
+    let sky = w.write_bytes(mut out, gi.sky)
+    let ids = w.write_u16(mut out, gi.light_ids)
+    volume(mut w, mut out, 7, grid, r, HDR)
+    volume(mut w, mut out, 8, grid, g, HDR)
+    volume(mut w, mut out, 9, grid, b, HDR)
+    volume(mut w, mut out, 10, grid, sky, RGBA)
+    volume(mut w, mut out, 11, grid, ids, UINT4)
+    for i in 0..grid.cells() {
+        if gi.sh_r[4 * i + 3] > 0 && gi.sh_g[4 * i + 3] > 0 && gi.sh_b[4 * i + 3] > 0 { return true }
+    }
+    false
+}
+
+priv fn light_table(mut w: CommandWriter, mut out: [u32], atlas: raohe.lighting.ShadowAtlas) {
+    let at = w.write_f32(mut out, atlas.shader_lights)
+    w.upload(mut out, LIGHTS, at)
+}
+
+pub fn light_maps(mut w: CommandWriter, mut out: [u32], scene: raohe.geometry.SceneBuilder,
+                   atlas: raohe.lighting.ShadowAtlas, small: bool) {
+    let roof = raohe.lighting.RoofMap.new(small, scene.roofs, scene.contacts)
+    w.tex(mut out, ROOF, RGBA, roof.width.to_u32(), roof.height.to_u32(), 1)
+    let at = w.write_bytes(mut out, roof.into_shader_rgba())
+    w.upload(mut out, ROOF, at)
+    w.tex(mut out, LIGHTS, FLOAT4, 4, atlas.light_slots.len().to_u32())
+    light_table(mut w, mut out, atlas)
+    let size = atlas.tile_size * 4
+    w.tex(mut out, SHADOW, Z16, size, size)
+    w.cmd(mut out, CMD_CREATE_FBO, SHADOW, 0, SHADOW)
+    for i in 0..12 { w.bind(mut out, i.to_u32(), i.to_u32() + 1) }
+    w.bind(mut out, 12, SHADOW, 1)
+    w.bind(mut out, 13, SHADOW, 2)
+}
+
+// VAO n owns three buffers at 3n..3n+2. Geometry upload offsets are in
+// bytes. The instance buffer has a 32-byte stride for the weather quads.
+pub fn buffer(mut w: CommandWriter, mut out: [u32], id: u32, bytes: u32, at: u32, dynamic: bool = false) {
+    w.cmd(mut out, CMD_CREATE_BUFFER, id, bytes, if dynamic { 1 } else { 0 })
+    if at != 0 { w.cmd(mut out, CMD_UPLOAD_BUFFER, id, at, bytes) }
+}
+
+priv fn mesh(mut w: CommandWriter, mut out: [u32], vao: u32, vertices: [u8], indices: [u32], stream: u32 = 0, stride: u32 = 0) {
+    let v = w.write_bytes(mut out, vertices)
+    let e = w.write_words(mut out, indices)
+    buffer(mut w, mut out, vao * 3, vertices.len().to_u32(), v)
+    buffer(mut w, mut out, vao * 3 + 1, indices.len().to_u32() * 4, e)
+    w.cmd(mut out, CMD_CREATE_VAO, vao, vao * 3, vao * 3 + 1, stream, stride)
+}
+
+pub fn guardians(mut w: CommandWriter, mut out: [u32], lions: raohe.world.GuardianMeshes) {
+    for i in 0..2 {
+        let stream = (PLAQUE + i.to_u32()) * 3 + 2
+        let at = w.write_bytes(mut out, lions.instances[i])
+        buffer(mut w, mut out, stream, 64, at)
+        for j in 0..3 {
+            let k = 3 * i + j
+            mesh(mut w, mut out, LION + k.to_u32(), lions.levels[k].vertices, lions.levels[k].indices, stream, 64)
+        }
+        mesh(mut w, mut out, PLAQUE + i.to_u32(), lions.plaques[i].vertices, lions.plaques[i].indices, stream, 64)
+    }
+}
+
+priv fn particles(mut w: CommandWriter, mut out: [u32], vao: u32, quad: raohe.geometry.MeshChunk, data: [f32]) {
+    let at = w.write_f32(mut out, data)
+    buffer(mut w, mut out, vao * 3 + 2, data.len().to_u32() * 4, at)
+    mesh(mut w, mut out, vao, quad.vertices, quad.indices, vao * 3 + 2, 32)
+}
+
+pub fn props(mut w: CommandWriter, mut out: [u32], s: raohe.geometry.SceneBuilder,
+              weather: raohe.sim.WeatherState, ids: raohe.geometry.PrototypeIds) {
+    let ground = raohe.geometry.SceneBuilder.new()
+    raohe.geometry.add_plane_grid(mut ground, raohe.core.v3(0.0, 0.0, -25.0), raohe.core.v2(92.0, 142.0), 8, 12, 0)
+    mesh(mut w, mut out, STREET, ground.chunks[0].vertices, ground.chunks[0].indices)
+    let q = ids.sphere_impostor_bulb.to_u64()
+    particles(mut w, mut out, PLUME, s.prototypes[q].mesh, weather.plumes)
+    particles(mut w, mut out, BEAD, s.prototypes[q].mesh, weather.drips)
+    for i in 0..s.prototypes.len() {
+        let vao = PROTOTYPE + i.to_u32() * 2
+        let v = s.prototypes[i].instances.len().to_u32()
+        let m = s.prototypes[i].mirrored_instances.len().to_u32()
+        if v + m == 0 { continue }
+        // Each pass streams its own visible rows before drawing.
+        buffer(mut w, mut out, vao * 3 + 2, v + m, 0, true)
+        mesh(mut w, mut out, vao, s.prototypes[i].mesh.vertices, s.prototypes[i].mesh.indices, vao * 3 + 2, 64)
+        if m > 0 { w.cmd(mut out, CMD_CREATE_VAO, vao + 1, vao * 3, vao * 3 + 1, vao * 3 + 2, 64, v) }
+    }
+}
+
+priv fn target(mut w: CommandWriter, mut out: [u32], id: u32, format: u32, x: u32, y: u32, flags: u32 = 1, depth: u32 = 0) {
+    w.tex(mut out, id, format, x, y, flags)
+    w.cmd(mut out, CMD_CREATE_FBO, id, id, depth)
+}
+
+priv fn resize(mut w: CommandWriter, mut out: [u32], x: u32, y: u32, mx: u32, my: u32, small: bool) {
+    let hx = (x + 1) / 2
+    let hy = (y + 1) / 2
+    w.tex(mut out, MIRROR_DEPTH, Z16, mx, my)
+    target(mut w, mut out, MIRROR, HDR, mx, my, 3, MIRROR_DEPTH)
+    w.tex(mut out, DEPTH, Z24, x, y)
+    target(mut w, mut out, NORMAL, RG8, x, y, 0, DEPTH)
+    target(mut w, mut out, HALF_Z, FLOAT1, hx, hy, 0)
+    target(mut w, mut out, AO_RAW, RGBA, hx, hy, 0)
+    target(mut w, mut out, AO, RGBA, hx, hy)
+    target(mut w, mut out, SCENE, HDR, x, y, 1, DEPTH)
+    w.cmd(mut out, CMD_CREATE_FBO, NO_DEPTH, SCENE)
+    target(mut w, mut out, OPAQUE, HDR, x, y, 3)
+    target(mut w, mut out, AIR, HDR, (x + 3) / 4, (y + 3) / 4)
+    for i in 0..2 { target(mut w, mut out, HISTORY + i.to_u32(), HDR, x, y) }
+    // The bloom chain only ever samples nonnegative RGB.
+    let bloom = if small { R11G11B10F } else { HDR }
+    for i in 0..6 {
+        let n = i.to_u32()
+        let a = std.num.max(x >> (n + 1), 1)
+        let b = std.num.max(y >> (n + 1), 1)
+        target(mut w, mut out, DOWN + n, bloom, a, b)
+        if n < 5 { target(mut w, mut out, UP + n, bloom, a, b) }
+    }
+    w.bind(mut out, 17, DEPTH)
+    w.bind(mut out, 18, NORMAL)
+    w.bind(mut out, 19, HALF_Z)
+    w.bind(mut out, 20, AO_RAW)
+    w.bind(mut out, 24, UP)
+    w.bind(mut out, 25, DOWN + 1)
+    w.bind(mut out, 26, AIR)
+}
+
+pub fn fixed_targets(mut w: CommandWriter, mut out: [u32], small: bool) {
+    target(mut w, mut out, METER, HDR, 64, 64, 3)
+    target(mut w, mut out, EXPOSURE, HALF2, 1, 1)
+    target(mut w, mut out, EXPOSURE + 1, HALF2, 1, 1)
+    w.bind(mut out, 29, METER)
+    let size = raohe.lighting.PROBE_SIZE
+    w.tex(mut out, CUBE_DEPTH, Z16, size, size)
+    w.tex(mut out, CAPTURE, HDR, size, size, 3, 3)
+    w.tex(mut out, ENV, HDR, size, size, 3, 3)
+    if !small {
+        for i in 0..3 { w.tex(mut out, PROBE + i.to_u32(), HDR, size, size, 3, 3) }
+    }
+    w.bind(mut out, 14, ENV)
+    w.bind(mut out, 30, CAPTURE)
+    // One repeating 256 KiB noise lattice for all steam octaves.
+    let rng = raohe.core.Rng.new(0x7cb3)
+    let noise = Vec.zeroed_u8(64 * 64 * 64)
+    for value in mut noise { value = rng.pick_u64(256).to_u8() }
+    w.tex(mut out, STEAM_NOISE, R8, 64, 64, 5, 2, 64)
+    let at = w.write_bytes(mut out, noise)
+    w.upload(mut out, STEAM_NOISE, at)
+    w.bind(mut out, 31, STEAM_NOISE)
+}

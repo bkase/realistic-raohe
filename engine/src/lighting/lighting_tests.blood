@@ -1,0 +1,356 @@
+namespace raohe.lighting
+
+test "roof texels match CPU shelter for sloping octagons and overlapping rectangular roofs" {
+    let r = raohe.geometry.Roof { x: 0.0, z: -10.0, w: 8.0, d: 6.0, y: 2.22, parasol: true }
+    let high = raohe.geometry.Roof { x: -1.5, z: -10.0, w: 5.0, d: 6.0, y: 5.0 }
+    let roofs = [high, r]
+    let map = RoofMap.sized(96, 192, roofs, [])
+    for j in 0..192 {
+        for i in 0..96 {
+            let k = 4 * (j * 96 + i)
+            let x = (i.to_f32() + 0.5) * 0.5 - 24.0
+            let z = (j.to_f32() + 0.5) * 0.5 - 76.0
+            let (covered, parasol, y) = query_shelter(roofs, x, 0.0, z)
+            assert (map.rgba[k] != 255) == covered
+            assert (map.rgba[k + 3] == 255) == parasol
+            assert (map.rgba[k + 3] != 0) == covered
+            if covered {
+                assert map.rgba[k] == (y * 12.75).round().to_u8()
+                // Rain is blown in under the rim, but not to the middle.
+                if x > -2.5 && x < 0.0 && z > -11.5 && z < -8.5 { assert map.rgba[k + 2] <= 36 }
+            }
+        }
+    }
+    let (inside, under, height) = query_shelter(roofs, 0.0, 1.6, -10.0)
+    assert inside && under && (height - 2.6666667).abs() < 0.0001
+    let (between, p, h) = query_shelter(roofs, 0.0, 3.0, -10.0)
+    assert between && !p && h == 5.0
+    let (outside, _, _) = query_shelter(roofs, 3.5, 0.0, -7.5)
+    assert !outside
+    let (above, _, _) = query_shelter(roofs, 0.0, 5.0, -10.0)
+    assert !above
+    let packed = map.into_shader_rgba()
+    assert packed[0] == 0 && packed[3] == 0 && packed[4 * (132 * 96 + 48) + 3] == 255
+}
+
+test "contact shadows accumulate smoothly and shelter dries the gutter" {
+    let c = raohe.geometry.ContactShadow { x: 0.25, z: -9.75, w: 3.0, d: 2.0, alpha: 0.5 }
+    let map = RoofMap.sized(96, 192, [], [c, c])
+    let k: u64 = 4 * (132 * 96 + 48) + 1
+    assert map.rgba[k] >= 191 && map.rgba[k] <= 192
+    assert map.rgba[k] > map.rgba[k + 4] && map.rgba[k + 4] > map.rgba[k + 8]
+    assert map.rgba[k + 20] == 0 && map.rgba[k - 1] == 255
+    assert puddle(-3.06, -18.0, 1.0) == 255
+    assert puddle(-3.06, -18.0, 0.0) < 40
+    let half = puddle(-3.06, -18.0, 0.5)
+    assert half > 140 && half < 150
+}
+
+priv fn test_grid() -> Grid {
+    Grid { width: 9, height: 7, depth: 5, origin: raohe.core.Vec3 {}, extent: raohe.core.v3(9.0, 7.0, 5.0) }
+}
+
+test "world bounds and bent sky above, beneath and beside an awning" {
+    let desktop = Grid.desktop()
+    let mobile = Grid.mobile()
+    assert desktop.cells() == 1009184 && mobile.cells() == 422730
+    assert desktop.origin.z == -75.2 && mobile.extent.x == 37.6
+    assert (desktop.spacing().y - 0.4).abs() < 0.00001
+    let g = test_grid()
+    let roof = raohe.geometry.Roof { x: 2.5, z: 2.5, y: 4.3, w: 5.0, d: 5.0 }
+    let f = voxelize(g, [], [roof])
+    assert f.opacity[g.index(4, 4, 2)] == 240 && f.opacity[g.index(5, 4, 2)] == 0
+    let above = 4 * g.index(2, 5, 2)
+    let below = 4 * g.index(2, 3, 2)
+    let edge = 4 * g.index(4, 3, 2)
+    assert f.sky[above + 3] == 255 && f.sky[above + 1] == 255
+    assert f.sky[below + 3] < 20 && f.sky[below] == 128
+    assert f.sky[edge] > 170 && f.sky[edge + 3] > f.sky[below + 3]
+}
+
+
+priv fn lamp_at(x: f32, y: f32, z: f32, power: f32) -> raohe.geometry.Lamp {
+    raohe.geometry.Lamp { x, y, z, power, color: 0xffffff, radius: 9.0 }
+}
+
+test "late winners displace old lights into the directional residual exactly once" {
+    let g = test_grid()
+    let lamps = [lamp_at(6.5, 3.5, 2.5, 1.0), lamp_at(6.5, 3.5, 2.5, 4.0),
+                 lamp_at(6.5, 3.5, 2.5, 3.0), lamp_at(6.5, 3.5, 2.5, 2.0),
+                 lamp_at(6.5, 3.5, 2.5, 6.0)]
+    let gi = solve_irradiance(g, [], [], lamps)
+    let k = 4 * g.index(4, 3, 2)
+    assert gi.light_ids[k] == 5 && gi.light_ids[k + 1] == 2
+    assert gi.light_ids[k + 2] == 3 && gi.light_ids[k + 3] == 4
+    let falloff: f32 = 1.0 - 4.0 / 81.0
+    let mean = falloff * falloff / 4.26 * 5.0 * 0.25 * std.f32.INV_PI
+    assert gi.sh_r[k + 3] == raohe.core.f32_to_f16(mean)
+    assert gi.sh_r[k] == raohe.core.f32_to_f16(2.0 * mean)
+    assert gi.sh_r[k + 1] == 0 && gi.sh_b[k + 2] == 0
+    assert gi.light_table.len() == 48 && gi.light_table[4] == 6.5 && gi.light_table[47] == 6.0
+    assert gi.light_table[0] == 0.0 && gi.light_table[27] == 0.0
+    let exact = solve_irradiance(g, [], [], lamps[0..4])
+    assert exact.sh_r[k + 3] == 0 && exact.sh_g[k + 3] == 0 && exact.sh_b[k + 3] == 0
+    assert gi_energy(lamps[4], raohe.core.v3(1.0, 0.3, 0.0)).x == 24.0
+}
+
+test "opaque walls block direct rays, bounce on the lit side and dilate from open cells only" {
+    let g = test_grid()
+    let wall = raohe.core.Aabb { min: raohe.core.v3(4.0, 0.0, 0.0), max: raohe.core.v3(5.0, 7.0, 5.0) }
+    let lamps = [lamp_at(2.5, 3.5, 2.5, 2.0)]
+    let gi = solve_irradiance(g, [wall], [], lamps)
+    let front = 4 * g.index(3, 3, 2)
+    let surface = 4 * g.index(4, 3, 2)
+    let back = 4 * g.index(5, 3, 2)
+    assert gi.light_ids[front] == 1 && gi.light_ids[back] == 0
+    assert gi.sh_r[front + 3] > 0 && gi.sh_r[front] > 0 && gi.sh_r[front] < 0x8000
+    assert gi.sh_r[back + 3] == 0
+    assert gi.sh_r[surface + 3] > 0 && gi.sh_r[surface + 3] < gi.sh_r[front + 3]
+    let thick = raohe.core.Aabb { min: wall.min, max: raohe.core.v3(7.0, 7.0, 5.0) }
+    let deep = solve_irradiance(g, [thick], [], lamps)
+    assert deep.sh_r[surface + 3] > 0 && deep.sh_r[back + 3] == 0
+    let open = solve_irradiance(g, [], [], lamps)
+    assert open.light_ids[back] == 1 && open.sh_r[front + 3] == 0
+}
+
+test "two reflections transport light around a corner, with correct L1 signs" {
+    let g = test_grid()
+    let n = g.cells()
+    let a = raohe.core.Aabb { min: raohe.core.v3(1.0, 2.0, 1.0), max: raohe.core.v3(2.0, 3.0, 2.0) }
+    let b = raohe.core.Aabb { min: raohe.core.v3(6.0, 2.0, 1.0), max: raohe.core.v3(7.0, 3.0, 2.0) }
+    let f = voxelize(g, [a, b], [])
+    let sh = Vec.filled<f32>(n * 4, 0.0)
+    let flux = Vec.filled<f32>(2 * n, 0.0)
+    let trans = Vec.filled<f32>(n, 0.8)
+    trans[g.index(1, 2, 1)] = 0.0
+    trans[g.index(6, 2, 1)] = 0.0
+    let target = g.index(6, 5, 1)
+    sh[g.index(1, 2, 1)] = 3.0
+    bounce(f, mut sh, mut flux, trans, true)
+    assert sh[target] == 0.0 && sh[g.index(6, 2, 1)] > 0.0
+    assert sh[n + g.index(3, 2, 1)] < 0.0 && sh[n + g.index(0, 2, 1)] > 0.0
+    bounce(f, mut sh, mut flux, trans, true)
+    assert sh[target] > 0.0 && sh[2 * n + target] < 0.0
+}
+
+test "SIMD transport matches scalar in all six directions including ragged scanline tails" {
+    let g = test_grid()
+    let boxes = [raohe.core.Aabb { min: raohe.core.v3(0.0, 0.0, 0.0), max: raohe.core.v3(9.0, 1.0, 5.0) },
+                 raohe.core.Aabb { min: raohe.core.v3(4.0, 1.0, 2.0), max: raohe.core.v3(5.0, 4.0, 4.0) }]
+    let roofs = [raohe.geometry.Roof { x: 3.0, z: 3.0, y: 5.3, w: 5.0, d: 3.0 }]
+    let lamps = Vec.with_capacity<raohe.geometry.Lamp>(11)
+    for j in 0..11 {
+        lamps.push(raohe.geometry.Lamp {
+            x: 0.42 + 0.78 * j.to_f32(), y: 3.4, z: (j % 5).to_f32() + 0.4,
+            color: 0x803325 + 103287 * j.to_u32(), power: 0.2 + j.to_f32() * 0.13,
+            radius: 6.4, fixture: j % 3 == 0
+        })
+    }
+    let sim = solve_irradiance(g, boxes, roofs, lamps)
+    let reference = solve_field(move voxelize(g, boxes, roofs), lamps, false)
+    assert sim.sh_r.len() == 4 * g.cells() && sim.sky.len() == 4 * g.cells()
+    for i in 0..4 * g.cells() {
+        assert sim.sh_r[i] == reference.sh_r[i]
+        assert sim.sh_g[i] == reference.sh_g[i]
+        assert sim.sh_b[i] == reference.sh_b[i]
+        assert sim.light_ids[i] == reference.light_ids[i]
+    }
+    let tiny = Grid { width: 1, height: 1, depth: 1 }
+    let dark = solve_irradiance(tiny, [], [], [])
+    assert dark.sh_r.len() == 4 && dark.sh_r[3] == 0 && dark.light_table.len() == 8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tick_atlas(mut atlas: ShadowAtlas, eye: raohe.core.Vec3, quality: u32) -> u32 {
+    atlas.update(eye, quality)
+}
+
+test "shadow atlas admits and evicts at strict distances and refreshes each quality tier without allocations" {
+    let lamps = [raohe.geometry.Lamp { x: 0.0, y: 3.0, z: 0.0, power: 2.0, color: 0xffffff, fixture: true }]
+    let fixtures = [raohe.geometry.Fixture { lamp_index: 0 }]
+    let cadence: [u32; 4] = [12, 18, 26, 36]
+    for q in 0..4 {
+        let a = ShadowAtlas.new(true, lamps, fixtures)
+        assert a.tile_size == 256 && a.metadata.len() == 512
+        let tier = q.to_u32()
+        assert tick_atlas(mut a, raohe.core.v3(6.0, 1.0, 0.0), tier) == 0
+        assert tick_atlas(mut a, raohe.core.v3(5.9, 10.0, 0.0), tier) == 1
+        assert a.render[0] == 0 && a.slots[0].lamp_id == 1 && a.light_slots[1] == 1 && a.table_dirty
+        assert a.shader_lights[23] == 1.0 && a.metadata[23] == 1.0
+        assert a.metadata[24] == 0.105 && a.metadata[25] == 7.45 && a.metadata[27] == 1.0 / 1024.0
+        let down = raohe.core.mul_point(a.slots[0].view_proj, raohe.core.Vec3 {})
+        assert down.x.abs() < 0.00001 && down.y.abs() < 0.00001 && down.z.abs() < 1.0
+        let left = raohe.core.mul_point(a.slots[0].view_proj, raohe.core.v3(-1.0, 0.0, -1.0))
+        assert left.x < 0.0 && left.y > 0.0
+        for j in 1..cadence[q].to_u64() {
+            assert tick_atlas(mut a, raohe.core.Vec3 {}, tier) == 0
+        }
+        assert tick_atlas(mut a, raohe.core.Vec3 {}, tier) == 1 && !a.table_dirty
+        assert tick_atlas(mut a, raohe.core.v3(5.0, 0.0, 4.0), tier) == 0 && a.light_slots[1] == 1
+        assert tick_atlas(mut a, raohe.core.v3(5.1, 0.0, 4.0), tier) == 0 && a.light_slots[1] == 0
+        assert a.table_dirty && a.metadata[23] == 0.0 && a.shader_lights[23] == 0.0
+    }
+}
+
+test "122 fixtures compete for 16 unique tiles with immediate draws and bounded replacement" {
+    let lamps = Vec.with_capacity<raohe.geometry.Lamp>(122)
+    let fixtures = Vec.with_capacity<raohe.geometry.Fixture>(122)
+    for j in 0..122 {
+        lamps.push(raohe.geometry.Lamp { x: 0.048 * j.to_f32(), y: 3.3, z: 0.0,
+                   power: 1.0, color: 0xffb170, fixture: true })
+        fixtures.push(raohe.geometry.Fixture { lamp_index: j.to_u32() })
+    }
+    let a = ShadowAtlas.new(false, lamps, fixtures)
+    assert a.tile_size == 512 && a.light_slots.len() == 123
+    for frame in 0..8 {
+        assert tick_atlas(mut a, raohe.core.Vec3 {}, 0) == 2
+        assert a.render[0] != a.render[1]
+        for j in 0..2 {
+            let slot = a.render[j].to_u64()
+            assert a.slots[slot].lamp_id.to_u64() == 2 * frame + j + 1
+        }
+    }
+    assert tick_atlas(mut a, raohe.core.Vec3 {}, 0) == 0
+    let before = std.perf.heap_allocs()
+    for frame in 0..60 {
+        let eye = raohe.core.v3(5.8, 1.7, 0.0)
+        let count = tick_atlas(mut a, eye, 0)
+        assert count <= 2
+        for i in 0..16 {
+            let id = a.slots[i].lamp_id.to_u64()
+            assert id != 0 && a.light_slots[id].to_u64() == i + 1
+            assert a.shader_lights[id * 16 + 7] == (i + 1).to_f32()
+            assert a.metadata[i * 32 + 16] == (i % 4).to_f32() * 0.25
+            assert a.metadata[i * 32 + 17] == (i / 4).to_f32() * 0.25
+            for j in i + 1..16 { assert a.slots[j].lamp_id != a.slots[i].lamp_id }
+        }
+    }
+    assert std.perf.heap_allocs() == before
+    assert a.light_slots[1] == 0 && a.light_slots[122] != 0
+}
+
+test "cube captures visit all six faces with fixed centres, rotate handles and smoothly fade" {
+    let p = CubeProbe.new()
+    let eye = raohe.core.v3(0.0, 1.58, -10.0)
+    let axes = [raohe.core.v3(1.0, 0.0, 0.0), raohe.core.v3(-1.0, 0.0, 0.0),
+                raohe.core.v3(0.0, 1.0, 0.0), raohe.core.v3(0.0, -1.0, 0.0),
+                raohe.core.v3(0.0, 0.0, 1.0), raohe.core.v3(0.0, 0.0, -1.0)]
+    assert !p.ready && PROBE_SIZE == 192
+    for face in 0..6 {
+        let job = p.step(eye, 0.016, 0, false)
+        assert job.is_some()
+        if job is .Some(f) {
+            assert f.cube == 2 && f.face.to_u64() == face && f.complete == (face == 5)
+            assert p.ready == f.complete
+            let target = raohe.core.mul_point(f.view_proj, f.eye.add(axes[face]))
+            assert target.x.abs() < 0.00001 && target.y.abs() < 0.00001 && target.z.abs() < 1.0
+        }
+    }
+    assert p.curr == 2 && p.prev == 1 && p.writing == 0 && p.shop_fade == 1.0
+    assert p.bounds.min.y == 0.0 && (p.bounds.max.x - 2.45).abs() < 0.00001
+    assert p.step(eye, 0.1, 0, false).is_none()
+    let next = raohe.core.v3(1.0, 0.65, -10.0)
+    assert p.step(next, 0.1, 2, false).is_none()
+    assert p.step(next, 0.1, 0, true).is_none()
+    for i in 0..6 {
+        let moved = raohe.core.v3(1.0 + i.to_f32() * 0.1, 0.65, -10.0)
+        let job = p.step(moved, 0.017, 0, false)
+        assert job.is_some()
+        if job is .Some(f) {
+            assert f.eye.x == 1.0 && f.eye.y == 0.87 && f.face.to_u64() == i && f.cube == 0
+        }
+        if i == 2 { assert p.step(moved, 0.1, 0, true).is_none() }
+    }
+    assert p.prev == 2 && p.curr == 0 && p.writing == 1 && p.shop_fade == 0.0
+    assert p.last_center.x == 0.0 && p.center.x == 1.0
+    // Blending in steps must land on the same mix as blending once.
+    let old: f32 = 1.0
+    assert p.advance() == 0.0
+    assert p.step(next, 0.25 / FADE_RATE, 0, true).is_none()
+    assert (p.shop_fade - 0.15625).abs() < 0.0001
+    old *= 1.0 - p.advance()
+    assert p.step(next, 0.35 / FADE_RATE, 0, true).is_none()
+    old *= 1.0 - p.advance()
+    assert (1.0 - old - p.shop_fade).abs() < 0.0001 && p.advance() == 0.0
+    assert p.step(next, 0.5 / FADE_RATE, 0, false).is_none() && p.shop_fade == 1.0
+    assert p.advance() == 1.0 && p.advance() == 0.0
+    assert p.step(eye, 0.016, 0, false).is_some()
+    let jump = raohe.core.v3(9.0, 1.6, 10.0)
+    for i in 0..6 {
+        let job = p.step(jump, 0.016, 0, true)
+        assert job.is_some()
+        if job is .Some(f) { assert f.face.to_u64() == i && f.eye.z == 10.0 }
+    }
+    assert p.curr == 1 && p.center.z == 10.0 && p.shop_fade == 1.0
+    assert (p.bounds.max.x - 15.3).abs() < 0.00001
+}
+
+test "mirror reflects eye, pitch, roll and jitter, keeps saved projection until scheduled refresh" {
+    let mirror = PlanarMirror.new()
+    let eye = raohe.core.v3(1.0, 1.7, -5.0)
+    let view = raohe.core.look_at(eye, raohe.core.v3(1.0, 1.7, -6.0), raohe.core.v3(0.0, 1.0, 0.0))
+    let proj = raohe.core.perspective(std.f32.HALF_PI, 1.6, 0.07, 96.0)
+    proj.m[8] = 0.002
+    proj.m[9] = -0.003
+    assert mirror.update(view, proj, 320, 200, 3, false)
+    assert mirror.eye.x == eye.x && mirror.eye.y == -eye.y && mirror.eye.z == eye.z
+    assert mirror.proj.m[9] == 0.003 && mirror.proj.m[8] == 0.002
+    assert mirror.scissor[1] == 60 && mirror.scissor[2] == 320 && mirror.scissor[3] == 140
+    let world = raohe.core.v3(2.0, 3.0, -12.0)
+    let flipped = raohe.core.v3(2.0, -3.0, -12.0)
+    let original = raohe.core.mul_point(raohe.core.mul(proj, view), flipped)
+    let reflected = raohe.core.mul_point(mirror.view_proj, world)
+    assert (original.x - reflected.x).abs() < 0.00001 && (original.y + reflected.y).abs() < 0.00001
+    proj.m[9] = 0.001
+    assert !mirror.update(view, proj, 320, 200, 3, false)
+    assert mirror.proj.m[9] == 0.003
+    assert mirror.update(view, proj, 320, 200, 3, false) && mirror.proj.m[9] == -0.001
+    assert mirror.update(view, proj, 320, 200, 3, true)
+    proj.m[5] = 1.4
+    assert mirror.update(view, proj, 320, 200, 3, false)
+    let turned = raohe.core.mul(raohe.core.from_euler_yxz(0.18, 0.23, -0.05), view)
+    assert mirror.update(turned, proj, 320, 200, 3, false)
+    assert mirror.scissor[1] < 60
+    let check = raohe.core.mul_point(raohe.core.mul(proj, turned), flipped)
+    let actual = raohe.core.mul_point(mirror.view_proj, world)
+    assert (check.x - actual.x).abs() < 0.00001 && (check.y + actual.y).abs() < 0.00001
+    assert mirror.update(turned, proj, 320, 200, 0, false)
+    let upward = raohe.core.mul(raohe.core.rotate_x(-1.2), view)
+    assert !mirror.update(upward, proj, 320, 200, 0, false)
+}
+
+test "dilation cannot reintroduce a lamp shaded exactly on the receiving surface" {
+    // The filtered direct light below a canopy is a residual there. At the
+    // canopy itself it is an exact light, so only the bounce may be pulled in.
+    let g = test_grid()
+    let roofs = [raohe.geometry.Roof { x: 4.5, z: 2.5, w: 9.0, d: 5.0, y: 3.2 }]
+    let f = voxelize(g, [], roofs)
+    for i in 0..g.cells() { f.albedo[i] = 0.0 }
+    let gi = solve_field(move f, [lamp_at(4.5, 5.5, 2.5, 1.0)], true)
+    let surface = 4 * g.index(4, 3, 2)
+    let below = 4 * g.index(4, 2, 2)
+    assert gi.light_ids[below] == 0 && gi.sh_r[below + 3] > 0
+    assert gi.light_ids[surface] == 1 && gi.sh_r[surface + 3] == 0
+}
+
+test "mirror reuses stationary views, clips below the pavement and refreshes on movement" {
+    let mirror = PlanarMirror.new()
+    let proj = raohe.core.perspective(std.f32.HALF_PI, 1.6, 0.07, 96.0)
+    let view = raohe.core.translate(raohe.core.v3(0.0, -1.6, 0.0))
+    assert mirror.update(view, proj, 640, 400, 0, false)
+    let low = raohe.core.mul_point(mirror.view_proj, raohe.core.v3(0.0, -0.01, -6.0))
+    let street = raohe.core.mul_point(mirror.view_proj, raohe.core.v3(0.0, 0.0, -6.0))
+    assert low.z < -1.0 && street.z > -1.0 && street.z < 1.0
+    for i in 0..11 {
+        proj.m[8] = i.to_f32() * 0.0001
+        assert !mirror.update(view, proj, 640, 400, 0, false)
+    }
+    assert mirror.update(view, proj, 640, 400, 0, false)
+    view.m[12] = 0.02
+    assert !mirror.update(view, proj, 640, 400, 0, false)
+    assert !mirror.update(view, proj, 640, 400, 0, false)
+    assert mirror.update(view, proj, 640, 400, 0, false)
+    view.m[12] = 0.10
+    assert mirror.update(view, proj, 640, 400, 0, false)
+    assert mirror.update(view, proj, 640, 400, 0, true)
+}

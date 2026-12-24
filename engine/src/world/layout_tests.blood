@@ -1,0 +1,45 @@
+namespace raohe.world
+
+test "all stalls match the original JavaScript coordinates, dimensions, menus and facing" {
+    let stalls = layout()
+    assert stalls.len() == 46
+    let types: Set<u32> = []
+    let checksum: u32 = 2166136261
+    for i in 0..stalls.len() {
+        let s = stalls[i]
+        assert s.index == i && s.menu < 13
+        assert s.center == (i >= 30 && i < 43)
+        assert s.rot == -s.side.to_f32() * raohe.core.PI / 2.0
+        let _ = types.insert(s.menu)
+        // Golden fixture from Float32Array(layout().flatMap(...)) in Node.
+        let fields: [f32; 9] = [s.x, s.z, s.w, s.d, s.rot, s.side.to_f32(), s.menu.to_f32(),
+                               if s.center { 1.0 } else { 0.0 }, s.index.to_f32()]
+        for value in fields { checksum = (checksum ^ value.to_bits()).wrapping_mul(16777619) }
+    }
+    assert types.len() == 13
+    assert stalls[0].x == -4.593017126692733 && stalls[0].z == -2.405 && stalls[0].w == 3.37
+    assert stalls[15].x == 4.048792035984109 && stalls[15].z == -33.125
+    assert stalls[29].z == -64.325 && stalls[29].menu == 6
+    assert stalls[30].x == 0.0 && stalls[30].z == -5.9 && stalls[30].menu == 0
+    assert stalls[45].x == -6.35 && stalls[45].z == 6.6 && stalls[45].menu == 10
+    assert checksum == 1241175808
+    let tables = dining()
+    assert tables[1].z == -43.97 && tables[1].roof is .Some(0x16485b) && tables[2].roof.is_none()
+}
+
+test "camera shortcuts and lions URL view" {
+    let v = views()
+    let names: [str; 11] = ["gate", "lane", "buns", "water", "signs", "shelter", "temple", "alley", "noodles", "table", "lions"]
+    // Float32Array of the six camera values for each entry from walk.js.
+    let checksum: u32 = 2166136261
+    for i in 0..11 {
+        assert v[i].name == names[i]
+        let values = [v[i].x, v[i].y, v[i].z, v[i].yaw, v[i].pitch, v[i].fov]
+        for value in values { checksum = (checksum ^ value.to_bits()).wrapping_mul(16777619) }
+    }
+    assert checksum == 3641327383
+    assert v[0].x == -0.39 && v[0].pitch == 0.176 && v[0].fov == 68.0
+    assert v[3].y == 0.29 && v[3].z == 6.83
+    assert v[9].x == -3.83 && v[9].z == -21.68 && v[9].fov == 51.0
+    assert v[10].x == 17.045 && v[10].yaw == -0.41 && v[10].pitch == -0.077
+}

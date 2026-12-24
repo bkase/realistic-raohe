@@ -1,0 +1,191 @@
+namespace raohe.lighting
+
+/// Texel (i,j) centres are (-24 + (i+.5)*48/width, -76 + (j+.5)*96/height).
+/// R is height / 20 m, with 255 reserved for open sky. G is contact darkness,
+/// B is how deep water stands, from 0 on a crown to 1 in a basin, and A
+/// distinguishes overhangs (128) from parasols (255).
+pub struct RoofMap {
+    pub width: u64
+    pub height: u64
+    pub rgba: Vec<u8>
+}
+
+// The rain mask, listener and GI all use the same eight edges and sloped
+// canvas. The original radial gradient starts at 34 / 255 of 20 metres.
+priv fn canopy_height(r: raohe.geometry.Roof, x: f32, z: f32) -> f32 {
+    let dx = (x - r.x).abs() * 2.0
+    let dz = (z - r.z).abs() * 2.0
+    if dx >= r.w || dz >= r.d || r.y <= 0.0 { return 0.0 }
+    if !r.parasol { return r.y }
+    let u = dx / r.w
+    let v = dz / r.d
+    if u.max(v) + 0.41421356 * u.min(v) >= 1.0 { return 0.0 }
+    raohe.core.lerp(r.y.max(2.6666667), r.y, (u * u + v * v).sqrt())
+}
+
+priv fn lower_cover(h: f32, parasol: bool, best: f32) -> bool {
+    h > 0.0 && (best == 0.0 || h < best || (h == best && parasol))
+}
+
+/// Return the nearest roof strictly above the query, in metres (0 if open).
+/// At ground level the same height and tie break are used to bake R and A.
+pub fn query_shelter(roofs: [raohe.geometry.Roof], x: f32, y: f32, z: f32) -> (bool, bool, f32) {
+    let best: f32 = 0.0
+    let under_parasol = false
+    for r in roofs {
+        let h = canopy_height(r, x, z)
+        if h > y && lower_cover(h, r.parasol, best) {
+            best = h
+            under_parasol = r.parasol
+        }
+    }
+    (best > 0.0, under_parasol, best)
+}
+
+// Clip a half-open raster interval before converting to unsigned indices.
+priv fn interval(lo: f32, hi: f32, n: u64) -> (u64, u64) {
+    (lo.floor().clamp(0.0, n.to_f32()).to_u64(), hi.ceil().clamp(0.0, n.to_f32()).to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn pavement_hash(x: i32, z: i32) -> f32 {
+    let h = x.to_u32() * 0x9e3779b9 + z.to_u32() * 0x85ebca6b + 0x165667b1
+    h = (h ^ (h >> 16)) * 0x7feb352d
+    h = (h ^ (h >> 15)) * 0x846ca68b
+    (h >> 8).to_f32() * 5.9604645e-8
+}
+
+@inline
+priv fn pavement_noise(x: f32, z: f32) -> f32 {
+    let i = x.floor().to_i32()
+    let j = z.floor().to_i32()
+    let u = x - x.floor()
+    let v = z - z.floor()
+    u = u * u * (3.0 - 2.0 * u)
+    v = v * v * (3.0 - 2.0 * v)
+    let a = pavement_hash(i, j)
+    let b = pavement_hash(i, j + 1)
+    let near = a + (pavement_hash(i + 1, j) - a) * u
+    let far = b + (pavement_hash(i + 1, j + 1) - b) * u
+    near + (far - near) * v
+}
+
+// Depth of the basins, not their outline. The pavement shader cuts the shore
+// against its own aggregate, so the ramp must be wide enough to leave it room.
+// `exposure` is how much rain reaches the spot, 0 under a roof and 1 outside.
+priv fn puddle(x: f32, z: f32, exposure: f32) -> u8 {
+    let level = pavement_noise(x * 0.71, z * 0.71)
+        + 0.36 * pavement_noise(x * 1.62, z * 1.62)
+        + 0.12 * pavement_noise(x * 5.7, z * 5.7)
+    let basin = raohe.core.smoothstep(0.42, 1.08, level)
+    let gutter = (1.0 - raohe.core.smoothstep(0.035, 0.18, (x.abs() - 3.06).abs()))
+        * (1.0 - raohe.core.smoothstep(-1.0, 0.25, z))
+    raohe.core.pack_u8_norm(gutter.max(basin) * raohe.core.lerp(0.14, 1.0, exposure))
+}
+
+// Running mean over 2 * reach + 1 texels in place, with the ends held.
+// `line` receives a copy of the row or column being filtered.
+priv fn soften(mut field: [f32], mut line: [f32], first: u64, step: u64, count: u64, reach: u64) {
+    for i in 0..count { line[i] = field[first + i * step] }
+    let sum = line[0] * reach.to_f32()
+    for i in 0..=reach { sum += line[std.num.min(i, count - 1)] }
+    let share = 1.0 / (2 * reach + 1).to_f32()
+    for i in 0..count {
+        field[first + i * step] = sum * share
+        sum += line[std.num.min(i + reach + 1, count - 1)] - line[if i > reach { i - reach } else { 0 }]
+    }
+}
+
+// Rain does not stop at the edge of a roof. Gusts, splashes and wet shoes
+// carry it about half a metre in, which two box filters approximate well.
+priv fn soften_exposure(mut open: [f32], width: u64, height: u64) {
+    let line = Vec.filled<f32>(std.num.max(width, height), 0.0)
+    let across = (0.31 * width.to_f32() / 48.0).round().to_u64()
+    let along = (0.31 * height.to_f32() / 96.0).round().to_u64()
+    for _ in 0..2 {
+        if across > 0 { for j in 0..height { soften(mut open, mut line, j * width, 1, width, across) } }
+        if along > 0 { for i in 0..width { soften(mut open, mut line, i, width, height, along) } }
+    }
+}
+
+priv fn add_contact(mut map: RoofMap, s: raohe.geometry.ContactShadow, dx: f32, dz: f32) {
+    if s.w <= 0.0 || s.d <= 0.0 || s.alpha <= 0.0 { return }
+    let rx = s.w * 0.67
+    let rz = s.d * 0.67
+    let (x0, x1) = interval((s.x + 24.0 - rx) / dx, (s.x + 24.0 + rx) / dx, map.width)
+    let (z0, z1) = interval((s.z + 76.0 - rz) / dz, (s.z + 76.0 + rz) / dz, map.height)
+    for j in z0..z1 {
+        let v = ((j.to_f32() + 0.5) * dz - 76.0 - s.z) / rz
+        for i in x0..x1 {
+            let u = ((i.to_f32() + 0.5) * dx - 24.0 - s.x) / rx
+            let rr = u * u + v * v
+            if rr >= 1.0 { continue }
+            let radius = rr.sqrt()
+            let fade = if radius < 0.45 {
+                1.0 - 0.26 * raohe.core.smoothstep(0.0, 0.45, radius)
+            } else {
+                0.74 * (1.0 - raohe.core.smoothstep(0.45, 1.0, radius))
+            }
+            let k = 4 * (j * map.width + i) + 1
+            let old = map.rgba[k].to_f32() / 255.0
+            map.rgba[k] = raohe.core.pack_u8_norm(old + (1.0 - old) * s.alpha.min(1.0) * fade)
+        }
+    }
+}
+
+pub fn RoofMap.new(mobile: bool, roofs: [raohe.geometry.Roof], contacts: [raohe.geometry.ContactShadow]) -> RoofMap {
+    let w: u64 = if mobile { 768 } else { 1024 }
+    RoofMap.sized(w, w * 2, roofs, contacts)
+}
+
+pub fn RoofMap.sized(width: u64, height: u64, roofs: [raohe.geometry.Roof],
+                     contacts: [raohe.geometry.ContactShadow]) -> RoofMap {
+    assert width > 0 && height > 0
+    let map = RoofMap { width, height, rgba: Vec.zeroed_u8(4 * width * height) }
+    let dx: f32 = 48.0 / width.to_f32()
+    let dz: f32 = 96.0 / height.to_f32()
+    // Keep full precision while resolving overlaps, with one scanline of scratch.
+    let heights = Vec.filled<f32>(width, 0.0)
+    let open = Vec.filled<f32>(width * height, 1.0)
+    for j in 0..height {
+        let z = (j.to_f32() + 0.5) * dz - 76.0
+        for r in roofs {
+            if (z - r.z).abs() * 2.0 >= r.d { continue }
+            let (x0, x1) = interval((r.x + 24.0 - r.w * 0.5) / dx, (r.x + 24.0 + r.w * 0.5) / dx, width)
+            for i in x0..x1 {
+                let h = canopy_height(r, (i.to_f32() + 0.5) * dx - 24.0, z)
+                if lower_cover(h, r.parasol, heights[i]) {
+                    heights[i] = h
+                    map.rgba[4 * (j * width + i) + 3] = if r.parasol { 255 } else { 128 }
+                }
+            }
+        }
+        for i in 0..width {
+            let k = 4 * (j * width + i)
+            let h = heights[i]
+            map.rgba[k] = if h > 0.0 { (h * 12.75).round().min(254.0).to_u8() } else { 255 }
+            if h > 0.0 { open[j * width + i] = 0.0 }
+            heights[i] = 0.0
+        }
+    }
+    soften_exposure(mut open, width, height)
+    for j in 0..height {
+        for i in 0..width {
+            let at = j * width + i
+            map.rgba[4 * at + 2] = puddle((i.to_f32() + 0.5) * dx - 24.0, (j.to_f32() + 0.5) * dz - 76.0, open[at].clamp(0.0, 1.0))
+        }
+    }
+    for s in contacts { add_contact(mut map, s, dx, dz) }
+    map
+}
+
+/// The existing rain shaders compare y directly with R * 20 and use A
+/// solely for parasols. Convert the two sentinels in place before upload.
+pub fn RoofMap.into_shader_rgba(move map: RoofMap) -> Vec<u8> {
+    for i in 0..map.width * map.height {
+        if map.rgba[i * 4] == 255 { map.rgba[i * 4] = 0 }
+        if map.rgba[i * 4 + 3] == 128 { map.rgba[i * 4 + 3] = 0 }
+    }
+    map.rgba
+}

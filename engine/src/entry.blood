@@ -1,0 +1,69 @@
+namespace raohe
+
+// A u64 handle is a JS BigInt. Each slice lowers to (pointer, element count).
+// The caller owns every slab and supplies disjoint mutable memory.
+@export("rm_version")
+pub fn rm_version() -> u32 { ABI_VERSION }
+
+@export("rm_open")
+pub fn rm_open(flags: u32, seed: u32) -> u64 {
+    std.hot.box_new<EngineState>(EngineState.new(flags, seed))
+}
+
+priv fn invalid_handle(mut out: [u32]) -> u32 {
+    let _ = PacketHeader { sequence: 0, flags: 0, status: STATUS_ERROR }.write(mut out)
+    STATUS_ERROR
+}
+
+@export("rm_build")
+pub fn rm_build(handle: u64, input: [u32], mut out: [u32]) -> u32 {
+    let .Some(state) = std.hot.try_box_take<EngineState>(handle) else { return invalid_handle(mut out) }
+    let status = state.build(input, mut out)
+    std.hot.box_put<EngineState>(handle, move state)
+    status
+}
+
+@export("rm_asset")
+pub fn rm_asset(handle: u64, id: u32, bytes: [u8], mut out: [u32]) -> u32 {
+    let .Some(state) = std.hot.try_box_take<EngineState>(handle) else { return invalid_handle(mut out) }
+    let status = state.asset(id, bytes, mut out)
+    std.hot.box_put<EngineState>(handle, move state)
+    status
+}
+
+@budget(max_heap_allocs: 0)
+@export("rm_tick")
+pub fn rm_tick(handle: u64, now_ms: f64, input: [u32], mut out: [u32]) -> u32 {
+    let .Some(state) = std.hot.try_box_take<EngineState>(handle) else { return invalid_handle(mut out) }
+    let status = state.tick(now_ms, input, mut out)
+    std.hot.box_put<EngineState>(handle, move state)
+    status
+}
+
+@export("rm_query")
+pub fn rm_query(handle: u64, kind: u32, mut out: [u32]) -> u32 {
+    let .Some(state) = std.hot.try_box_take<EngineState>(handle) else { return invalid_handle(mut out) }
+    let status = state.query(kind, mut out)
+    std.hot.box_put<EngineState>(handle, move state)
+    status
+}
+
+@export("rm_close")
+pub fn rm_close(handle: u64) -> bool { std.hot.try_box_drop<EngineState>(handle) }
+
+@export("rm_audio_open")
+pub fn rm_audio_open(rate: u32, seed: u32) -> u64 {
+    if rate == 0 { return 0 }
+    std.hot.box_new<raohe.audio.AudioEngine>(raohe.audio.AudioEngine.new(rate, seed))
+}
+
+@export("rm_mix")
+pub fn rm_mix(handle: u64, controls: [f32], mut left: [f32], mut right: [f32]) -> u32 {
+    let .Some(audio) = std.hot.try_box_take<raohe.audio.AudioEngine>(handle) else { return STATUS_ERROR }
+    let status = audio.mix(controls, mut left, mut right)
+    std.hot.box_put<raohe.audio.AudioEngine>(handle, move audio)
+    status
+}
+
+@export("rm_audio_close")
+pub fn rm_audio_close(handle: u64) -> bool { std.hot.try_box_drop<raohe.audio.AudioEngine>(handle) }

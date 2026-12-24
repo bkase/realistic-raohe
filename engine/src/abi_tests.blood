@@ -1,0 +1,173 @@
+namespace raohe
+
+test "material columns match the six texel RGBA32F table" {
+    let table = MaterialTable.new()
+    let id = table.add(MaterialDef {
+        base_color: raohe.core.v3(0.0, 1.0, 2.0), opacity: 3.0,
+        emissive: raohe.core.v3(4.0, 5.0, 6.0), emissive_mirror_scale: 7.0,
+        roughness: 8.0, metallic: 9.0, porosity: 10.0, wet_coat_strength: 11.0,
+        uv_scale: raohe.core.v2(12.0, 13.0), uv_bias: raohe.core.v2(14.0, 15.0),
+        tex_source: 16, tex_layer: 17, shader_mode: 18, flags: 19,
+        sss_tint: raohe.core.v3(20.0, 21.0, 22.0), extra_param: 23.0
+    })
+    assert id == 0
+    assert table.add(MaterialDef {}) == 1
+    let data: Vec<f32> = []
+    table.pack_f32(mut data)
+    assert data.len() == 48
+    for i in 0..24 { assert data[i] == i.to_f32() }
+    assert data[27] == 1.0 && data[36] == 1.0
+}
+
+test "std140 FrameUBO size, alignment and word offsets" {
+    assert std.mem.size_of<FrameUbo>() == FRAME_UBO_BYTES
+    assert std.mem.align_of<FrameUbo>() == 16
+    let frame = FrameUbo.new()
+    frame.u_mirror_view_proj.m[15] = 6.0
+    frame.u_cam_pos.w = 7.0
+    frame.u_footsteps[4].w = 8.0
+    frame.u_probe.y = 9.0
+    let words: [u32; 148] = [0; 148]
+    frame.pack_words(mut words)
+    assert std.f32.from_bits(words[95]) == 6.0 && std.f32.from_bits(words[99]) == 7.0
+    assert std.f32.from_bits(words[116]) == -18.8 && std.f32.from_bits(words[143]) == 8.0
+    assert std.f32.from_bits(words[145]) == 9.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn encode_packet(mut out: [u32]) -> u32 {
+    let w = CommandWriter.new(42, 3, 2)
+    let offset = w.write_bytes(mut out, b"abcdefg")
+    w.push(mut out, [CMD_UPLOAD_BUFFER, 7, offset, 7, 0, 0, 0, 0])
+    w.push(mut out, [CMD_DRAW_INDEXED, 1, 2, 3, 6, 24, 1, 0])
+    w.metrics(mut out, [1, 2])
+    w.audio(mut out, [0.5])
+    w.request(99)
+    w.finish(mut out, STATUS_NEED_ASSET)
+}
+
+test "header and command records with unaligned blobs, metrics, audio and resource requests" {
+    let out: [u32; 37] = [0; 37]
+    assert encode_packet(mut out) == STATUS_NEED_ASSET
+    let header: [u32; 16] = [0x52414f48, 1, 42, 2, 148, 3, 64, 2, 128, 20, 136, 8, 144, 1, 99, 0]
+    for i in 0..16 { assert out[i] == header[i] }
+    assert out[32] == 0x64636261 && out[33] == 0x00676665
+    assert out[34] == 1 && out[35] == 2 && std.f32.from_bits(out[36]) == 0.5
+    let .Some(upload) = read_command(out, 0) else {
+        assert false
+        return
+    }
+    assert upload[0] == CMD_UPLOAD_BUFFER && upload[2] == 128
+    let .Some(draw) = read_command(out, 1) else {
+        assert false
+        return
+    }
+    assert draw[0] == CMD_DRAW_INDEXED && draw[5] == 24
+    assert read_command(out, 2).is_none()
+    out[7] = std.u32.MAX
+    assert read_header(out).is_none()
+    out[7] = 2
+    out[10] = 145
+    assert read_header(out).is_none()
+    out[10] = 136
+    out[1] = 2
+    assert read_header(out).is_none()
+}
+
+test "short slabs publish only overflow and required capacity" {
+    let short: [u32; 15] = [123; 15]
+    assert encode_packet(mut short) == STATUS_OVERFLOW
+    for word in short { assert word == 123 }
+    let partial: [u32; 36] = [123; 36]
+    assert encode_packet(mut partial) == STATUS_OVERFLOW
+    assert partial[3] == STATUS_OVERFLOW && partial[4] == 64 && partial[15] == 148
+    assert partial[7] == 0 && partial[8] == 0 && read_command(partial, 0).is_none()
+}
+
+test "write frame directly to the packet" {
+    let out: [u32; 164] = [0; 164]
+    let w = CommandWriter.new(1, 0, 0)
+    assert w.write_frame(mut out, FrameUbo.new()) == 64
+    assert w.finish(mut out, STATUS_OK) == STATUS_OK
+    assert out[9] == FRAME_UBO_BYTES && std.f32.from_bits(out[16]) == 1.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tick_frame(mut state: EngineState, mut out: [u32]) -> u32 {
+    state.tick(123.5, [1, 2], mut out)
+}
+
+test "steady-state tick fits a zero heap budget" {
+    let state = EngineState.new(0, 41)
+    let out: [u32; 16] = [0; 16]
+    assert state.build([], mut out) == STATUS_READY
+    assert tick_frame(mut state, mut out) == STATUS_OK
+}
+
+test "engine handle lifetime and packet sequence survive overflow and rejected assets" {
+    assert rm_version() == 1
+    let h = rm_open(7, 12345)
+    let out: [u32; 20] = [0; 20]
+    assert h != 0 && !rm_audio_close(h)
+    assert rm_tick(h, 0.0, [], mut out) == STATUS_MORE
+    assert rm_build(h, [], mut out[..5]) == STATUS_OVERFLOW
+    assert rm_build(h, [], mut out) == STATUS_READY
+    assert out[0] == PACKET_MAGIC && out[1] == ABI_VERSION && out[2] == 2 && out[3] == STATUS_READY
+    assert out[4] == 64 && out[5] == 7 && out[7] == 0
+    assert rm_asset(h, 12, b"unexpected", mut out) == STATUS_ERROR
+    assert rm_tick(h, 123.5, [1, 2], mut out) == STATUS_OK
+    assert out[2] == 4
+    assert rm_query(h, QUERY_SUMMARY, mut out[..16]) == STATUS_OVERFLOW
+    assert out[15] == 80
+    assert rm_query(h, QUERY_SUMMARY, mut out) == STATUS_OK
+    assert out[2] == 5 && out[10] == 64 && out[11] == 16
+    assert out[16] == 1 && out[17] == 46 && out[18] == 12345 && std.f32.from_bits(out[19]) == 123.5
+    assert rm_close(h)
+    assert !rm_close(h) && rm_build(h, [], mut out) == STATUS_ERROR
+    assert out[3] == STATUS_ERROR && rm_query(0, 0, mut out) == STATUS_ERROR
+}
+
+test "audio uses an independent handle and fills both output channels" {
+    let h = rm_audio_open(48000, 5)
+    let left: [f32; 128] = [1.0; 128]
+    let right: [f32; 128] = [2.0; 128]
+    assert h != 0 && !rm_close(h)
+    assert rm_mix(h, [], mut left, mut right[..127]) == STATUS_ERROR
+    assert rm_mix(h, [], mut left, mut right) == STATUS_OK
+    for i in 0..128 { assert left[i] == 0.0 && right[i] == 0.0 }
+    assert rm_audio_close(h)
+    assert !rm_audio_close(h) && rm_mix(h, [], mut left, mut right) == STATUS_ERROR
+}
+
+test "packet cursor enforces command reservations and rejects corrupt offsets and opcodes" {
+    let out: [u32; 40] = [0; 40]
+    let w = CommandWriter.new(1, 0, 1)
+    let pos = w.write_bytes(mut out, b"xyz")
+    assert pos == 96
+    w.push(mut out, [CMD_CREATE_PROGRAM, 0, pos, 3, 0, 0, 0, 0])
+    assert w.finish(mut out, STATUS_OK) == STATUS_OK
+    assert read_header(out).is_some()
+    out[8] = 72
+    assert read_header(out).is_none()
+    out[8] = pos
+    out[13] = std.u32.MAX
+    assert read_header(out).is_none()
+    out[13] = 0
+    out[16] = 25
+    assert read_command(out, 0).is_none()
+    w.push(mut out, [CMD_END_PASS, 0, 0, 0, 0, 0, 0, 0])
+    assert w.finish(mut out, STATUS_OK) == STATUS_ERROR
+    assert out[4] == HEADER_BYTES && out[7] == 0 && out[24] == 0x007a7978
+}
+
+test "command-only packets grow to the slab limit, then report required bytes without partial commands" {
+    let out: [u32; 32] = [0; 32]
+    let w = CommandWriter.new(1, 0, 0)
+    w.push(mut out, [CMD_BEGIN_PASS, 0, 0, 0, 0, 0, 0, 0])
+    w.push(mut out, [CMD_END_PASS, 0, 0, 0, 0, 0, 0, 0])
+    assert w.finish(mut out, STATUS_OK) == STATUS_OK
+    assert out[7] == 2 && out[4] == 128
+    w.push(mut out, [CMD_GEN_MIPS, 1, 0, 0, 0, 0, 0, 0])
+    assert w.finish(mut out, STATUS_OK) == STATUS_OVERFLOW
+    assert out[7] == 0 && out[15] == 160
+}

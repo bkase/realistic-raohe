@@ -1,0 +1,219 @@
+namespace raohe.stalls
+
+priv const TABLE: f32 = 0.751
+
+priv fn table_frame(mut s: raohe.geometry.SceneBuilder, k: Kit, index: u64, mut r: raohe.core.Rng) {
+    let top = photo(mut s, 3, if index == 0 { 0 } else { 1 })
+    if index == 1 { s.materials.rows[top.to_u64()].base_color = rgb(0xc5cfd2) }
+    if index == 2 { s.materials.rows[top.to_u64()].base_color = rgb(0xbd8e70) }
+    slab(mut s, k.ink, v(0.0, TABLE - 0.039, 0.0), 1.247, 0.033, 0.774, 0.009)
+    slab(mut s, if index == 1 { k.red } else { k.steel }, v(0.0, TABLE - 0.021, 0.0), 1.26, 0.037, 0.788, 0.013)
+    slab(mut s, k.steel, v(0.0, TABLE - 0.031, 0.0), 1.262, 0.007, 0.789, 0.003)
+    slab(mut s, top, v(0.0, TABLE - 0.007, 0.0), 1.253, 0.014, 0.781, 0.006)
+    let surface = bounds(s, v(0.0, TABLE - 0.026, 0.0), v(1.26, 0.052, 0.788))
+    s.occluders.push(surface)
+    block(mut s, 0.0, 0.0, 1.26, 0.788)
+    contact(mut s, 0.0, 0.0, 1.88, 1.58, 0.81)
+    s.key.lod_tier = 1
+    for a in SIDES {
+        slab(mut s, k.dark, v(a * 0.523, TABLE - 0.071, 0.0), 0.042, 0.036, 0.66, 0.006)
+        slab(mut s, k.steel, v(0.0, TABLE - 0.063, a * 0.317), 1.156, 0.027, 0.024, 0.005)
+        for b in SIDES {
+            let foot = v(a * 0.555, 0.014, b * 0.324)
+            let pivot = v(a * 0.519, TABLE - 0.069, b * 0.285)
+            let latch = v(a * 0.392, 0.522, b * 0.278)
+            rod(mut s, k.steel, foot, pivot, 0.017, 10)
+            rod(mut s, k.ink, v(foot.x, 0.002, foot.z), v(a * 0.553, 0.046, b * 0.323), 0.02, 10)
+            slab(mut s, k.clean, v(a * 0.523, TABLE - 0.078, b * 0.286), 0.058, 0.079, 0.051, 0.005)
+            rod(mut s, k.dark, v(a * 0.56, TABLE - 0.077, b * 0.285), v(a * 0.482, TABLE - 0.077, b * 0.285), 0.009, 8)
+            rod(mut s, k.steel, v(a * 0.552, 0.315, b * 0.289), latch, 0.007, 8)
+            rod(mut s, k.dark, latch, v(a * 0.205, TABLE - 0.059, b * 0.28), 0.007, 7)
+            oval(mut s, k.steel, latch, 0.014, 0.014, 0.014, 10)
+            contact(mut s, foot.x, foot.z, 0.132, 0.132, 0.91)
+        }
+        rod(mut s, k.steel, v(a * 0.544, 0.205, -0.313), v(a * 0.544, 0.205, 0.313), 0.012, 8)
+        for j in 0..5 { fleck(mut s, k.ids, k.steel, v((j.to_f32() - 2.0) * 0.279, TABLE - 0.02, a * 0.394), v(0.003, 0.003, 0.0015)) }
+    }
+    for i in 0..124 {
+        let x = r.range(-0.611, 0.611)
+        let z = SIDES[i % 2] * (0.368 - r.next_f32().pow(3.0) * 0.23)
+        let rad = 0.0007 + r.next_f32().pow(4.0) * 0.0047
+        fleck(mut s, k.ids, if i % 11 == 0 { k.tea } else { k.steel }, v(x, TABLE + 0.00009, z), v(rad, 0.0004 + rad * 0.23, rad * r.range(0.5, 1.5)))
+    }
+}
+
+// The seat is an annular surface between a rounded square and the oval
+// handhold. The bevel and the return at the handle catch the overhead bulb.
+priv fn seat(mut s: raohe.geometry.SceneBuilder, m: u16) {
+    patch(mut s, m, 56, 7, false, 0.0, 1.0) { u, t =>
+        let (sn, cs) = (u * TAU).sin_cos()
+        let r = 0.154 / (cs.abs().pow(12.0) + sn.abs().pow(12.0)).pow(1.0 / 12.0)
+        let rim = v(0.032 * sn, 0.0, 0.015 * cs)
+        let out = v(r * sn, 0.0, r * cs)
+        let i = (t * 7.0).round().to_u64()
+        let ring = [out.scaled(0.96), out, out, out.scaled(0.971), rim.scaled(1.13), rim, rim, out.scaled(0.96)]
+        let height: [f32; 8] = [0.327, 0.332, 0.362, 0.367, 0.367, 0.364, 0.327, 0.327]
+        ring[i].add(v(0.0, height[i], 0.0))
+    }
+}
+
+priv fn stool(mut s: raohe.geometry.SceneBuilder, k: Kit, p: raohe.core.Vec3, yaw: f32, paint: u16) {
+    block(mut s, p.x, p.z, 0.32, 0.32)
+    contact(mut s, p.x, p.z, 0.58, 0.53, 0.78)
+    pose(mut s, p, yaw)
+    seat(mut s, paint)
+    for j in 0..4 {
+        pose(mut s, v(0.0, 0.0, 0.0), j.to_f32() * PI * 0.5)
+        // From floor to arch, vary both the splay and the width of the
+        // opening. The reinforcing rails bridge the opening on each side.
+        for dir in SIDES {
+            patch(mut s, paint, 4, 12, dir < 0.0, 0.0, 1.0) { u, t =>
+                let y = 0.003 + 0.329 * t
+                let factor = 1.17 - 0.55 * y
+                let arch = ((y - 0.197) / 0.091).clamp(0.0, 1.0)
+                let inner = (0.095 - 0.035 * y) * (1.0 - arch * arch).sqrt()
+                v(dir * (inner + (0.14 - inner) * u) * factor, y, (0.137 + 0.002 * (u * PI).sin()) * factor)
+            }
+            rod(mut s, paint, v(dir * 0.158, 0.005, 0.158), v(dir * 0.133, 0.328, 0.133), 0.008, 8)
+        }
+        slab(mut s, paint, v(0.0, 0.118, 0.147), 0.264, 0.032, 0.022, 0.005)
+        rod(mut s, paint, v(-0.13, 0.309, 0.145), v(0.13, 0.309, 0.145), 0.004, 6)
+        rod(mut s, paint, v(-0.141, 0.13, 0.147), v(0.141, 0.13, 0.147), 0.0035)
+        for n in 0..7 {
+            oval(mut s, paint, v((n.to_f32() - 3.0) * 0.0265, 0.368, 0.114), 0.005, 0.0009, 0.005, 8)
+        }
+        contact(mut s, 0.144, 0.147, 0.115, 0.115, 0.81)
+        s.pop_mat()
+    }
+    for rad in [0.09f32, 0.098f32] { hoop(mut s, paint, v(0.0, 0.368, 0.0), rad, 0.00094, 36) }
+    s.pop_mat()
+}
+
+priv fn seats(mut s: raohe.geometry.SceneBuilder, k: Kit, index: u64, mut r: raohe.core.Rng) {
+    let seats = [v(-0.317, -0.24, 0.704), v(0.293, 0.087, 0.537), v(-0.344, -0.08, -0.574), v(0.29, 0.21, -0.626)]
+    let colors = [k.red, painted(mut s, 0xe93f21, 14), k.blue, k.red]
+    for i in 0..4 {
+        if i == 2 && index == 1 { continue }
+        let p = v(seats[i].x + r.range(-0.04, 0.04), 0.0, seats[i].z + r.range(-0.0375, 0.0375))
+        stool(mut s, k, p, seats[i].y, colors[(i + index) % 4])
+    }
+}
+
+priv fn parasol_point(panel: f32, u: f32, t: f32) -> raohe.core.Vec3 {
+    let a = (panel + u) * PI * 0.25
+    let dip = (u * PI).sin()
+    let f = t.clamp(0.008, 1.0)
+    let reach = (1.275 - 0.081 * dip) * f
+    let hem = (t - 1.0).max(0.0) * (0.453 + 0.055 * (9.0 * u + panel).sin())
+    let pleat = 0.005 * (u * 41.0 + panel).sin() * f * dip
+    v(0.025 + a.sin() * reach, 2.668 - 0.218 * f - 0.24 * f * f - 0.054 * dip * f * f - hem + pleat, reach * a.cos())
+}
+
+priv fn parasol(mut s: raohe.geometry.SceneBuilder, k: Kit, fabric_id: u16, base: u16, mut r: raohe.core.Rng) {
+    s.key.lod_tier = 0
+    for i in 0..8 {
+        let panel = i.to_f32()
+        patch(mut s, fabric_id, 12, 10, true, 0.0, 1.0) { u, t => parasol_point(panel, u, t * 1.25) }
+        let rib = [v(0.0, 0.0, 0.0); 9]
+        let seam = rib
+        let hem = rib
+        for j in 0..9 {
+            let t = j.to_f32() / 8.0
+            rib[j] = parasol_point(panel, 0.0, t)
+            seam[j] = parasol_point(panel, t, 1.0)
+            hem[j] = parasol_point(panel, t, 1.25)
+        }
+        bend(mut s, k.steel, rib, 0.008, 6, 1)
+        bend(mut s, k.cream, seam, 0.004, 5, 1)
+        bend(mut s, k.ink, hem, 0.005, 5, 1)
+        rod(mut s, k.dark, v(0.025, 2.01, 0.0), rib[4], 0.006)
+        for j in 0..8 {
+            let drop = parasol_point(panel, r.next_f32(), 1.25)
+            fleck(mut s, k.ids, k.steel, drop, v(0.003, r.range(0.004, 0.01), 0.003))
+        }
+    }
+    rod(mut s, k.steel, v(0.025, 0.03, 0.0), v(0.025, 2.677, 0.0), 0.018, 10)
+    for y in [0.755f32, 1.406f32, 2.01f32, 2.634f32] {
+        post(mut s, k.dark, v(0.025, y, 0.0), 0.031, if y < 1.0 { 0.009 } else { 0.066 })
+    }
+    post(mut s, k.brass, v(0.025, 2.674, 0.0), 0.042, 0.022, 16)
+    slab(mut s, base, v(0.025, 0.034, 0.0), 0.37, 0.068, 0.37, 0.022)
+    post(mut s, k.dark, v(0.025, 0.109, 0.0), 0.055, 0.082)
+    contact(mut s, 0.025, 0.0, 0.51, 0.51, 0.82)
+    shelter(mut s, v(0.025, 2.22, 0.0), 2.55, 2.55, true)
+}
+
+priv fn dining_sign(mut s: raohe.geometry.SceneBuilder, beef: bool) -> u16 {
+    let board = raohe.geometry.SignJob { id: 0, width: 768, height: 432, background: if beef { 0x124151 } else { 0xaa2515 },
+        foreground: 0xfffdf5, accent: 0xffe19c }
+    glyph(mut board, "內用請入座", 384.0, 62.0, 76.0, 0xffe591)
+    if beef {
+        row(mut board, "紅燒牛肉麵", "180元")
+        row(mut board, "牛肉湯麵", "100元")
+    } else {
+        row(mut board, "酥炸臭豆腐", "65元")
+        row(mut board, "麻辣臭豆腐", "90元")
+    }
+    row(mut board, "滷肉飯", "45元")
+    for j in 0..3 {
+        let y = 161.0 + 93.0 * j.to_f32()
+        let label = board.rows[j].label.clone()
+        let price = board.rows[j].price.clone()
+        glyph(mut board, label, 233.0, y, 61.0, 0xfffdf5)
+        glyph(mut board, price, 601.0, y, 61.0, 0xfffdf5)
+    }
+    print_sign(mut s, move board, 0.54)
+}
+
+priv fn dining_light(mut s: raohe.geometry.SceneBuilder, k: Kit, side: f32, roof: bool, beef: bool) {
+    let mat = dining_sign(mut s, beef)
+    let yaw = side * 0.58
+    pose(mut s, v(yaw.sin() * 0.767, 1.951, yaw.cos() * 0.767), yaw, 0.025, 0.027)
+    slab(mut s, k.steel, v(0.0, 0.0, 0.0), 0.81, 0.454, 0.018, 0.006)
+    face(mut s, mat, v(0.0, 0.0, 0.011), 0.796, 0.44)
+    for a in SIDES {
+        rod(mut s, k.ink, v(a * 0.31, 0.21, 0.0), v(a * 0.31, if roof { 0.412 } else { 0.83 }, 0.0), 0.004)
+        fleck(mut s, k.ids, k.steel, v(a * 0.31, 0.196, 0.011), v(0.008, 0.008, 0.004))
+    }
+    s.pop_mat()
+    let x: f32 = -0.225
+    let z: f32 = 0.14
+    bend(mut s, k.ink, [v(0.03, if roof { 2.47 } else { 2.97 }, 0.0),
+        v(x, if roof { 2.328 } else { 2.58 }, z), v(x, 2.119, z)], 0.005)
+    post(mut s, k.ink, v(x, 2.12, z), 0.027, 0.081)
+    vessel(mut s, k.steel, v(x, 2.027, z), [q(0.121, 0.0), q(0.12, 0.009), q(0.09, 0.041),
+        q(0.042, 0.069), q(0.028, 0.074)], 28)
+    prop(mut s, k.ids.sphere_impostor_bulb, k.bulb, v(x, 2.008, z), v(0.044, 0.061, 0.044))
+    lamp(mut s, v(x, 1.92, z), if beef { 0xffe7c9 } else { 0xffd8a8 }, 2.91, 3.53, true)
+    lamp(mut s, v(0.16, 1.924, 0.731), if beef { 0xffa065 } else { 0xb7e2ff }, 1.31, 3.23)
+}
+
+pub fn build_dining(mut scene: raohe.geometry.SceneBuilder, protos: raohe.geometry.PrototypeIds, dining_spots: [raohe.world.Dining]) {
+    if dining_spots.is_empty() { return }
+    let saved = scene.key
+    let k = kit(mut scene, protos)
+    let r = raohe.core.Rng.new(0xd10106)
+    let base = painted(mut scene, 0xffffff, 3)
+    let labels = settings(mut scene)
+    for index in 0..dining_spots.len() {
+        let spot = dining_spots[index]
+        let side: f32 = if spot.x < 0.0 { -1.0 } else { 1.0 }
+        scene.key = raohe.geometry.BucketKey {}
+        pose(mut scene, v(spot.x, 0.0, spot.z), -side * PI * 0.5)
+        table_frame(mut scene, k, index, mut r)
+        seats(mut scene, k, index, mut r)
+        if spot.roof is .Some(color) {
+            // Red canopies at both crossings. Keep the second crossing's
+            // original teal on its menu board and table marker.
+            let cloth = fabric(mut scene, if index == 1 { 0xb12822 } else { color }, 12)
+            parasol(mut scene, k, cloth, base, mut r)
+        }
+        dining_light(mut scene, k, side, !spot.roof.is_none(), index == 1)
+        scene.key.lod_tier = 2
+        pose(mut scene, v(0.0, TABLE, 0.0))
+        serve(mut scene, k, index, labels, mut r)
+        scene.pop_mat()
+        scene.pop_mat()
+    }
+    scene.key = saved
+}

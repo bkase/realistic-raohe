@@ -1,0 +1,478 @@
+// The two granite lions in front of Songshan Ciyou Temple: the parser for
+// public/architecture/guardians.bin, level of detail, the dated plaque on each
+// breast and the carved pedestals.
+//
+// File layout, little-endian and unaligned, six records back to back:
+//   u32 vertices, u32 triangles
+//   vertices  x (i16 x, y, z  in units of .00005 m,  i8 nx, ny, nz,  u8 ao)
+//   triangles x (u16 a, b, c)
+// Records 0-2 are the lioness with her cub (near, medium, far), 3-5 the male
+// lion with his ball.
+//
+// Vertices stay in statue space. Draw a level with its statue's one-element
+// instance stream: the stream carries material id 65535, which keeps the ids
+// packed in the vertices.
+namespace raohe.world
+
+pub const GUARDIAN_STATUES: u64 = 2
+pub const GUARDIAN_LEVELS: u64 = 3
+pub const GUARDIAN_RECORDS: u64 = 6
+/// Size of the shipped sculpture data.
+pub const GUARDIANS_BIN_BYTES: u64 = 1116968
+/// Squared camera distances in square metres where a level hands over.
+pub const GUARDIAN_NEAR_DIST2: f32 = 20.0
+pub const GUARDIAN_MEDIUM_DIST2: f32 = 136.0
+/// The date carved on the pair: 1803, the eighth year of Jiaqing.
+pub const GUARDIAN_INSCRIPTION: [str; 4] = ["嘉", "慶", "癸", "亥"]
+
+priv const GUARDIAN_UNIT: f32 = 0.00005
+priv const GUARDIAN_VERTEX_BYTES: u64 = 10
+priv const GUARDIAN_TRIANGLE_BYTES: u64 = 6
+priv const GUARDIAN_ZONE: i32 = 10110
+
+@derive(Copy, Eq)
+pub enum GuardianFault { Truncated, Empty, TooManyVertices, IndexOutOfRange, TrailingBytes }
+
+/// Where the sculpture data stopped making sense.
+@derive(Copy, Eq)
+pub struct GuardianError {
+    pub fault: GuardianFault
+    pub record: u32
+    pub offset: u64
+}
+
+@derive(Copy)
+pub struct GuardianMaterials {
+    pub stone: u16
+    pub plaque: u16
+}
+
+pub struct GuardianMesh {
+    /// 24-byte packed vertices in statue space.
+    pub vertices: std.bytes.Bytes
+    pub indices: Vec<u32>
+    pub bounds: raohe.core.Aabb
+}
+
+pub fn GuardianMesh.triangle_count(m: GuardianMesh) -> u32 { (m.indices.len() / 3).to_u32() }
+pub fn GuardianMesh.vertex_count(m: GuardianMesh) -> u32 {
+    (m.vertices.len() / raohe.core.VERTEX_BYTES).to_u32()
+}
+
+pub struct GuardianMeshes {
+    /// Six levels in file order: 3 * statue + lod.
+    pub levels: Vec<GuardianMesh>
+    /// One dated plaque per statue, wrapped onto its near level.
+    pub plaques: Vec<GuardianMesh>
+    /// Statue to world, lioness first.
+    pub transforms: [raohe.core.Mat4; 2]
+    /// One packed 64-byte instance per statue.
+    pub instances: Vec<std.bytes.Bytes>
+}
+
+/// What to draw for one statue this frame.
+@derive(Copy)
+pub struct GuardianDraw {
+    pub record: u64
+    pub lod: u32
+    pub triangles: u32
+    pub show_plaque: bool
+}
+
+/// 0 = 42,000 triangles, 1 = 7,500, 2 = 1,280.
+pub fn GuardianMeshes.select_lod(dist2: f32) -> u32 {
+    if dist2 < GUARDIAN_NEAR_DIST2 { return 0 }
+    if dist2 < GUARDIAN_MEDIUM_DIST2 { 1 } else { 2 }
+}
+
+/// Distances run from the foot of the statue. The plaque goes with the near level.
+pub fn GuardianMeshes.choose(g: GuardianMeshes, statue: u64, eye: raohe.core.Vec3) -> GuardianDraw {
+    let m = g.transforms[statue].m
+    let d = raohe.core.v3(m[12], m[13], m[14]).sub(eye)
+    let lod = GuardianMeshes.select_lod(raohe.core.dot(d, d))
+    let record = statue * GUARDIAN_LEVELS + lod.to_u64()
+    GuardianDraw { record, lod, triangles: g.levels[record].triangle_count(), show_plaque: lod == 0 }
+}
+
+priv fn guardian_side(statue: u64) -> f32 { if statue == 0 { -1.0 } else { 1.0 } }
+
+/// Ground under each pedestal, in world space. The pair turns towards the door.
+priv fn guardian_base(statue: u64) -> raohe.core.Mat4 {
+    let side = guardian_side(statue)
+    raohe.core.from_trs(raohe.core.v3(15.7 + side * 2.204, 0.0, 0.59), raohe.core.v3(0.0, -side * 0.265, 0.0),
+                        raohe.core.v3(1.0, 1.0, 1.0))
+}
+
+/// Statue to world: the sculpture stands .551 m up, on the pedestal's cap.
+pub fn guardian_transform(statue: u64) -> raohe.core.Mat4 {
+    let m = guardian_base(statue)
+    m.m[13] += 0.551
+    m
+}
+
+priv fn guardian_stone(shade: f32) -> raohe.MaterialDef {
+    raohe.MaterialDef {
+        base_color: raohe.core.v3(shade, shade, shade * 0.985), roughness: 0.68, porosity: 0.7,
+        wet_coat_strength: 0.85, uv_scale: raohe.core.v2(0.0, 2.0),
+        tex_source: 0, tex_layer: raohe.art.MAT_GRANITE_LION, shader_mode: 5
+    }
+}
+
+/// The lions' own stone and the inscription. Safe to call again when the
+/// sculpture data arrives: it finds the rows added by `build_guardians`.
+pub fn GuardianMaterials.register(mut scene: raohe.geometry.SceneBuilder) -> GuardianMaterials {
+    let stone: Option<u16> = .None
+    for i in 0..scene.materials.rows.len() {
+        let row = scene.materials.rows[i]
+        if row.tex_source == 0 && row.tex_layer == raohe.art.MAT_GRANITE_LION && row.shader_mode == 5
+            && row.roughness == 0.68 && row.base_color.x == 1.0 {
+            stone = .Some(i.to_u16())
+            break
+        }
+    }
+    let sign: Option<u32> = .None
+    for job in scene.sign_jobs {
+        if !job.glyphs.is_empty() && job.glyphs[0].text == GUARDIAN_INSCRIPTION[0] {
+            sign = .Some(job.id)
+            break
+        }
+    }
+    let plaque: Option<u16> = .None
+    if sign is .Some(id) {
+        for i in 0..scene.materials.rows.len() {
+            if scene.materials.rows[i].tex_source == 1 && scene.materials.rows[i].tex_layer == id {
+                plaque = .Some(i.to_u16())
+                break
+            }
+        }
+    }
+    GuardianMaterials {
+        stone: if stone is .Some(id) { id } else { scene.materials.add(guardian_stone(1.0)) },
+        plaque: if plaque is .Some(id) { id } else { guardian_inscription(mut scene) }
+    }
+}
+
+// Gold leaf worn back to the granite. The dark run behind each character is
+// the shadow side of the cut.
+priv fn guardian_inscription(mut scene: raohe.geometry.SceneBuilder) -> u16 {
+    let job = raohe.geometry.SignJob {
+        id: 0, width: 176, height: 384, background: 0x55544c, foreground: 0xeeb954, accent: 0x392414
+    }
+    for i in 0..4 {
+        temple_glyph(mut job, GUARDIAN_INSCRIPTION[i], 88.0, 86.0 + 92.0 * i.to_f32(), 89.0, 0xeeb954, 0x2b1d10, 3.0)
+    }
+    temple_sign(mut scene, move job, raohe.MaterialDef {
+        roughness: 0.42, metallic: 0.12, porosity: 0.4, wet_coat_strength: 0.8,
+        emissive: raohe.core.v3(0.05, 0.05, 0.05)
+    })
+}
+
+/// Validate and unpack all six levels, then fit the plaques. Fails without a
+/// partial result when a count overruns the data, a level is empty, an index
+/// points past its vertices, or bytes are left over.
+pub fn parse_guardians_bin(data: [u8], mats: GuardianMaterials) -> GuardianMeshes fails { GuardianError } {
+    let levels = Vec.with_capacity<GuardianMesh>(GUARDIAN_RECORDS)
+    let cursor: u64 = 0
+    for record in 0..GUARDIAN_RECORDS {
+        let (level, next) = guardian_record(data, cursor, record.to_u32(), mats.stone)?
+        levels.push(move level)
+        cursor = next
+    }
+    if cursor != data.len() {
+        fail GuardianError { fault: .TrailingBytes, record: GUARDIAN_RECORDS.to_u32(), offset: cursor }
+    }
+    let plaques = Vec.with_capacity<GuardianMesh>(GUARDIAN_STATUES)
+    let instances = Vec.with_capacity<std.bytes.Bytes>(GUARDIAN_STATUES)
+    let transforms = [guardian_transform(0), guardian_transform(1)]
+    for statue in 0..GUARDIAN_STATUES {
+        plaques.push(guardian_plaque(levels[statue * GUARDIAN_LEVELS], guardian_side(statue), mats.plaque))
+        let stream = std.bytes.Bytes.with_capacity(raohe.core.INSTANCE_BYTES)
+        raohe.core.pack_instance_64(transforms[statue], std.u16.MAX, 1.0, 1.0, 0, mut stream)
+        instances.push(move stream)
+    }
+    GuardianMeshes { levels, plaques, transforms, instances }
+}
+
+priv fn guardian_record(data: [u8], start: u64, record: u32, stone: u16) -> (GuardianMesh, u64) fails { GuardianError } {
+    // Never subtract before knowing the cursor is inside the data.
+    if start > data.len() || data.len() - start < 8 {
+        fail GuardianError { fault: .Truncated, record, offset: start }
+    }
+    let vertices = std.bytes.load_u32_le(data, start).to_u64()
+    let triangles = std.bytes.load_u32_le(data, start + 4).to_u64()
+    if vertices < 3 || triangles == 0 { fail GuardianError { fault: .Empty, record, offset: start } }
+    if vertices > 65536 { fail GuardianError { fault: .TooManyVertices, record, offset: start } }
+    let body = start + 8
+    let faces = body + vertices * GUARDIAN_VERTEX_BYTES
+    // Both counts are below 2^32, so neither product can wrap.
+    let end = faces + triangles * GUARDIAN_TRIANGLE_BYTES
+    if end > data.len() { fail GuardianError { fault: .Truncated, record, offset: body } }
+
+    let mesh = GuardianMesh {
+        vertices: std.bytes.Bytes.with_capacity(vertices * raohe.core.VERTEX_BYTES),
+        indices: Vec.with_capacity(triangles * 3), bounds: raohe.core.Aabb.empty()
+    }
+    for i in 0..vertices {
+        let at = body + i * GUARDIAN_VERTEX_BYTES
+        let p = raohe.core.v3(std.bytes.load_i16_le(data, at).to_f32() * GUARDIAN_UNIT,
+                              std.bytes.load_i16_le(data, at + 2).to_f32() * GUARDIAN_UNIT,
+                              std.bytes.load_i16_le(data, at + 4).to_f32() * GUARDIAN_UNIT)
+        let n = raohe.core.v3(data[at + 6].to_i8().to_f32(), data[at + 7].to_i8().to_f32(), data[at + 8].to_i8().to_f32())
+        // Ridges polished by hands stay paler than the undersides. Grime in
+        // the recesses comes from the occlusion byte in the shader.
+        let tint = raohe.core.pack_u8_norm(0.938 + 0.055 * n.y / 127.0)
+        let uv = raohe.core.v2(0.42 + 1.45 * p.x + 0.93 * p.z, 1.48 * p.y - 0.69 * p.z + 0.06 * p.x)
+        raohe.core.pack_vertex_24(p, n, uv, stone, data[at + 9], tint, mut mesh.vertices)
+        mesh.bounds.include(p)
+    }
+    for i in 0..triangles * 3 {
+        let at = faces + i * 2
+        let index = std.bytes.load_u16_le(data, at)
+        if index >= vertices { fail GuardianError { fault: .IndexOutOfRange, record, offset: at } }
+        mesh.indices.push(index.to_u32())
+    }
+    (move mesh, end)
+}
+
+priv const LION_PLAQUE_COLS: u64 = 10
+priv const LION_PLAQUE_ROWS: u64 = 20
+
+priv fn guardian_point(mesh: GuardianMesh, index: u32) -> raohe.core.Vec3 {
+    let i = index.to_u64() * raohe.core.VERTEX_BYTES
+    raohe.core.v3(std.f32.from_bits(std.bytes.load_u32_le(mesh.vertices, i)),
+                  std.f32.from_bits(std.bytes.load_u32_le(mesh.vertices, i + 4)),
+                  std.f32.from_bits(std.bytes.load_u32_le(mesh.vertices, i + 8)))
+}
+
+// The lettering hugs the breast instead of floating in a flat rectangle. Lay
+// a grid over the carving, keep the highest stone below each grid point, relax
+// it into a dressed panel and turn the rim down into the statue.
+priv fn guardian_plaque(statue: GuardianMesh, side: f32, mat: u16) -> GuardianMesh {
+    let frame = raohe.core.from_trs(raohe.core.v3(0.129 * side, 0.576, 0.195),
+                                    raohe.core.v3(0.0, 0.47 * side, -0.26 * side), raohe.core.v3(1.0, 1.0, 1.0))
+    let local = raohe.core.invert(frame)
+    let stride = LION_PLAQUE_COLS + 1
+    let count = stride * (LION_PLAQUE_ROWS + 1)
+    let step_x: f32 = 0.09 / LION_PLAQUE_COLS.to_f32()
+    let step_y: f32 = 0.182 / LION_PLAQUE_ROWS.to_f32()
+    let reach: f32 = 0.089
+    let stone = Vec.filled<f32>(count, -1.0)
+    for face in 0..statue.indices.len() / 3 {
+        let a = raohe.core.mul_point(local, guardian_point(statue, statue.indices[face * 3]))
+        let b = raohe.core.mul_point(local, guardian_point(statue, statue.indices[face * 3 + 1]))
+        let c = raohe.core.mul_point(local, guardian_point(statue, statue.indices[face * 3 + 2]))
+        let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+        // Only stone facing out of the breast.
+        if area <= 1e-12 || a.z.max(b.z).max(c.z) < -reach || a.z.min(b.z).min(c.z) > reach { continue }
+        let (x0, x1) = lion_plaque_span(a.x.min(b.x).min(c.x), a.x.max(b.x).max(c.x), step_x, LION_PLAQUE_COLS)
+        let (y0, y1) = lion_plaque_span(a.y.min(b.y).min(c.y), a.y.max(b.y).max(c.y), step_y, LION_PLAQUE_ROWS)
+        for y in y0..y1 {
+            let py = (y.to_f32() - 0.5 * LION_PLAQUE_ROWS.to_f32()) * step_y
+            for x in x0..x1 {
+                let px = (x.to_f32() - 0.5 * LION_PLAQUE_COLS.to_f32()) * step_x
+                let wb = ((px - a.x) * (c.y - a.y) - (py - a.y) * (c.x - a.x)) / area
+                let wc = ((b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x)) / area
+                if wb < 0.0 || wc < 0.0 || wb + wc > 1.0 { continue }
+                let z = a.z + (b.z - a.z) * wb + (c.z - a.z) * wc
+                let i = y * stride + x
+                if z.abs() <= reach && z > stone[i] { stone[i] = z }
+            }
+        }
+    }
+    // Bridge anything the grid missed from its row, then from the panel's mean.
+    let sum: f32 = 0.0
+    let hits: f32 = 0.0
+    for z in stone {
+        if z > -1.0 {
+            sum += z
+            hits += 1.0
+        }
+    }
+    let mean: f32 = if hits > 0.0 { sum / hits } else { 0.0 }
+    let panel = Vec.with_capacity<f32>(count)
+    for z in stone { panel.push(if z > -1.0 { z } else { mean }) }
+    for _ in 0..3 { lion_plaque_relax(mut panel, stone) }
+
+    let mesh = GuardianMesh {
+        vertices: std.bytes.Bytes.with_capacity((count + 64) * raohe.core.VERTEX_BYTES),
+        indices: Vec.with_capacity(6 * (LION_PLAQUE_COLS + 2) * (LION_PLAQUE_ROWS + 2)), bounds: raohe.core.Aabb.empty()
+    }
+    // One extra ring on each side repeats the edge, sunk into the breast.
+    for j in 0..LION_PLAQUE_ROWS + 3 {
+        let y = if j == 0 { 0 } else { std.num.min(j - 1, LION_PLAQUE_ROWS) }
+        for i in 0..LION_PLAQUE_COLS + 3 {
+            let x = if i == 0 { 0 } else { std.num.min(i - 1, LION_PLAQUE_COLS) }
+            let rim = i == 0 || j == 0 || i == LION_PLAQUE_COLS + 2 || j == LION_PLAQUE_ROWS + 2
+            let left = panel[y * stride + (if x > 0 { x - 1 } else { x })]
+            let right = panel[y * stride + std.num.min(x + 1, LION_PLAQUE_COLS)]
+            let below = panel[(if y > 0 { y - 1 } else { y }) * stride + x]
+            let above = panel[std.num.min(y + 1, LION_PLAQUE_ROWS) * stride + x]
+            let n = raohe.core.v3((left - right) / (2.0 * step_x), (below - above) / (2.0 * step_y), 1.0)
+            let p = raohe.core.v3((x.to_f32() - 0.5 * LION_PLAQUE_COLS.to_f32()) * step_x,
+                                  (y.to_f32() - 0.5 * LION_PLAQUE_ROWS.to_f32()) * step_y,
+                                  panel[y * stride + x] - (if rim { 0.014 } else { 0.0 }))
+            let world = raohe.core.mul_point(frame, p)
+            let uv = raohe.core.v2(x.to_f32() / LION_PLAQUE_COLS.to_f32(), y.to_f32() / LION_PLAQUE_ROWS.to_f32())
+            raohe.core.pack_vertex_24(world, raohe.core.mul_dir(frame, n), uv, mat, if rim { 110 } else { 235 }, 255, mut mesh.vertices)
+            mesh.bounds.include(world)
+            if i == 0 || j == 0 { continue }
+            let d = (j * (LION_PLAQUE_COLS + 3) + i).to_u32()
+            let b = d - LION_PLAQUE_COLS.to_u32() - 3
+            for index in [b - 1, b, d, b - 1, d, d - 1] { mesh.indices.push(index) }
+        }
+    }
+    mesh
+}
+
+// Half-open range of grid lines covered by [lo, hi] metres around the centre.
+priv fn lion_plaque_span(lo: f32, hi: f32, step: f32, cells: u64) -> (u64, u64) {
+    let half = 0.5 * cells.to_f32()
+    let last = cells.to_f32() + 1.0
+    ((lo / step + half).ceil().clamp(0.0, last).to_u64(), ((hi / step + half).floor() + 1.0).clamp(0.0, last).to_u64())
+}
+
+// Average with the four neighbours, but stay proud of the stone underneath.
+priv fn lion_plaque_relax(mut panel: Vec<f32>, stone: Vec<f32>) {
+    let stride = LION_PLAQUE_COLS + 1
+    for y in 0..=LION_PLAQUE_ROWS {
+        for x in 0..=LION_PLAQUE_COLS {
+            let i = y * stride + x
+            let sum = panel[i] * 2.0
+            let weight: f32 = 2.0
+            if x > 0 {
+                sum += panel[i - 1]
+                weight += 1.0
+            }
+            if x < LION_PLAQUE_COLS {
+                sum += panel[i + 1]
+                weight += 1.0
+            }
+            if y > 0 {
+                sum += panel[i - stride]
+                weight += 1.0
+            }
+            if y < LION_PLAQUE_ROWS {
+                sum += panel[i + stride]
+                weight += 1.0
+            }
+            panel[i] = (sum / weight).max(stone[i] + 0.0012)
+        }
+    }
+}
+
+// ---- Pedestals ------------------------------------------------------------
+
+@derive(Copy)
+priv struct LionPedestalStone {
+    trim: u16
+    body: u16
+    foot: u16
+}
+
+// Nine courses, bottom to top: from, to, width, depth, stone.
+priv const LION_PEDESTAL_COURSES: [(f32, f32, f32, f32, u32); 9] = [
+    (0.0, 0.076, 1.027, 1.041, 0), (0.075, 0.108, 1.006, 1.012, 1), (0.107, 0.129, 0.954, 0.974, 2),
+    (0.128, 0.362, 0.91, 0.937, 2), (0.36, 0.397, 0.95, 0.973, 1), (0.396, 0.446, 1.0, 0.993, 2),
+    (0.445, 0.462, 0.957, 0.964, 0), (0.46, 0.512, 0.978, 0.987, 1), (0.51, 0.55, 0.931, 0.966, 2)
+]
+
+/// Pedestals, contact shading, collision and the cool lamp in front of each
+/// lion. Works in world space, so call it with no transform pushed. The
+/// sculptures themselves come from `parse_guardians_bin`.
+pub fn build_guardians(mut scene: raohe.geometry.SceneBuilder) -> GuardianMaterials {
+    let mats = GuardianMaterials.register(mut scene)
+    let stone = LionPedestalStone {
+        trim: scene.materials.add(guardian_stone(0.96)),
+        body: scene.materials.add(guardian_stone(0.72)),
+        foot: scene.materials.add(guardian_stone(0.46))
+    }
+    let key = scene.key
+    for statue in 0..GUARDIAN_STATUES {
+        let side = guardian_side(statue)
+        scene.push_mat(guardian_base(statue))
+        lion_pedestal(mut scene, stone, side)
+        scene.pop_mat()
+        let m = guardian_transform(statue)
+        let x = m.m[12]
+        let z = m.m[14]
+        scene.blocks.push(raohe.geometry.Block { x, z, w: 1.114, d: 1.124 })
+        scene.contacts.push(raohe.geometry.ContactShadow { x, z, w: 1.45, d: 1.51, alpha: 0.93 })
+        scene.occluders.push(raohe.core.Aabb { min: raohe.core.v3(x - 0.47, 0.0, z - 0.47), max: raohe.core.v3(x + 0.47, 0.55, z + 0.47) })
+        scene.add_lamp(raohe.geometry.Lamp {
+            x: x - side * 0.82, y: 2.55, z: z + 1.273, color: 0xdde9ff, power: 3.75, radius: 3.67, fixture: true, haze: false
+        })
+    }
+    scene.key = key
+    mats
+}
+
+priv fn lion_pedestal(mut scene: raohe.geometry.SceneBuilder, m: LionPedestalStone, side: f32) {
+    temple_detail(mut scene, GUARDIAN_ZONE, 0)
+    for (lo, hi, w, d, stone) in LION_PEDESTAL_COURSES {
+        let mat = if stone == 0 { m.foot } else if stone == 1 { m.trim } else { m.body }
+        raohe.geometry.add_chamfer_box(mut scene, raohe.core.v3(0.0, 0.5 * (lo + hi), 0.0), raohe.core.v3(w, hi - lo, d), 0.008, mat)
+    }
+    temple_detail(mut scene, GUARDIAN_ZONE, 1)
+    lion_footing(mut scene, m.body, side)
+    for i in 0..4 {
+        // The die is .91 by .937, so the end faces stand .455 out.
+        let z: f32 = if i % 2 == 0 { 0.4685 } else { 0.455 }
+        scene.push_trs(raohe.core.v3(0.0, 0.245, 0.0), raohe.core.v3(0.0, i.to_f32() * raohe.core.PI * 0.5, 0.0), raohe.core.v3(1.0, 1.0, 1.0))
+        lion_relief(mut scene, m, z)
+        scene.pop_mat()
+    }
+}
+
+// Raised border, cloud vines and a shallow lotus on one face of the die.
+priv fn lion_relief(mut scene: raohe.geometry.SceneBuilder, m: LionPedestalStone, z: f32) {
+    temple_detail(mut scene, GUARDIAN_ZONE, 1)
+    for j in TEMPLE_SIDES {
+        raohe.geometry.add_chamfer_box(mut scene, raohe.core.v3(0.0, 0.088 * j, z), raohe.core.v3(0.802, 0.011, 0.012), 0.003, m.trim)
+        raohe.geometry.add_chamfer_box(mut scene, raohe.core.v3(0.391 * j, 0.0, z), raohe.core.v3(0.011, 0.176, 0.012), 0.003, m.trim)
+    }
+    temple_detail(mut scene, GUARDIAN_ZONE, 2)
+    for j in TEMPLE_SIDES {
+        let vine = Vec.with_capacity<raohe.core.Vec3>(17)
+        for t in 0..17 {
+            let k = t.to_f32()
+            vine.push(raohe.core.v3(j * (0.052 + k * 0.019), 0.035 * (k * 0.494).sin(), z))
+        }
+        let spine = temple_spine(vine, 1, raohe.core.v3(0.0, 0.0, 1.0), .None)
+        temple_skin(mut scene, spine, 5, m.trim) { _, t => 0.0092 * (1.15 - 0.6 * t) }
+        for a in 0..4 {
+            let bend: f32 = if a % 2 == 0 { -1.0 } else { 1.0 }
+            temple_ellipsoid(mut scene, vine[2 + a * 3], raohe.core.v3(0.042, 0.015, 0.012), raohe.core.v3(0.0, 0.0, 0.72 * j * bend), 8, 4, m.body)
+        }
+        // The vine ends in a cloud curl.
+        temple_cloud(mut scene, raohe.core.v3(j * 0.349, -0.012, z), 0.048, j, m.trim)
+    }
+    for j in 0..7 {
+        let a = (j.to_f32() - 3.0) * 0.48
+        let (s, c) = a.sin_cos()
+        temple_ellipsoid(mut scene, raohe.core.v3(0.047 * s, 0.044 * c - 0.021, z + 0.002), raohe.core.v3(0.017, 0.04, 0.015),
+                         raohe.core.v3(0.0, 0.0, -a), 8, 4, m.trim)
+    }
+    temple_ellipsoid(mut scene, raohe.core.v3(0.0, -0.025, z + 0.008), raohe.core.v3(0.051, 0.02, 0.014), raohe.core.Vec3 {}, 10, 6, m.body)
+}
+
+// Toes, ball and cub each press a different patch into the cap. The cap is a
+// grid so that this shading survives oblique views and needs no blending.
+priv fn lion_footing(mut scene: raohe.geometry.SceneBuilder, mat: u16, side: f32) {
+    let ball: f32 = if side > 0.0 { -0.175 } else { 0.024 }
+    let ball_z: f32 = if side > 0.0 { 0.263 } else { 0.275 }
+    let ball_w: f32 = if side > 0.0 { 0.165 } else { 0.309 }
+    temple_patch(mut scene, 22, 22, mat) { u, v =>
+        let x = (u - 0.5) * 0.9
+        let z = (0.5 - v) * 0.94
+        let open = lion_press(x, z + 0.085, 0.481, 0.39, 0.88)
+        open *= lion_press(x - 0.228, z - 0.025, 0.145, 0.231, 0.82) * lion_press(x + 0.228, z - 0.025, 0.145, 0.231, 0.82)
+        open *= lion_press(x - side * 0.175, z - 0.251, 0.151, 0.155, 0.89) * lion_press(x - ball, z - ball_z, ball_w, 0.153, 0.85)
+        TempleVertex { p: raohe.core.v3(x, 0.5508, z), u, v, ao: open.max(0.08) }
+    }
+}
+
+// Openness left by one soft elliptical contact.
+priv fn lion_press(x: f32, z: f32, rx: f32, rz: f32, density: f32) -> f32 {
+    let r = ((x / (rx * 0.9)) * (x / (rx * 0.9)) + (z / (rz * 0.94)) * (z / (rz * 0.94))).sqrt()
+    1.0 - density * (1.0 - raohe.core.smoothstep(0.35, 1.0, r))
+}

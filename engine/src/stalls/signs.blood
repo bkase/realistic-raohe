@@ -1,0 +1,176 @@
+namespace raohe.stalls
+
+// The Wave 2 menu numbering and the original 4x4 food.webp contact sheet
+// have different orders. Keep the crop beside its dish, independent of ID.
+priv struct Menu {
+    title: str, alt: str, subtitle: str, item: str, price: str, other: str, cost: str
+    bg: u32, fg: u32, accent: u32, light: u32, cell: u32
+}
+
+priv fn menu_for(id: u32) -> Menu {
+    match id {
+        0 => Menu { title: "福州世祖胡椒餅", alt: "老街胡椒餅", subtitle: "炭火現烤",
+            item: "招牌胡椒餅", price: "65", other: "黑胡椒鮮肉", cost: "65",
+            bg: 0x201b16, fg: 0xffdb5b, accent: 0xbd3729, light: 0xff9d3c, cell: 0 },
+        1 => Menu { title: "蚵仔煎", alt: "海味蚵仔煎", subtitle: "東石鮮蚵",
+            item: "蚵仔煎", price: "85", other: "雞蛋煎", cost: "65",
+            bg: 0xeee6c9, fg: 0xc7241a, accent: 0x163d6d, light: 0xffe1bf, cell: 1 },
+        2 => Menu { title: "烤魷魚", alt: "大魷魚串燒", subtitle: "現點現烤",
+            item: "炭烤魷魚", price: "150", other: "鹽烤肉串", cost: "45",
+            bg: 0x74131b, fg: 0xfff2ac, accent: 0x191016, light: 0xff5143, cell: 3 },
+        3 => Menu { title: "酥炸臭豆腐", alt: "阿婆臭豆腐", subtitle: "下港老店",
+            item: "酥炸臭豆腐", price: "65", other: "麻辣臭豆腐", cost: "90",
+            bg: 0xf6bc18, fg: 0x201b25, accent: 0xb00b1a, light: 0xffb02a, cell: 2 },
+        4 => Menu { title: "牛肉麵", alt: "家傳牛肉麵", subtitle: "老張紅燒",
+            item: "紅燒牛肉麵", price: "180", other: "牛肉湯麵", cost: "100",
+            bg: 0x841a10, fg: 0xffdb84, accent: 0x232226, light: 0xff4e27, cell: 6 },
+        5 => Menu { title: "現切水果", alt: "台灣鮮果", subtitle: "鮮切現榨",
+            item: "綜合水果", price: "100", other: "西瓜汁", cost: "60",
+            bg: 0x007745, fg: 0xffef8d, accent: 0x015438, light: 0x53eba0, cell: 9 },
+        6 => Menu { title: "珍珠奶茶", alt: "黑糖珍珠", subtitle: "手搖茶飲",
+            item: "黑糖珍奶", price: "65", other: "四季春茶", cost: "35",
+            bg: 0x02434a, fg: 0xf6edc3, accent: 0xaa381f, light: 0x50ffce, cell: 11 },
+        7 => Menu { title: "糖葫蘆", alt: "草莓糖葫蘆", subtitle: "傳統手作",
+            item: "草莓糖葫蘆", price: "100", other: "番茄糖葫蘆", cost: "60",
+            bg: 0xdb3c60, fg: 0xfff1c6, accent: 0x9a1529, light: 0xff5c92, cell: 10 },
+        8 => Menu { title: "大腸包小腸", alt: "烤香腸", subtitle: "純豬肉",
+            item: "大腸包小腸", price: "80", other: "烤香腸", cost: "50",
+            bg: 0xd62c18, fg: 0xffed96, accent: 0x311d12, light: 0xff411f, cell: 4 },
+        9 => Menu { title: "藥燉排骨", alt: "古早味滷肉飯", subtitle: "阿嬤的",
+            item: "藥燉排骨", price: "100", other: "滷肉飯", cost: "45",
+            bg: 0xf2e2b8, fg: 0x331912, accent: 0x891a12, light: 0xffc781, cell: 5 },
+        10 => Menu { title: "豪大大雞排", alt: "黃金雞排", subtitle: "現炸酥脆",
+            item: "招牌大雞排", price: "100", other: "香辣雞排", cost: "100",
+            bg: 0xf6b421, fg: 0x5a1a37, accent: 0xb12413, light: 0xffad1f, cell: 6 },
+        11 => Menu { title: "蔥油餅", alt: "車輪餅", subtitle: "宜蘭手作",
+            item: "蔥油餅", price: "45", other: "車輪餅", cost: "25",
+            bg: 0xf7eabf, fg: 0x125728, accent: 0xc13918, light: 0xc5ffa7, cell: 7 },
+        _ => Menu { title: "剉冰", alt: "手作芋圓", subtitle: "冰品專賣",
+            item: "芒果雪花冰", price: "150", other: "芋圓剉冰", cost: "80",
+            bg: 0xdcefd8, fg: 0x15569a, accent: 0xea6626, light: 0xcafaff, cell: 12 }
+    }
+}
+
+priv fn glyph(mut job: raohe.geometry.SignJob, text: str, x: f32, y: f32, size: f32,
+              color: u32, vertical: bool = false, rotation: f32 = 0.0) {
+    job.glyphs.push(raohe.geometry.GlyphRun { text: text.clone(), x, y, size, color, vertical, rotation })
+}
+
+priv fn row(mut job: raohe.geometry.SignJob, label: str, price: str, detail: str = "") {
+    job.rows.push(raohe.geometry.MenuRow { label: label.clone(), price: price.clone(), detail: detail.clone() })
+}
+
+priv fn print_sign(mut s: raohe.geometry.SceneBuilder, move job: raohe.geometry.SignJob, intensity: f32) -> u16 {
+    job.id = s.sign_jobs.len().to_u32()
+    let m = raohe.MaterialDef { tex_source: 1, tex_layer: job.id, roughness: 0.42, porosity: 0.14,
+        wet_coat_strength: 0.56, shader_mode: if intensity > 0.65 { 6 } else { 0 },
+        emissive: v(intensity, intensity * 0.97, intensity * 0.88), emissive_mirror_scale: 1.5 }
+    s.sign_jobs.push(move job)
+    s.materials.add(m)
+}
+
+@derive(Copy)
+priv struct Signs {
+    marquee: u16, alternate: u16, board: u16, crop: u16, price: u16, vertical: u16, light: u32
+}
+
+priv fn shop_signs(mut s: raohe.geometry.SceneBuilder, id: u32) -> Signs {
+    let m = menu_for(id)
+    let main = raohe.geometry.SignJob { id: 0, width: 1152, height: 256, background: m.bg,
+        foreground: m.fg, accent: m.accent, menu: .Some(id) }
+    if id == 0 {
+        glyph(mut main, "福州", 163.0, 92.0, 64.0, 0xf6d151)
+        glyph(mut main, "世祖", 163.0, 162.0, 64.0, 0xf6d151)
+        glyph(mut main, "饒河街　炭火現烤", 663.0, 30.0, 33.0, 0xf8cb58)
+        glyph(mut main, m.title, 663.0, 141.0, 121.0, m.fg)
+        for x in [37.0f32, 1115.0f32] { glyph(mut main, "手工現烤", x, 128.0, 45.0, 0xe5a537, true) }
+    } else {
+        glyph(mut main, m.subtitle, 116.0, 128.0, 47.0, m.accent, true)
+        glyph(mut main, m.title, 645.0, 121.0, 163.0, m.fg)
+    }
+    let alt = raohe.geometry.SignJob { id: 0, width: 1024, height: 224, background: m.accent,
+        foreground: 0xfff6d3, accent: m.bg, menu: .Some(id) }
+    glyph(mut alt, m.alt, 437.0, 108.0, 123.0, 0xfff6d3)
+    glyph(mut alt, "$$${m.price}", 898.0, 109.0, 76.0, 0xffce6a)
+    let menu = raohe.geometry.SignJob { id: 0, width: 512, height: 256, background: 0xfff1cf,
+        foreground: 0x261613, accent: m.accent, menu: .Some(id) }
+    // Reserve the left portion for the separate, inset photo quad.
+    menu.photo = .Some(if id == 10 { 16 + m.cell } else { m.cell })
+    glyph(mut menu, m.subtitle, 375.0, 37.0, 33.0, m.accent)
+    glyph(mut menu, m.item, 375.0, 99.0, 41.0, 0x261613)
+    glyph(mut menu, "$$${m.price}", 375.0, 165.0, 62.0, 0xb22116)
+    glyph(mut menu, "${m.other}  ${m.cost}元", 375.0, 224.0, 24.0, 0x411c13)
+    row(mut menu, m.item, m.price, m.subtitle)
+    row(mut menu, m.other, m.cost)
+    let price = raohe.geometry.SignJob { id: 0, width: 640, height: 384,
+        background: if id == 0 { 0xfffffb } else if id % 2 == 0 { 0xfff3dd } else { 0xffde42 },
+        foreground: 0x201b1a, accent: 0xbd3729, menu: .Some(id) }
+    if id == 0 {
+        glyph(mut price, "福州", 102.0, 228.0, 60.0, 0xbd3729)
+        glyph(mut price, "$$ 65", 376.0, 138.0, 181.0, 0x201b1a)
+        glyph(mut price, "一個 ／ 每日現烤", 391.0, 307.0, 41.0, 0x201b1a)
+    } else {
+        glyph(mut price, m.item, 320.0, 79.0, 91.0, 0x201b1a, false, -0.046)
+        glyph(mut price, "$$${m.price}", 320.0, 219.0, 162.0, 0xc81913, false, -0.046)
+        glyph(mut price, "${m.other}  ${m.cost}元", 320.0, 342.0, 38.0, 0x30272c)
+    }
+    let banner = raohe.geometry.SignJob { id: 0, width: 192, height: 544, background: m.accent,
+        foreground: 0xfff4c6, accent: m.fg, menu: .Some(id) }
+    glyph(mut banner, m.title, 96.0, 272.0, 80.0, 0xfff4c6, true)
+    Signs { marquee: print_sign(mut s, move main, 1.48), alternate: print_sign(mut s, move alt, 1.07),
+        board: print_sign(mut s, move menu, 0.63),
+        // There is no cutlet in food.webp. Use the fried crust in cooking.webp.
+        crop: photo(mut s, if id == 10 { 1 } else { 0 }, m.cell, true), price: print_sign(mut s, move price, 0.34),
+        vertical: print_sign(mut s, move banner, 0.39), light: m.light }
+}
+
+priv fn menu_board(mut s: raohe.geometry.SceneBuilder, signs: Signs, p: raohe.core.Vec3, w: f32, h: f32, yaw: f32 = 0.0, tilt: f32 = 0.0) {
+    pose(mut s, p, yaw, tilt)
+    face(mut s, signs.board, v(0.0, 0.0, 0.0), w, h)
+    face(mut s, signs.crop, v(-0.262 * w, 0.0, 0.001), 0.424 * w, 0.86 * h)
+    s.pop_mat()
+}
+
+priv fn cart_signs(mut s: raohe.geometry.SceneBuilder, k: Kit, st: raohe.world.Stall, h: f32, lid: f32, signs: Signs, title: u16) {
+    // Keep the bright apron panels in the long view and in puddles,
+    // independent of the tier left by the previous counter fitting.
+    s.key.lod_tier = 0
+    let front = st.d * 0.5
+    let w = st.w
+    if st.index % 3 == 0 {
+        face(mut s, title, v(0.0, 0.467, front + 0.003), w * 0.657, 0.471)
+        lamp(mut s, v(0.0, 0.445, front + 0.065), 0xff7947, 0.61, 1.87)
+    } else {
+        let dx: f32 = if st.index % 3 == 1 { -0.487 } else { 0.0 }
+        menu_board(mut s, signs, v(dx, 0.457, front + 0.009), 0.943, 0.486)
+        if dx != 0.0 { face(mut s, title, v(0.553, 0.461, front + 0.009), 1.039, 0.31) }
+        for a in SIDES { slab(mut s, k.dark, v(dx + a * 0.434, 0.683, front + 0.015), 0.032, 0.073, 0.019) }
+    }
+    if st.center {
+        pose(mut s, v(0.0, 0.467, -front - 0.014), PI)
+        face(mut s, title, v(0.0, 0.0, 0.0), w * 0.723, 0.46)
+        s.pop_mat()
+        for a in SIDES {
+            menu_board(mut s, signs, v(a * (w * 0.5 - 0.023), 0.466, -0.268), 0.787, 0.422, a * PI * 0.5)
+        }
+    }
+    s.key.lod_tier = 1
+    let display = -w * 0.5 + 0.575
+    pose(mut s, v(display - 0.091, h + 0.138, front - 0.038), 0.0, 0.0, st.index.to_f32().sin() * 0.036)
+    slab(mut s, k.cane, v(0.0, 0.0, 0.0), 0.241, 0.166, 0.006)
+    face(mut s, signs.price, v(0.0, 0.0, 0.004), 0.236, 0.159)
+    for a in SIDES { slab(mut s, k.paper, v(a * 0.092, 0.075, 0.01), 0.035, 0.036, 0.004) }
+    s.pop_mat()
+    if st.index % 3 == 2 {
+        pose(mut s, v(display, lid + 0.137, front - 0.352), 0.0, -0.155)
+        slab(mut s, k.ink, v(0.0, 0.0, 0.0), 0.539, 0.261, 0.023)
+        menu_board(mut s, signs, v(0.0, 0.0, 0.013), 0.519, 0.242)
+        s.pop_mat()
+    }
+    let x = w * 0.5 - 0.558
+    pose(mut s, v(x, h + 0.148, front + 0.013), 0.0, -0.214)
+    slab(mut s, k.dark, v(0.0, 0.0, 0.0), 0.559, 0.301, 0.017)
+    menu_board(mut s, signs, v(0.0, 0.0, 0.01), 0.539, 0.287)
+    s.pop_mat()
+    rod(mut s, k.steel, v(x, h + 0.077, front - 0.134), v(x, h + 0.165, front - 0.006), 0.012)
+}

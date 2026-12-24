@@ -1,0 +1,184 @@
+namespace raohe.lighting
+
+priv const SHADOW_NEAR: f32 = 0.105
+priv const SHADOW_FAR: f32 = 7.45
+priv const REFRESH: [u32; 4] = [12, 18, 26, 36]
+
+pub struct ShadowSlot {
+    pub lamp_id: u32 = 0
+    pub view_proj: raohe.core.Mat4
+    pub rect: raohe.core.Vec4
+    priv owner: u64 = 0
+}
+
+/// All light IDs are one-based. Zero means no light or no shadow. The
+/// render list uses zero-based tile indices, valid for update's return count.
+/// Each metadata row has 8 vec4s, in order: four columns of view-projection,
+/// UV origin/extent, position/ID, near/far/inverse tile/inverse atlas,
+/// and safe UV min/max for depth comparisons.
+pub struct ShadowAtlas {
+    pub tile_size: u32
+    pub slots: Vec<ShadowSlot>
+    pub render: [u32; 2] = [0; 2]
+    pub metadata: Vec<f32>
+    pub light_slots: Vec<u8>
+    pub table_dirty: bool = false
+    // Adapter for the current four-column uLightTable. Each lamp row holds
+    // position/radius, intensity/slot, half-axis/source radius and cone.
+    pub shader_lights: Vec<f32>
+    priv fixtures: Vec<raohe.geometry.Fixture>
+    priv elapsed: u32 = 0
+    priv projection: raohe.core.Mat4
+}
+
+pub fn ShadowAtlas.new(mobile: bool, lamps: [raohe.geometry.Lamp], fixtures: [raohe.geometry.Fixture]) -> ShadowAtlas {
+    let a = ShadowAtlas {
+        tile_size: if mobile { 256 } else { 512 }, slots: Vec.with_capacity(16),
+        metadata: Vec.filled(16 * 32, 0.0), light_slots: Vec.zeroed_u8(lamps.len() + 1),
+        shader_lights: Vec.filled((lamps.len() + 1) * 16, 0.0),
+        fixtures: Vec.with_capacity(fixtures.len()),
+        projection: raohe.core.perspective(raohe.core.deg_to_rad(122.0), 1.0, SHADOW_NEAR, SHADOW_FAR)
+    }
+    for slot in 0..16 {
+        let rect = raohe.core.v4((slot % 4).to_f32() * 0.25, (slot / 4).to_f32() * 0.25, 0.25, 0.25)
+        a.slots.push(ShadowSlot { view_proj: raohe.core.identity(), rect })
+    }
+    for i in 0..lamps.len() {
+        let l = lamps[i]
+        let k = (i + 1) * 16
+        let power = l.power * (if l.fixture { 1.57 } else { 1.0 })
+        let intensity = raohe.core.hex_to_linear_rgb(l.color).scaled(power)
+        a.shader_lights[k] = l.x
+        a.shader_lights[k + 1] = l.y
+        a.shader_lights[k + 2] = l.z
+        a.shader_lights[k + 3] = l.radius
+        a.shader_lights[k + 4] = intensity.x
+        a.shader_lights[k + 5] = intensity.y
+        a.shader_lights[k + 6] = intensity.z
+        a.shader_lights[k + 11] = if l.fixture { 0.065 } else { 0.04 }
+        a.shader_lights[k + 12] = if l.fixture { 1.0 } else { 0.0 }
+    }
+    for f in fixtures {
+        let id = f.lamp_index.to_u64() + 1
+        if id > lamps.len() || a.light_slots[id] != 0 { continue }
+        a.light_slots[id] = 1
+        a.fixtures.push(raohe.geometry.Fixture { lamp_index: f.lamp_index })
+    }
+    for f in a.fixtures { a.light_slots[f.lamp_index.to_u64() + 1] = 0 }
+    a
+}
+
+priv fn horizontal_dist2(a: ShadowAtlas, i: u64, eye: raohe.core.Vec3) -> f32 {
+    let k = (a.fixtures[i].lamp_index.to_u64() + 1) * 16
+    let x = a.shader_lights[k] - eye.x
+    let z = a.shader_lights[k + 2] - eye.z
+    x * x + z * z
+}
+
+priv fn evict(mut a: ShadowAtlas, slot: u64) {
+    let id = a.slots[slot].lamp_id.to_u64()
+    if id == 0 { return }
+    let index = a.slots[slot].owner
+    a.fixtures[index].slot = -1
+    a.light_slots[id] = 0
+    a.shader_lights[id * 16 + 7] = 0.0
+    a.slots[slot].lamp_id = 0
+    a.slots[slot].view_proj = raohe.core.identity()
+    for j in 0..32 { a.metadata[slot * 32 + j] = 0.0 }
+    a.table_dirty = true
+}
+
+priv fn assign_tile(mut a: ShadowAtlas, slot: u64, index: u64) {
+    evict(mut a, slot)
+    let id = a.fixtures[index].lamp_index.to_u64() + 1
+    let k = 16 * id
+    let pos = raohe.core.v3(a.shader_lights[k], a.shader_lights[k + 1], a.shader_lights[k + 2])
+    let view = raohe.core.look_at(pos, pos.sub(raohe.core.v3(0.0, 1.0, 0.0)), raohe.core.v3(0.0, 0.0, -1.0))
+    let vp = raohe.core.mul(a.projection, view)
+    let rect = a.slots[slot].rect
+    a.slots[slot] = ShadowSlot { lamp_id: id.to_u32(), owner: index, view_proj: vp, rect }
+    a.fixtures[index].slot = slot.to_i32()
+    a.light_slots[id] = (slot + 1).to_u8()
+    a.shader_lights[k + 7] = (slot + 1).to_f32()
+    a.table_dirty = true
+    let p = slot * 32
+    for j in 0..16 { a.metadata[p + j] = vp.m[j] }
+    a.metadata[p + 16] = rect.x
+    a.metadata[p + 17] = rect.y
+    a.metadata[p + 18] = rect.z
+    a.metadata[p + 19] = rect.w
+    a.metadata[p + 20] = pos.x
+    a.metadata[p + 21] = pos.y
+    a.metadata[p + 22] = pos.z
+    a.metadata[p + 23] = id.to_f32()
+    let texel: f32 = 0.25 / a.tile_size.to_f32()
+    a.metadata[p + 24] = SHADOW_NEAR
+    a.metadata[p + 25] = SHADOW_FAR
+    a.metadata[p + 26] = 4.0 * texel
+    a.metadata[p + 27] = texel
+    a.metadata[p + 28] = rect.x + 1.5 * texel
+    a.metadata[p + 29] = rect.y + 1.5 * texel
+    a.metadata[p + 30] = rect.x + rect.z - 1.5 * texel
+    a.metadata[p + 31] = rect.y + rect.w - 1.5 * texel
+}
+
+// A full atlas requires a squared-distance improvement greater than 1.
+// This prevents similar-distance lights from continually trading places.
+priv fn available_slot(a: ShadowAtlas, eye: raohe.core.Vec3) -> (u64, f32) {
+    let far: f32 = -1.0
+    let index: u64 = 0
+    for slot in 0..16 {
+        if a.slots[slot].lamp_id == 0 { return (slot, 36.0) }
+        let d2 = horizontal_dist2(a, a.slots[slot].owner, eye)
+        if d2 > far {
+            index = slot
+            far = d2
+        }
+    }
+    (index, (far - 1.0).min(36.0))
+}
+
+/// Call once per frame. Newly assigned slots always appear in render on
+/// the same tick. Only the highest desktop tier may fill two tiles.
+pub fn ShadowAtlas.update(mut a: ShadowAtlas, eye: raohe.core.Vec3, quality: u32) -> u32 {
+    a.table_dirty = false
+    let cadence = REFRESH[std.num.min(quality, 3).to_u64()]
+    a.elapsed = std.num.min(a.elapsed + 1, 36)
+    for slot in 0..16 {
+        if a.slots[slot].lamp_id == 0 { continue }
+        let i = a.slots[slot].owner
+        if horizontal_dist2(a, i, eye) > 41.0 {
+            evict(mut a, slot)
+        } else {
+            a.fixtures[i].age = std.num.min(a.fixtures[i].age + 1, 1000000)
+        }
+    }
+    let budget: u64 = if quality == 0 && a.tile_size == 512 { 2 } else { 1 }
+    let count: u64 = 0
+    while count < budget {
+        let (free, limit) = available_slot(a, eye)
+        let best: f32 = 0.0
+        let next = a.fixtures.len()
+        for i in 0..a.fixtures.len() {
+            let f = a.fixtures[i]
+            if f.slot >= 0 && a.elapsed < cadence { continue }
+            let d2 = horizontal_dist2(a, i, eye)
+            if d2 >= 36.0 || (f.slot < 0 && d2 >= limit) { continue }
+            let age: f32 = if f.slot < 0 { 90.0 } else { f.age.to_f32() }
+            let priority = age / (2.1 + d2)
+            if priority > best {
+                next = i
+                best = priority
+            }
+        }
+        if next == a.fixtures.len() { break }
+        let is_new = a.fixtures[next].slot < 0
+        if is_new { assign_tile(mut a, free, next) }
+        a.render[count] = a.fixtures[next].slot.to_u32()
+        a.fixtures[next].age = 0
+        a.elapsed = 0
+        count += 1
+        if !is_new { break }
+    }
+    count.to_u32()
+}

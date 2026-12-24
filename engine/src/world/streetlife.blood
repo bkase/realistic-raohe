@@ -1,0 +1,256 @@
+// What hangs over the street and what people leave on it: service drops,
+// festoons and silk lanterns, street lamps, portable barricades and the
+// potted plants tended outside the smaller shops.
+namespace raohe.world
+
+/// Slack in each conductor is independent, and later drops cross at random.
+priv fn ArchKit.service_drops(mut k: ArchKit) {
+    let m = k.m
+    for s in ARCH_SIDES {
+        for j in 0..5 {
+            let x = s * k.random(3.984, 5.241)
+            let y = k.random(4.35, 8.621)
+            for i in 0..5 {
+                let z = -(i.to_f32()) * 13.411
+                let dip = k.random(0.31, 0.921)
+                let r = k.random(0.011, 0.029)
+                k.pipe(m.cable, [raohe.core.v3(x, y, z), raohe.core.v3(x + s * 0.061, y - dip, z - 6.476), raohe.core.v3(x, y, z - 13.411)], r, 5, 7)
+                if j >= 2 { continue }
+                k.beam(m.cast, raohe.core.v3(x, y, z), raohe.core.v3(s * 6.258, y + 0.138, z), 0.036)
+                // Reel insulator where the conductor is dead-ended.
+                k.post(m.cream, x, y + 0.035, z, 0.032, 0.03)
+                k.post(m.cream, x, y - 0.012, z, 0.032, 0.03)
+            }
+        }
+    }
+    for _ in 0..21 {
+        let z = k.random(-65.55, -1.868)
+        let y = k.random(5.6, 12.46)
+        let sag = k.random(0.76, 1.791)
+        let drift = k.random(-3.246, 3.246)
+        let j: f32 = 0.0
+        while j < k.random(1.6, 4.51) {
+            let slack = sag + k.random(-0.246, 0.288)
+            let r = k.random(0.009, 0.023)
+            k.pipe(m.cable, [raohe.core.v3(-5.802, y + j * 0.084, z), raohe.core.v3(0.0, y - slack + j * 0.071, z + drift * 0.548),
+                             raohe.core.v3(5.819, y - 0.521 + j * 0.095, z + drift)], r, 5, 7)
+            j += 1.0
+        }
+    }
+}
+
+/// Sporadic strings of lamps and lanterns rather than a uniform canopy.
+priv fn ArchKit.festoons(mut k: ArchKit) {
+    let m = k.m
+    let spots: [f32; 6] = [-3.66, -13.48, -26.82, -38.48, -51.85, -63.72]
+    for n in 0..6 {
+        let height = k.random(4.26, 4.884)
+        let sag = k.random(0.45, 0.814)
+        let run: Vec<raohe.core.Vec3> = []
+        for i in 0..15 {
+            let f = i.to_f32()
+            let t = f / 7.0 - 1.0
+            let x = (f - 7.0) * 0.814
+            let y = height - sag * (1.0 - t * t)
+            let z = spots[n] + 0.098 * f
+            run.push(raohe.core.v3(x, y, z))
+            if i > 0 && i < 14 && i % 2 == 0 && n % 3 != 1 {
+                let size = k.random(0.267, 0.43)
+                k.lantern(x, y - size * 0.779, z, size, false)
+                k.rod(m.cable, raohe.core.v3(x, y, z), raohe.core.v3(x, y - size * 0.387, z), 0.008)
+                if i % 4 == 0 { k.light(x, y - 0.41, z, 0xff3d11, 0.93, 3.12) }
+            } else {
+                k.post(m.black, x, y - 0.055, z, 0.018, 0.1)
+                k.post(m.brass, x, y - 0.1, z, 0.02, 0.024)
+                k.bulb(if n % 2 == 1 { m.led_cool } else { m.filament }, x, y - 0.139, z, 0.045)
+            }
+        }
+        k.pipe(m.cable, run, 0.012, 6, 2)
+    }
+}
+
+/// Concrete-era poles on the crossing and their high luminaires.
+priv fn ArchKit.crossing_poles(mut k: ArchKit) {
+    let m = k.m
+    for s in ARCH_SIDES {
+        let pole: f32 = if s < 0.0 { -13.6 } else { 19.8 }
+        k.push(pole, 0.0, 4.223, 0.0)
+        k.post(m.cast, 0.0, 4.27, 0.0, 0.095, 8.54)
+        k.post(m.cast, 0.0, 0.2, 0.0, 0.14, 0.4)
+        k.eased(m.zinc, 0.0, 1.5, 0.1, 0.16, 0.34, 0.05, 0.006)
+        k.pipe(m.cast, [raohe.core.v3(0.0, 7.641, 0.0), raohe.core.v3(0.0, 8.198, 0.41), raohe.core.v3(0.0, 8.421, 1.668), raohe.core.v3(0.0, 8.423, 2.242)], 0.06, 9, 5)
+        k.eased(m.cast, 0.0, 8.438, 2.243, 0.498, 0.149, 1.376, 0.03)
+        k.box(m.tube, 0.0, 8.35, 2.244, 0.446, 0.031, 1.328)
+        k.pop()
+        k.block(pole, 4.223, 0.272, 0.272)
+        k.light(pole, 8.11, 6.473, 0xffebbf, 5.46, 10.4)
+        for i in 0..4 {
+            let f = i.to_f32()
+            k.pipe(m.cable, [raohe.core.v3(pole, 7.94 - f * 0.103, 4.223), raohe.core.v3(s * 10.8, 7.487 - f * 0.119, 11.296), raohe.core.v3(s * 8.48, 8.477 - f * 0.119, 19.0)], 0.021, 5, 7)
+        }
+    }
+}
+
+/// Two generations of street lamp. The older one gives the awning an amber
+/// edge; the replacement LED opposite casts colder light.
+priv fn ArchKit.street_lamps(mut k: ArchKit) {
+    let m = k.m
+    let hazard = k.paint(0xca8d25, 0.46, 0.1)
+    for s in ARCH_SIDES {
+        let old = s < 0.0
+        let x: f32 = if old { -6.69 } else { 6.92 }
+        let z = 9.12 + s * 0.29
+        let y: f32 = if old { 5.72 } else { 6.05 }
+        let color: u32 = if old { 0xffd0a0 } else { 0xc4e3ff }
+        k.push(x, 0.0, z, 0.0)
+        k.post(m.cast, 0.0, y * 0.5, 0.0, 0.077, y)
+        k.post(m.black, 0.0, 0.272, 0.0, 0.116, 0.544)
+        k.eased(m.cast, 0.0, 0.02, 0.0, 0.36, 0.04, 0.36, 0.01)
+        for t in ARCH_SIDES { for u in ARCH_SIDES { k.post(m.zinc, t * 0.14, 0.055, u * 0.14, 0.016, 0.035) } }
+        for j in 0..6 { k.post(if j % 2 == 1 { hazard } else { m.black }, 0.0, 0.612 + 0.156 * j.to_f32(), 0.0, 0.079, 0.154) }
+        k.pipe(m.cast, [raohe.core.v3(0.0, y - 0.64, 0.0), raohe.core.v3(-s * 0.3, y - 0.06, 0.0), raohe.core.v3(-s * 0.97, y + 0.14, 0.0), raohe.core.v3(-s * 2.67, y + 0.14, 0.0)], 0.045, 9, 5)
+        k.rod(m.cast, raohe.core.v3(0.0, y - 0.793, 0.0), raohe.core.v3(-1.68 * s, y + 0.139, 0.0), 0.018)
+        k.eased(m.cast, -s * 2.74, y + 0.08, 0.0, 1.063, 0.169, 0.446, 0.05)
+        for j in 0..7 { k.box(m.cast, -s * 2.74 + (j.to_f32() - 3.0) * 0.11, y + 0.175, 0.0, 0.018, 0.04, 0.38) }
+        // LED modules in a grid, or one prismatic refractor.
+        let lit = k.glow(color, 14.0, 1.0)
+        if old {
+            k.eased(lit, -s * 2.74, y - 0.016, 0.0, 0.8, 0.05, 0.33, 0.02)
+        } else {
+            k.box(m.black, -s * 2.74, y - 0.008, 0.0, 0.94, 0.012, 0.38)
+            for i in 0..8 {
+                for j in 0..3 { k.box(lit, -s * 2.74 + (i.to_f32() - 3.5) * 0.112, y - 0.018, (j.to_f32() - 1.0) * 0.11, 0.074, 0.012, 0.074) }
+            }
+        }
+        k.pop()
+        k.fixture(x - s * 2.74, y - 0.19, z, color, if old { 16.5 } else { 19.2 }, 11.0)
+        k.block(x, z, 0.25, 0.25)
+    }
+}
+
+/// Everything strung or bracketed above the street, in draw order.
+pub fn ArchKit.overhead(mut k: ArchKit) {
+    k.service_drops()
+    k.festoons()
+    k.crossing_poles()
+    k.street_lamps()
+}
+
+/// Portable pedestrian-zone rails, clear of the two walking lines.
+priv fn ArchKit.barricades(mut k: ArchKit) {
+    let m = k.m
+    let job = k.sign_job(688, 164, 0xc8c5b3, 0x525046, [
+        arch_glyph("徒", 172.0, 84.0, 122.0, 0x971619), arch_glyph("步", 344.0, 84.0, 122.0, 0x971619), arch_glyph("區", 516.0, 84.0, 122.0, 0x971619)
+    ])
+    let print = k.mat(raohe.MaterialDef {
+        emissive: raohe.core.v3(0.095, 0.095, 0.095), roughness: 0.34, metallic: 0.2, wet_coat_strength: 0.9, tex_source: 1, tex_layer: job
+    })
+    let rails: [(f32, f32, f32); 2] = [(-3.209, 1.392, -0.177), (3.343, 0.941, 0.131)]
+    for r in rails {
+        let (x, z, yaw) = r
+        k.push(x, 0.0, z, yaw)
+        k.eased(m.zinc, 0.0, 0.559, 0.0, 1.36, 0.324, 0.022, 0.006)
+        k.pipe(m.stainless, [raohe.core.v3(-0.688, 0.088, 0.0), raohe.core.v3(-0.688, 0.86, 0.0), raohe.core.v3(-0.66, 0.985, 0.0), raohe.core.v3(-0.56, 1.02, 0.0),
+                             raohe.core.v3(0.56, 1.02, 0.0), raohe.core.v3(0.66, 0.985, 0.0), raohe.core.v3(0.688, 0.86, 0.0), raohe.core.v3(0.688, 0.088, 0.0)], 0.029, 12, 4)
+        for h in [0.36f32, 0.76] { k.rod(m.stainless, raohe.core.v3(-0.688, h, 0.0), raohe.core.v3(0.688, h, 0.0), 0.014) }
+        for s in ARCH_SIDES {
+            k.push(0.0, 0.559, 0.0, if s < 0.0 { raohe.core.PI } else { 0.0 })
+            k.panel(print, 0.0, 0.0, 0.0125, 1.341, 0.309)
+            for t in ARCH_SIDES { for b in ARCH_SIDES { k.stud(m.stainless, t * 0.633, 0.129 * b, 0.0125, 0.011, 0.006) } }
+            k.pop()
+            k.post(m.stainless, s * 0.688, 0.178, 0.0, 0.046, 0.099)
+            k.pipe(m.stainless, [raohe.core.v3(s * 0.688, 0.034, -0.29), raohe.core.v3(s * 0.688, 0.112, -0.234), raohe.core.v3(s * 0.688, 0.15, 0.0), raohe.core.v3(s * 0.688, 0.112, 0.234),
+                                 raohe.core.v3(s * 0.688, 0.034, 0.29)], 0.028, 9, 4)
+            for b in ARCH_SIDES { k.eased(m.rubber, s * 0.688, 0.021, 0.291 * b, 0.078, 0.04, 0.104, 0.01) }
+        }
+        k.pop()
+        let (sn, cs) = yaw.sin_cos()
+        for s in ARCH_SIDES { k.contact(x + 0.688 * s * cs, z - 0.688 * s * sn, 0.196, 0.858, 0.86) }
+        k.block(x, z, 1.414, 0.527)
+        k.contact(x, z, 1.716, 0.713, 0.53)
+    }
+}
+
+/// Four blades of increasing droop, folded across a pale midrib.
+priv fn ArchKit.leaf(mut k: ArchKit, n: u64) -> u32 {
+    let names: [str; 4] = ["arch_leaf_0", "arch_leaf_1", "arch_leaf_2", "arch_leaf_3"]
+    let greens: [u32; 4] = [0x6f9a6a, 0x628c60, 0x7a9a5c, 0x94a45e]
+    let sags: [f32; 4] = [0.18, 0.48, 0.776, 1.195]
+    let sag = sags[n]
+    // Wet, veined skin from the photographed greens, one strip per half blade.
+    let blade = k.mat(raohe.MaterialDef { tex_source: 2, tex_layer: 2, shader_mode: 3, flags: ARCH_DOUBLE,
+        uv_scale: raohe.core.v2(0.13, 0.31), uv_bias: raohe.core.v2(0.69 + 0.035 * n.to_f32(), 0.011),
+        base_color: raohe.core.hex_to_linear_rgb(greens[n]), roughness: 0.34, porosity: 0.05, wet_coat_strength: 0.72,
+        sss_tint: raohe.core.v3(0.16, 0.42, 0.05) })
+    let rib = k.mat(raohe.MaterialDef { tex_layer: ARCH_UNTEXTURED, flags: ARCH_DOUBLE, ..arch_paint(0xa7bd47, 0.4, 0.0) })
+    k.part(names[n].clone()) { k =>
+        for part in 0..3 {
+            let span: f32 = if part == 2 { 0.07 } else { 1.0 }
+            let lift: f32 = if part == 2 { 0.004 } else { 0.0 }
+            k.skin(if part == 2 { rib } else { blade }, 4, 14, raohe.core.v2(1.0, 1.0)) { u, v =>
+                let rad = 0.091 * (raohe.core.PI * v.clamp(0.0, 1.0)).sin().max(0.0).pow(0.708) + 0.002
+                let b = if part == 0 { u - 1.0 } else if part == 1 { u } else { (u * 2.0 - 1.0) * span }
+                raohe.core.v3(b * rad + 0.107 * v * v, 0.989 * v - sag * v * v + b.abs() * rad * (0.62 - 0.34 * b.abs()) + 0.0035 * b * (v * 23.0 + sag * 9.0).sin() + lift, v * (0.334 + sag * 0.431))
+            }
+        }
+    }
+}
+
+priv fn ArchKit.planter(mut k: ArchKit, x: f32, z: f32, size: f32, tall: bool) {
+    let clay = k.mat(arch_layer(16, 0xf0d6c4, 2.0, 0.6, 0.0, 0.8, 0.7))
+    let soil = k.mat(raohe.MaterialDef { ..arch_layer(3, 0x3a2c20, 5.0, 0.95, 0.0, 0.95, 0.4) })
+    let pot = k.part("arch_pot") { k =>
+        k.grade(clay, 0.3, 0.2)
+        raohe.geometry.add_lathe(mut k.s, raohe.core.Vec3 {}, [
+            raohe.core.v2(0.0, 0.008), raohe.core.v2(0.142, 0.008), raohe.core.v2(0.15, 0.016), raohe.core.v2(0.192, 0.262), raohe.core.v2(0.196, 0.272),
+            raohe.core.v2(0.215, 0.277), raohe.core.v2(0.22, 0.286), raohe.core.v2(0.219, 0.328), raohe.core.v2(0.213, 0.335), raohe.core.v2(0.196, 0.334),
+            raohe.core.v2(0.186, 0.29)
+        ], 24, clay)
+        raohe.geometry.add_lathe(mut k.s, raohe.core.Vec3 {}, [
+            raohe.core.v2(0.0, 0.004), raohe.core.v2(0.205, 0.004), raohe.core.v2(0.226, 0.03), raohe.core.v2(0.218, 0.032), raohe.core.v2(0.2, 0.012), raohe.core.v2(0.13, 0.011)
+        ], 24, clay)
+        k.skin(soil, 14, 3, raohe.core.v2(1.0, 1.0)) { u, v =>
+            let (s, c) = (u * raohe.core.TAU).sin_cos()
+            let r = 0.189 * (1.0 - v)
+            raohe.core.v3(r * s, 0.294 + 0.012 * (u * 25.0).sin() * v * (1.0 - v) + 0.008 * v, r * c)
+        }
+    }
+    k.push(x, 0.0, z, k.wear.range(-3.14, 3.14))
+    k.s.push_trs(raohe.core.Vec3 {}, raohe.core.Vec3 {}, raohe.core.v3(size, size, size))
+    k.place(pot, 0.0, 0.0, 0.0, 0.0, 1.0, ARCH_OWN_MATERIALS)
+    for j in 0..15 {
+        let a = j.to_f32() * 2.39996
+        let s = j % 4
+        let d = 0.049 + 0.023 * s.to_f32()
+        let wide = k.wear.range(0.46, 0.91)
+        let high = k.wear.range(0.51, 0.764) * (if tall { 1.41 } else { 1.0 })
+        let long = k.wear.range(0.364, 0.536)
+        let shade = k.wear.range(0.72, 1.18)
+        let leaf = k.leaf(s)
+        k.s.add_instance(leaf, raohe.core.from_trs(raohe.core.v3(a.sin() * d, 0.298, a.cos() * d), raohe.core.v3(0.0, a, 0.0), raohe.core.v3(wide, high, long)),
+                         ARCH_OWN_MATERIALS, shade, 1.0, ARCH_DOUBLE)
+    }
+    k.pop()
+    k.pop()
+    k.block(x, z, 0.421 * size, 0.421 * size)
+    k.contact(x, z, 0.723 * size, 0.719 * size, 0.932)
+}
+
+/// Barricades and planters, which draw from their own stream.
+pub fn ArchKit.street_details(mut k: ArchKit) {
+    k.barricades()
+    let pots: [(f32, f32, f32, bool); 8] = [
+        (-3.778, 0.473, 1.016, true), (3.747, 0.23, 0.855, false), (7.739, 1.535, 1.19, true), (8.314, 1.298, 0.873, false),
+        (12.684, 1.314, 1.158, true), (18.762, 1.365, 1.184, true), (-11.687, 0.854, 1.147, true), (-12.132, 1.037, 0.826, false)
+    ]
+    for p in pots { k.planter(p.0, p.1, p.2, p.3) }
+    for side in ARCH_SIDES {
+        for z in ARCH_ALLEYS {
+            let dir: f32 = if z < -30.0 { -1.0 } else { 1.0 }
+            k.planter(side * 11.054, z + dir * 1.536, 1.257, true)
+            k.planter(side * 10.596, z + dir * 1.621, 0.748, false)
+            k.planter(side * 14.864, z - dir * 1.574, 1.11, true)
+            k.planter(side * 11.107, z - dir * 1.643, 0.753, false)
+        }
+    }
+}

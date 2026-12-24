@@ -1,0 +1,1164 @@
+// Procedural PBR material layers: 24 surfaces, each with its own generator.
+//
+// A layer is two RGBA8 planes, row-major, ready for texSubImage3D:
+//
+//   albedo_height        rgb = albedo, sRGB encoded   a = height, 0 low, 1 high
+//                        -> SRGB8_ALPHA8 array, uProcAlbedoH (unit 1)
+//   normal_rough_metal   rg = tangent normal * .5 + .5 (GL: +U, +V)
+//                        b = roughness / (2 * the material's roughness)
+//                        a = metalness, 0 where the material decides
+//                        -> RGBA8 array, uProcNormRM (unit 2)
+//
+// Roughness is a modulation around .5, so a MaterialDef keeps its own mean:
+// shader roughness = material.roughness * b * 2. Layers marked `tintable` are
+// close to neutral and take their colour from baseColor; the rest carry real
+// pigment, so their baseColor should stay near white.
+//
+// Layer 23 holds blue noise in all eight channels, not a surface.
+//
+// At 512 one layer is 2 MiB and 24 of them 48 MiB. Upload each as it is
+// rendered and reuse one `Synth` instead of keeping them all.
+namespace raohe.art
+
+pub const LAYER_COUNT: u32 = 24
+
+/// Desktop and phone sizes. Any power of two from 32 up works.
+pub const SIZE_DESKTOP: u64 = 512
+pub const SIZE_MOBILE: u64 = 256
+
+pub const MAT_ASPHALT_MICRO: u32 = 0
+pub const MAT_GRANITE_LION: u32 = 1
+pub const MAT_TEMPLE_STONE: u32 = 2
+pub const MAT_CONCRETE: u32 = 3
+pub const MAT_RED_LACQUER: u32 = 4
+pub const MAT_DARK_WOOD: u32 = 5
+pub const MAT_BRASS_GOLD: u32 = 6
+pub const MAT_BRUSHED_STEEL: u32 = 7
+pub const MAT_PAINTED_METAL: u32 = 8
+pub const MAT_CERAMIC_TILE: u32 = 9
+pub const MAT_TEMPLE_ROOF_TILE: u32 = 10
+pub const MAT_TARP_WEAVE: u32 = 11
+pub const MAT_PARASOL_FABRIC: u32 = 12
+pub const MAT_LANTERN_SILK: u32 = 13
+pub const MAT_PLASTIC_STOOL: u32 = 14
+pub const MAT_CARDBOARD: u32 = 15
+pub const MAT_TERRACOTTA: u32 = 16
+pub const MAT_PAVING_BRICK: u32 = 17
+pub const MAT_CORRUGATED_SHUTTER: u32 = 18
+pub const MAT_WOOD_COUNTER: u32 = 19
+pub const MAT_GLASS_FROSTED: u32 = 20
+pub const MAT_WATER_NOISE: u32 = 21
+pub const MAT_FOOD_CRUST: u32 = 22
+pub const MAT_BLUE_NOISE: u32 = 23
+
+/// How a layer wants to be used by a material.
+@derive(Copy)
+pub struct LayerInfo {
+    /// How much a water film darkens it: column 2, z.
+    pub porosity: f32
+    /// Mean dry roughness: column 2, x.
+    pub roughness: f32
+    /// Fallback metalness where the texture stores 0: column 2, y.
+    pub metallic: f32
+    /// Tiles per metre that give features their real size.
+    pub tiles_per_metre: f32
+    /// Shader mode the surface was designed for: column 4, z.
+    pub shader_mode: u32
+    /// The colour comes from baseColor, not from the texture.
+    pub tintable: bool
+    /// Linear baseColor to start from.
+    pub base_color: [f32; 3]
+}
+
+priv const WHITE: [f32; 3] = [1.0, 1.0, 1.0]
+
+/// Indexed by layer.
+priv const LAYERS: [LayerInfo; 24] = [
+    LayerInfo { porosity: 0.9, roughness: 0.85, metallic: 0.0, tiles_per_metre: 0.62, shader_mode: 0, tintable: false, base_color: WHITE },
+    LayerInfo { porosity: 0.7, roughness: 0.7, metallic: 0.0, tiles_per_metre: 2.0, shader_mode: 5, tintable: false, base_color: WHITE },
+    LayerInfo { porosity: 0.7, roughness: 0.74, metallic: 0.0, tiles_per_metre: 1.25, shader_mode: 5, tintable: false, base_color: WHITE },
+    LayerInfo { porosity: 0.95, roughness: 0.9, metallic: 0.0, tiles_per_metre: 0.4, shader_mode: 0, tintable: false, base_color: WHITE },
+    LayerInfo { porosity: 0.1, roughness: 0.28, metallic: 0.0, tiles_per_metre: 1.0, shader_mode: 0, tintable: false, base_color: WHITE },
+    LayerInfo { porosity: 0.5, roughness: 0.62, metallic: 0.0, tiles_per_metre: 1.4, shader_mode: 0, tintable: false, base_color: WHITE },
+    LayerInfo { porosity: 0.0, roughness: 0.3, metallic: 0.92, tiles_per_metre: 3.0, shader_mode: 0, tintable: false, base_color: WHITE },
+    LayerInfo { porosity: 0.0, roughness: 0.3, metallic: 0.95, tiles_per_metre: 2.0, shader_mode: 4, tintable: false, base_color: WHITE },
+    LayerInfo { porosity: 0.0, roughness: 0.42, metallic: 0.0, tiles_per_metre: 1.2, shader_mode: 0, tintable: true, base_color: [0.45, 0.47, 0.46] },
+    LayerInfo { porosity: 0.25, roughness: 0.34, metallic: 0.0, tiles_per_metre: 1.1, shader_mode: 0, tintable: true, base_color: [0.56, 0.47, 0.37] },
+    LayerInfo { porosity: 0.05, roughness: 0.2, metallic: 0.0, tiles_per_metre: 0.8, shader_mode: 0, tintable: false, base_color: WHITE },
+    LayerInfo { porosity: 0.15, roughness: 0.5, metallic: 0.0, tiles_per_metre: 3.0, shader_mode: 2, tintable: true, base_color: [0.05, 0.13, 0.42] },
+    LayerInfo { porosity: 0.35, roughness: 0.72, metallic: 0.0, tiles_per_metre: 4.0, shader_mode: 2, tintable: true, base_color: [0.52, 0.035, 0.028] },
+    LayerInfo { porosity: 0.2, roughness: 0.55, metallic: 0.0, tiles_per_metre: 1.0, shader_mode: 1, tintable: true, base_color: [0.6, 0.045, 0.025] },
+    LayerInfo { porosity: 0.0, roughness: 0.36, metallic: 0.0, tiles_per_metre: 2.0, shader_mode: 0, tintable: true, base_color: [0.5, 0.022, 0.018] },
+    LayerInfo { porosity: 0.85, roughness: 0.86, metallic: 0.0, tiles_per_metre: 2.0, shader_mode: 0, tintable: false, base_color: WHITE },
+    LayerInfo { porosity: 0.8, roughness: 0.84, metallic: 0.0, tiles_per_metre: 2.5, shader_mode: 0, tintable: false, base_color: WHITE },
+    LayerInfo { porosity: 0.75, roughness: 0.8, metallic: 0.0, tiles_per_metre: 1.25, shader_mode: 0, tintable: false, base_color: WHITE },
+    LayerInfo { porosity: 0.0, roughness: 0.42, metallic: 0.78, tiles_per_metre: 1.1, shader_mode: 0, tintable: false, base_color: WHITE },
+    LayerInfo { porosity: 0.3, roughness: 0.45, metallic: 0.0, tiles_per_metre: 1.2, shader_mode: 0, tintable: false, base_color: WHITE },
+    LayerInfo { porosity: 0.0, roughness: 0.35, metallic: 0.0, tiles_per_metre: 3.0, shader_mode: 0, tintable: true, base_color: [0.9, 0.95, 0.96] },
+    LayerInfo { porosity: 0.0, roughness: 0.06, metallic: 0.0, tiles_per_metre: 1.0, shader_mode: 0, tintable: true, base_color: [0.02, 0.025, 0.03] },
+    LayerInfo { porosity: 0.25, roughness: 0.5, metallic: 0.0, tiles_per_metre: 9.0, shader_mode: 3, tintable: false, base_color: WHITE },
+    LayerInfo { porosity: 0.0, roughness: 0.5, metallic: 0.0, tiles_per_metre: 1.0, shader_mode: 0, tintable: false, base_color: WHITE }
+]
+
+/// Suggested material values for a layer. Traps past the last layer.
+pub fn layer_info(layer: u32) -> LayerInfo {
+    LAYERS[layer.to_u64()]
+}
+
+@derive(Copy)
+priv struct Rgb {
+    r: f32
+    g: f32
+    b: f32
+}
+
+@inline
+priv fn rgb(r: f32, g: f32, b: f32) -> Rgb { Rgb { r, g, b } }
+
+@inline
+priv fn blend(a: Rgb, b: Rgb, t: f32) -> Rgb { rgb(lerp(a.r, b.r, t), lerp(a.g, b.g, t), lerp(a.b, b.b, t)) }
+
+@inline
+priv fn dim(a: Rgb, k: f32) -> Rgb { rgb(a.r * k, a.g * k, a.b * k) }
+
+/// Working memory for one layer at a time. Rendering allocates only small
+/// per-row tables.
+pub struct Synth {
+    pub size: u64
+    /// The last rendered layer: size * size * 4 bytes each.
+    pub albedo_height: Vec<u8>
+    pub normal_rough_metal: Vec<u8>
+    priv a: Vec<f32>
+    priv b: Vec<f32>
+    priv c: Vec<f32>
+    priv d: Vec<f32>
+    priv e: Vec<f32>
+    priv f: Vec<f32>
+    priv h: Vec<f32>
+    priv srgb: Vec<u8>
+}
+
+/// Allocates working memory for `size` x `size` layers. Under 256 the finest
+/// octaves no longer fit and surfaces start to lose their grain.
+pub fn Synth.new(size: u64) -> Synth requires size >= 32 && size & (size - 1) == 0 {
+    let count = size * size
+    let srgb: Vec<u8> = Vec.with_capacity(4096)
+    for i in 0..4096u64 {
+        let x = i.to_f32() / 4095.0
+        let y = if x <= 0.0031308 { x * 12.92 } else { 1.055 * x.pow(1.0 / 2.4) - 0.055 }
+        srgb.push((y * 255.0 + 0.5).to_u8())
+    }
+    Synth {
+        size,
+        albedo_height: Vec.zeroed_u8(count * 4),
+        normal_rough_metal: Vec.zeroed_u8(count * 4),
+        a: Vec.filled(count, 0.0),
+        b: Vec.filled(count, 0.0),
+        c: Vec.filled(count, 0.0),
+        d: Vec.filled(count, 0.0),
+        e: Vec.filled(count, 0.0),
+        f: Vec.filled(count, 0.0),
+        h: Vec.filled(count, 0.0),
+        srgb
+    }
+}
+
+/// Renders one layer into `albedo_height` and `normal_rough_metal`.
+pub fn Synth.render(mut s: Synth, layer: u32) requires layer < LAYER_COUNT {
+    fill(mut s.a, 0.0)
+    fill(mut s.b, 0.0)
+    fill(mut s.c, 0.0)
+    fill(mut s.d, 0.0)
+    fill(mut s.e, 0.0)
+    fill(mut s.f, 0.0)
+    match layer {
+        MAT_ASPHALT_MICRO => asphalt(mut s)
+        MAT_GRANITE_LION => granite(mut s)
+        MAT_TEMPLE_STONE => temple_stone(mut s)
+        MAT_CONCRETE => concrete(mut s)
+        MAT_RED_LACQUER => red_lacquer(mut s)
+        MAT_DARK_WOOD => dark_wood(mut s)
+        MAT_BRASS_GOLD => brass(mut s)
+        MAT_BRUSHED_STEEL => brushed_steel(mut s)
+        MAT_PAINTED_METAL => painted_metal(mut s)
+        MAT_CERAMIC_TILE => ceramic_tile(mut s)
+        MAT_TEMPLE_ROOF_TILE => roof_tile(mut s)
+        MAT_TARP_WEAVE => tarp(mut s)
+        MAT_PARASOL_FABRIC => parasol(mut s)
+        MAT_LANTERN_SILK => lantern_silk(mut s)
+        MAT_PLASTIC_STOOL => plastic(mut s)
+        MAT_CARDBOARD => cardboard(mut s)
+        MAT_TERRACOTTA => terracotta(mut s)
+        MAT_PAVING_BRICK => paving_brick(mut s)
+        MAT_CORRUGATED_SHUTTER => shutter(mut s)
+        MAT_WOOD_COUNTER => wood_counter(mut s)
+        MAT_GLASS_FROSTED => frosted_glass(mut s)
+        MAT_WATER_NOISE => water(mut s)
+        MAT_FOOD_CRUST => food_crust(mut s)
+        _ => blue_noise(mut s)
+    }
+}
+
+/// Both planes of one layer, for callers that want to own them.
+pub struct LayerPlanes {
+    pub albedo_height: Vec<u8>
+    pub normal_rough_metal: Vec<u8>
+}
+
+/// Renders one layer from scratch. Loops should keep a `Synth` instead.
+pub fn generate_layer(layer: u32, size: u64) -> LayerPlanes {
+    let s = Synth.new(size)
+    s.render(layer)
+    let albedo_height = std.mem.replace(mut s.albedo_height, [])
+    let normal_rough_metal = std.mem.replace(mut s.normal_rough_metal, [])
+    LayerPlanes { albedo_height, normal_rough_metal }
+}
+
+/// Writes a texel. Height goes to the scratch field until `finish`.
+@inline
+priv fn Synth.put(mut s: Synth, i: u64, height: f32, color: Rgb, rough: f32, metal: f32) {
+    s.h[i] = height
+    s.albedo_height[i * 4] = s.srgb[(unit(color.r) * 4095.0).to_u64()]
+    s.albedo_height[i * 4 + 1] = s.srgb[(unit(color.g) * 4095.0).to_u64()]
+    s.albedo_height[i * 4 + 2] = s.srgb[(unit(color.b) * 4095.0).to_u64()]
+    s.normal_rough_metal[i * 4 + 2] = (unit(rough) * 255.0 + 0.5).to_u8()
+    s.normal_rough_metal[i * 4 + 3] = (unit(metal) * 255.0 + 0.5).to_u8()
+}
+
+/// Turns the height field into the alpha channel and the tangent normals.
+/// `relief` is the height range as a fraction of the tile's width.
+priv fn Synth.finish(mut s: Synth, relief: f32) {
+    let n = s.size
+    let k = relief * n.to_f32() * 0.5
+    for y in 0..n {
+        let up = (y + 1) % n * n
+        let down = (y + n - 1) % n * n
+        for x in 0..n {
+            let i = y * n + x
+            let right = if x + 1 == n { y * n } else { i + 1 }
+            let left = if x == 0 { i + n - 1 } else { i - 1 }
+            let nx = (s.h[left] - s.h[right]) * k
+            let ny = (s.h[down + x] - s.h[up + x]) * k
+            let inv = 0.5 / (nx * nx + ny * ny + 1.0).sqrt()
+            s.normal_rough_metal[i * 4] = ((nx * inv + 0.5) * 255.0 + 0.5).to_u8()
+            s.normal_rough_metal[i * 4 + 1] = ((ny * inv + 0.5) * 255.0 + 0.5).to_u8()
+            s.albedo_height[i * 4 + 3] = (unit(s.h[i]) * 255.0 + 0.5).to_u8()
+        }
+    }
+}
+
+/// Cells per tile, held to at least three texels each on small textures.
+priv fn fit(cells: u64, n: u64) -> u64 { std.num.min(cells, n / 3) }
+
+// ---- Ground and stone ----------------------------------------------------
+
+/// Crushed basalt in tar, worn flat by scooters. Some stones have popped out.
+priv fn asphalt(mut s: Synth) {
+    let n = s.size
+    let k = fit(118, n)
+    cells(mut s.a, mut s.b, mut s.c, n, k, k, 0.95, 11)
+    add_fbm(mut s.d, n, 5, 5, 5, 0.55, 12, 1.0, .Plain)
+    to_unit(mut s.d)
+    add_fbm(mut s.e, n, 64, 64, 3, 0.7, 14, 1.0, .Plain)
+    to_unit(mut s.e)
+    add_discs(mut s.f, n, 420, 0.002, 0.007, 1.0, 15)
+    let tar = rgb(0.024, 0.0235, 0.0245)
+    for i in 0..n * n {
+        let id = s.c[i]
+        let wear = s.d[i]
+        // Exposed face of a stone: a flat top with a rounded shoulder.
+        let shown = step_between(0.30, 0.46, id + 0.22 * (wear - 0.5))
+        let face = step_between(0.03, 0.26, s.b[i]) * shown
+        let pit = unit(s.f[i])
+        let grain = s.e[i]
+        let tone = 0.055 + 0.075 * id * id + 0.02 * (grain - 0.5)
+        let warm = (id * 17.0).fract()
+        let stone = if warm > 0.95 { rgb(0.24, 0.225, 0.20) } else { rgb(tone * (0.97 + 0.09 * warm), tone, tone * (1.05 - 0.10 * warm)) }
+        let color = dim(blend(dim(tar, 0.75 + 0.5 * grain), stone, face * (0.45 + 0.55 * wear)), 1.0 - 0.7 * pit)
+        let height = 0.30 + face * (0.30 + 0.22 * (id * 7.0).fract()) + 0.10 * (grain - 0.5) + 0.16 * (wear - 0.5) - 0.32 * pit
+        s.put(i, height, color, lerp(0.43, 0.53, face) + 0.10 * (grain - 0.5) + 0.05 * pit, 0.0)
+    }
+    s.finish(0.0032)
+}
+
+/// Guanyinshan andesite: grey-green groundmass, feldspar laths, black
+/// hornblende and mica that catches the light.
+priv fn granite(mut s: Synth) {
+    let n = s.size
+    let k = fit(74, n)
+    bend(mut s.a, mut s.b, n, fit(110, n), 0.42, 26)
+    cells(mut s.a, mut s.b, mut s.c, n, k, k, 1.0, 21)
+    let fine = fit(164, n)
+    bend(mut s.d, mut s.e, n, fine, 0.35, 27)
+    cells(mut s.d, mut s.e, mut s.f, n, fine, fine, 1.0, 22)
+    // Weathering and cracks take over the two distances of the fine cells.
+    fill(mut s.e, 0.0)
+    add_fbm(mut s.e, n, 3, 3, 7, 0.60, 23, 1.0, .Plain)
+    to_unit(mut s.e)
+    fill(mut s.d, 0.0)
+    add_noise(mut s.d, n, 5, 6, 29, 1.0, .Ridge)
+    add_fbm(mut s.d, n, 13, 13, 4, 0.6, 31, 0.42, .Plain)
+    to_unit(mut s.d)
+    for i in 0..n * n {
+        let id = s.c[i]
+        let core = step_between(0.0, 0.20, s.b[i])
+        let grit = s.f[i]
+        let age = s.e[i]
+        let crack = step_between(0.80, 0.96, s.d[i]) * step_between(0.38, 0.70, age)
+        let color = dim(rgb(0.150, 0.151, 0.138), 0.62 + 0.76 * grit)
+        // Crystal sizes vary: only part of each cell belongs to its mineral.
+        let body = core * step_between(0.62, 0.30, s.a[i] + 0.25 * (grit - 0.5))
+        if id < 0.26 {
+            color = blend(color, rgb(0.026, 0.028, 0.028), body * 0.92)
+        } else {
+            if id > 0.62 {
+                color = blend(color, rgb(0.36, 0.345, 0.305), body * (0.25 + 0.75 * (id - 0.62) * 2.6))
+            }
+        }
+        // Rust bleeds from the hornblende; soot and moss fill what cracked.
+        color = blend(color, rgb(0.175, 0.118, 0.070), step_between(0.58, 1.0, age) * 0.42)
+        color = blend(dim(color, 0.70 + 0.44 * age), rgb(0.026, 0.028, 0.020), crack * 0.80)
+        let height = 0.56 + 0.12 * (id - 0.5) * body + 0.10 * (grit - 0.5) + 0.24 * (age - 0.5) - 0.34 * crack
+        if grit > 0.976 && crack < 0.5 {
+            s.put(i, height + 0.05, rgb(0.52, 0.50, 0.44), 0.20, 0.55)
+        } else {
+            s.put(i, height, color, 0.51 + 0.10 * (grit - 0.5) - 0.07 * body + 0.12 * crack, 0.0)
+        }
+    }
+    s.finish(0.0050)
+}
+
+/// Dressed granite: a mason's slanted chisel passes, worn soft, with incense
+/// soot and moss settled into them.
+priv fn temple_stone(mut s: Synth) {
+    let n = s.size
+    let k = fit(112, n)
+    bend(mut s.a, mut s.b, n, fit(150, n), 0.40, 46)
+    cells(mut s.a, mut s.b, mut s.c, n, k, k, 1.0, 41)
+    add_fbm(mut s.d, n, 3, 3, 6, 0.58, 42, 1.0, .Plain)
+    to_unit(mut s.d)
+    fill(mut s.a, 0.0)
+    let texel = n.to_f32() / 512.0
+    // Two passes at crossing angles, then stray picks.
+    add_strokes(mut s.a, n, 1250, 0.030, 0.095, 2.4 * texel + 0.5, 1.02, 0.10, 0.62, 43)
+    add_strokes(mut s.a, n, 620, 0.025, 0.070, 1.9 * texel + 0.5, 1.30, 0.12, 0.50, 47)
+    add_strokes(mut s.a, n, 300, 0.008, 0.022, 1.7 * texel + 0.5, -0.35, 0.7, 0.9, 44)
+    fill(mut s.b, 0.0)
+    add_fbm(mut s.b, n, 9, 9, 4, 0.6, 48, 1.0, .Plain)
+    to_unit(mut s.b)
+    add_fbm(mut s.e, n, 48, 48, 3, 0.75, 45, 1.0, .Plain)
+    to_unit(mut s.e)
+    for i in 0..n * n {
+        // Hands and weather have polished some of the tooling away.
+        let kept = step_between(0.18, 0.62, s.b[i])
+        let cut = unit(s.a[i] * 0.80) * (0.30 + 0.70 * kept)
+        let grit = s.e[i]
+        let age = s.d[i]
+        let id = s.c[i]
+        let color = dim(rgb(0.245, 0.230, 0.203), 0.72 + 0.56 * grit)
+        if id < 0.20 {
+            color = blend(color, rgb(0.050, 0.051, 0.051), 0.25 + 0.55 * grit)
+        }
+        if id > 0.78 {
+            color = blend(color, rgb(0.44, 0.42, 0.38), 0.20 + 0.45 * grit)
+        }
+        color = blend(color, rgb(0.33, 0.315, 0.285), cut * (1.0 - age) * 0.35)
+        let dirt = step_between(0.25, 1.05, cut * 0.75 + (age - 0.30) * 0.95)
+        color = blend(color, rgb(0.043, 0.039, 0.034), dirt * 0.62)
+        let moss = step_between(0.60, 0.92, age * 0.75 + s.b[i] * 0.30) * step_between(0.05, 0.55, cut + 0.35 * grit)
+        color = blend(color, rgb(0.047, 0.062, 0.025), moss * 0.66)
+        let height = 0.74 - 0.44 * cut + 0.13 * (grit - 0.5) + 0.14 * (age - 0.5) + 0.05 * moss
+        s.put(i, height, color, 0.50 + 0.10 * (grit - 0.5) + 0.07 * dirt - 0.06 * (1.0 - kept), 0.0)
+    }
+    s.finish(0.0070)
+}
+
+/// Board-marked concrete off an old apartment block: seams, tie holes, blow
+/// holes and decades of rain.
+priv fn concrete(mut s: Synth) {
+    let n = s.size
+    add_fbm(mut s.a, n, 3, 3, 6, 0.55, 51, 1.0, .Plain)
+    to_unit(mut s.a)
+    add_fbm(mut s.b, n, 30, 1, 4, 0.72, 52, 1.0, .Plain)
+    to_unit(mut s.b)
+    add_fbm(mut s.c, n, 72, 72, 2, 0.7, 53, 1.0, .Plain)
+    to_unit(mut s.c)
+    add_discs(mut s.d, n, 700, 0.0015, 0.0085, 1.0, 54)
+    // Board grain, printed sideways into the paste.
+    add_fbm(mut s.e, n, 4, 96, 2, 0.6, 55, 1.0, .Plain)
+    to_unit(mut s.e)
+    for y in 0..n {
+        let v = (y.to_f32() + 0.5) / n.to_f32()
+        let board = v * 5.0
+        let edge = (board.fract() - 0.5).abs()
+        let which = hash01(board.to_u32(), 9, 56)
+        for x in 0..n {
+            let i = y * n + x
+            let u = (x.to_f32() + 0.5) / n.to_f32()
+            let wander = 0.012 * (s.a[i] - 0.5)
+            let seam = step_between(0.484, 0.497, edge + wander)
+            let joint = step_between(0.4955, 0.4990, ((u + which * 0.37).fract() - 0.5).abs())
+            let tu = ((u * 2.0).fract() - 0.5) / 2.0
+            let tv = (v.fract() - 0.5)
+            let hole = step_between(0.016, 0.011, (tu * tu + tv * tv).sqrt())
+            let pore = unit(s.d[i])
+            let cloud = s.a[i]
+            // Streaks start under seams and fade as they run down.
+            let run = step_between(0.42, 1.0, s.b[i]) * (0.35 + 0.65 * cloud) * (0.75 + 0.25 * v.fract())
+            let tone = (0.255 + 0.05 * (which - 0.5)) * (0.72 + 0.56 * cloud) * (0.90 + 0.20 * s.c[i]) * (0.94 + 0.12 * s.e[i])
+            let color = rgb(tone * 1.02, tone, tone * 0.94)
+            color = blend(color, rgb(0.058, 0.055, 0.047), run * 0.74)
+            color = blend(color, rgb(0.42, 0.41, 0.38), step_between(0.80, 0.98, s.b[i] * 0.6 + cloud * 0.5) * 0.25)
+            color = dim(color, 1.0 - 0.75 * pore - 0.35 * seam * (1.0 - pore))
+            color = blend(color, rgb(0.022, 0.021, 0.019), hole * 0.9)
+            let height = 0.62 + 0.10 * (which - 0.5) + 0.10 * (s.e[i] - 0.5) + 0.08 * (s.c[i] - 0.5) + 0.20 * seam - 0.10 * joint - 0.38 * pore - 0.55 * hole
+            s.put(i, height, color, 0.49 + 0.08 * (s.c[i] - 0.5) - 0.06 * run, 0.0)
+        }
+    }
+    s.finish(0.0030)
+}
+
+/// Dark interlocking pavers in running bond, sand washed out of the joints.
+priv fn paving_brick(mut s: Synth) {
+    let n = s.size
+    add_fbm(mut s.a, n, 4, 4, 5, 0.6, 171, 1.0, .Plain)
+    to_unit(mut s.a)
+    add_fbm(mut s.b, n, 80, 80, 2, 0.75, 172, 1.0, .Plain)
+    to_unit(mut s.b)
+    let k = fit(150, n)
+    cells(mut s.c, mut s.d, mut s.e, n, k, k, 1.0, 173)
+    let pixel = 1.0 / n.to_f32()
+    for y in 0..n {
+        let v = (y.to_f32() + 0.5) * pixel
+        for x in 0..n {
+            let i = y * n + x
+            let u = (x.to_f32() + 0.5) * pixel
+            let warp = (s.a[i] - 0.5) * 0.006
+            let row = ((v + warp) * 8.0 + 8.0).floor()
+            let bu = (u + warp) * 4.0 + 8.0 + 0.5 * (row * 0.5).fract() * 2.0
+            let fu = bu.fract()
+            let fv = ((v + warp) * 8.0 + 8.0).fract()
+            let col = bu.floor().to_u32() % 4
+            let r = row.to_u32() % 8
+            // Distance to the paver's edge in tiles; the joint is 4 mm wide.
+            let edge = std.f32.min(std.f32.min(fu, 1.0 - fu) * 0.25, std.f32.min(fv, 1.0 - fv) * 0.125)
+            let top = step_between(0.0028, 0.0105, edge)
+            let joint = step_between(0.0052, 0.0022, edge)
+            let hue = hash01(col, r, 174)
+            let lean = (fu - 0.5) * (hash01(col, r, 175) - 0.5) + (fv - 0.5) * (hash01(col, r, 176) - 0.5)
+            let grit = s.b[i]
+            let chip = step_between(0.90, 0.99, s.e[i])
+            let base = if hue < 0.55 { rgb(0.098, 0.086, 0.082) } else { if hue < 0.86 { rgb(0.135, 0.070, 0.054) } else { rgb(0.155, 0.142, 0.122) } }
+            let color = dim(base, (0.68 + 0.5 * grit) * (0.76 + 0.48 * s.a[i]) * (0.88 + 0.24 * hash01(col, r, 177)))
+            color = blend(color, rgb(0.30, 0.28, 0.25), chip * 0.35)
+            color = blend(color, dim(rgb(0.070, 0.058, 0.040), 0.6 + 0.8 * grit), joint)
+            let height = 0.16 + top * (0.60 + 0.05 * (hue - 0.5) + 0.20 * lean) + 0.075 * (grit - 0.5) - 0.05 * chip
+            s.put(i, height, color, 0.50 + 0.08 * (grit - 0.5) + 0.07 * joint - 0.05 * s.a[i] * top, 0.0)
+        }
+    }
+    s.finish(0.0085)
+}
+
+/// Unglazed clay: throwing rings, grog, a breath of lime bloom and soot.
+priv fn terracotta(mut s: Synth) {
+    let n = s.size
+    add_fbm(mut s.a, n, 1, 30, 3, 0.6, 161, 1.0, .Plain)
+    to_unit(mut s.a)
+    add_fbm(mut s.b, n, 3, 5, 7, 0.66, 162, 1.0, .Plain)
+    to_unit(mut s.b)
+    let k = fit(120, n)
+    cells(mut s.c, mut s.d, mut s.e, n, k, k, 1.0, 163)
+    fill(mut s.d, 0.0)
+    add_fbm(mut s.d, n, 70, 70, 2, 0.8, 165, 1.0, .Plain)
+    to_unit(mut s.d)
+    add_discs(mut s.f, n, 240, 0.0015, 0.0070, 1.0, 164)
+    for i in 0..n * n {
+        let age = s.b[i]
+        let sand = s.d[i]
+        let grog = step_between(0.40, 0.18, s.c[i]) * if s.e[i] > 0.80 { 1.0 } else { 0.0 }
+        let pit = unit(s.f[i])
+        let color = blend(rgb(0.285, 0.092, 0.043), rgb(0.450, 0.178, 0.084), 0.25 + 0.32 * s.a[i] + 0.36 * (age - 0.5) + 0.30 * (sand - 0.2))
+        color = blend(color, if s.e[i] > 0.92 { rgb(0.50, 0.34, 0.225) } else { rgb(0.13, 0.055, 0.036) }, grog * 0.55)
+        // Both stains break up through the sand, so they never end in a line.
+        color = blend(color, rgb(0.50, 0.38, 0.29), step_between(0.62, 1.15, age + 0.30 * (sand - 0.5)) * 0.42)
+        color = blend(color, rgb(0.060, 0.034, 0.024), step_between(0.38, -0.12, age + 0.30 * (sand - 0.5)) * 0.62)
+        color = dim(color, 1.0 - 0.6 * pit)
+        let height = 0.52 + 0.30 * (s.a[i] - 0.5) + 0.12 * (age - 0.5) + 0.09 * (sand - 0.5) + 0.07 * grog - 0.32 * pit
+        s.put(i, height, color, 0.50 + 0.10 * (age - 0.5) + 0.06 * (sand - 0.5) + 0.05 * pit, 0.0)
+    }
+    s.finish(0.0052)
+}
+
+// ---- Temple --------------------------------------------------------------
+
+/// Many coats of vermilion, wiped on with a brush. Gold leaf from the coat
+/// below shows as flecks where fingers rubbed through.
+priv fn red_lacquer(mut s: Synth) {
+    let n = s.size
+    add_fbm(mut s.a, n, 3, 110, 2, 0.6, 61, 1.0, .Plain)
+    to_unit(mut s.a)
+    add_fbm(mut s.b, n, 4, 4, 5, 0.55, 62, 1.0, .Plain)
+    to_unit(mut s.b)
+    bend(mut s.c, mut s.d, n, 30, 0.35, 65)
+    cells(mut s.c, mut s.d, mut s.e, n, 19, 19, 1.0, 63)
+    add_fbm(mut s.f, n, 74, 74, 2, 0.8, 64, 1.0, .Plain)
+    to_unit(mut s.f)
+    for i in 0..n * n {
+        let wear = s.b[i]
+        let speck = s.f[i]
+        let craze = step_between(0.035, 0.0, s.d[i]) * step_between(0.52, 0.80, wear)
+        let through = wear * 0.62 + speck * 0.42
+        let rub = step_between(0.835, 0.875, through)
+        let under = step_between(0.76, 0.84, through) * (1.0 - rub)
+        let color = blend(rgb(0.285, 0.0125, 0.0080), rgb(0.445, 0.0270, 0.0140), 0.35 + 0.42 * s.a[i] + 0.40 * (wear - 0.5))
+        color = blend(color, rgb(0.055, 0.013, 0.009), under * 0.55 + craze * 0.55)
+        color = blend(color, rgb(0.76, 0.48, 0.14), rub)
+        let height = 0.66 + 0.10 * (s.a[i] - 0.5) + 0.09 * (wear - 0.5) - 0.10 * craze - 0.13 * (rub + 0.5 * under)
+        s.put(i, height, color, 0.46 + 0.10 * (s.a[i] - 0.5) + 0.16 * (wear - 0.5) + 0.05 * (speck - 0.5) + 0.20 * under + 0.12 * rub + 0.12 * craze, 0.92 * rub)
+    }
+    s.finish(0.0026)
+}
+
+/// Gilt bronze: overlapping hammer marks, brown patina in the hollows, a
+/// little verdigris where water sits.
+priv fn brass(mut s: Synth) {
+    let n = s.size
+    bend(mut s.a, mut s.b, n, 24, 0.22, 75)
+    cells(mut s.a, mut s.b, mut s.c, n, 23, 23, 0.95, 71)
+    for i in 0..n * n {
+        // A dent is a shallow bowl; two of them meet in a crest.
+        s.a[i] *= s.a[i]
+    }
+    // Later blows and years of polishing round the crests off.
+    blur(mut s.a, mut s.h, n, 2.2 * n.to_f32() / 512.0)
+    add_fbm(mut s.d, n, 4, 4, 7, 0.62, 72, 1.0, .Plain)
+    to_unit(mut s.d)
+    add_fbm(mut s.e, n, 90, 90, 2, 0.7, 73, 1.0, .Plain)
+    to_unit(mut s.e)
+    add_strokes(mut s.f, n, 130, 0.03, 0.16, 0.9, 0.4, 3.1, 1.0, 74)
+    for i in 0..n * n {
+        let bowl = s.a[i]
+        let high = step_between(0.12, 0.52, bowl)
+        let age = s.d[i]
+        let scratch = unit(s.f[i])
+        let tarnish = step_between(0.34, 0.92, age + 0.16 * (s.e[i] - 0.5) - 0.14 * high + 0.04)
+        let green = step_between(0.84, 1.06, age + 0.14 * (s.e[i] - 0.5) - 0.10 * high)
+        let color = blend(rgb(0.78, 0.50, 0.165), rgb(0.90, 0.65, 0.28), 0.55 * high + 0.25 * s.c[i])
+        color = blend(color, rgb(0.27, 0.135, 0.045), tarnish * 0.80)
+        color = blend(color, rgb(0.090, 0.160, 0.110), green * 0.75)
+        color = blend(color, rgb(0.95, 0.74, 0.38), scratch * 0.5)
+        let height = 0.30 + 0.80 * bowl + 0.030 * (s.e[i] - 0.5) - 0.05 * scratch + 0.05 * green
+        let rough = 0.42 + 0.34 * tarnish + 0.36 * green + 0.10 * (s.e[i] - 0.5) - 0.06 * high + 0.08 * scratch
+        s.put(i, height, color, rough, 0.96 - 0.12 * tarnish - 0.62 * green)
+    }
+    s.finish(0.0085)
+}
+
+/// Barrel tiles under amber glaze. The glaze runs thin on the crown and pools
+/// dark along the channel and the lip.
+priv fn roof_tile(mut s: Synth) {
+    let n = s.size
+    add_fbm(mut s.a, n, 5, 5, 5, 0.6, 101, 1.0, .Plain)
+    to_unit(mut s.a)
+    cells(mut s.b, mut s.c, mut s.d, n, 44, 44, 1.0, 102)
+    add_fbm(mut s.e, n, 28, 5, 3, 0.6, 103, 1.0, .Plain)
+    to_unit(mut s.e)
+    let pixel = 1.0 / n.to_f32()
+    for y in 0..n {
+        let v = (y.to_f32() + 0.5) * pixel * 5.0
+        let course = v.floor()
+        let fv = v - course
+        for x in 0..n {
+            let i = y * n + x
+            let u = (x.to_f32() + 0.5) * pixel * 6.0
+            let col = u.floor()
+            let fu = (u - col) * 2.0 - 1.0
+            // Convex cover tile over a narrow concave channel.
+            let r = fu.abs()
+            let cover = r < 0.74
+            let arch = if cover { (1.0 - r * r / 0.5476).max(0.0).sqrt() } else { 0.0 }
+            let pan = if cover { 0.0 } else { 0.10 * ((r - 0.74) / 0.26) * ((r - 0.74) / 0.26) }
+            // Each course tucks under the one above, so its lower lip stands proud.
+            let lip = step_between(0.0, 0.035, fv) * step_between(1.0, 0.90, fv)
+            let id = hash01(col.to_u32() * 2 + if cover { 0 } else { 1 }, course.to_u32(), 104)
+            let craze = step_between(0.030, 0.008, s.c[i])
+            let thin = arch * arch * (0.6 + 0.5 * s.e[i])
+            let color = blend(rgb(0.175, 0.050, 0.008), rgb(0.58, 0.255, 0.034), unit(thin * 0.95 + 0.12 * (id - 0.5) + 0.25 * (s.a[i] - 0.5)))
+            color = blend(color, rgb(0.33, 0.13, 0.05), step_between(0.80, 0.96, s.a[i]) * step_between(0.6, 0.9, s.d[i]) * 0.8)
+            color = dim(color, (0.82 + 0.36 * id) * (1.0 - 0.30 * craze) * (0.35 + 0.65 * lip))
+            let mould = if cover { step_between(0.55, 0.74, r) * 0.5 } else { 0.85 } * step_between(0.30, 0.75, s.a[i])
+            color = blend(color, rgb(0.030, 0.034, 0.018), mould * 0.75)
+            let height = 0.12 + 0.62 * arch + pan + 0.20 * lip * (0.35 + 0.65 * (1.0 - fv)) + 0.02 * (s.a[i] - 0.5)
+            s.put(i, height, color, 0.42 + 0.40 * mould + 0.10 * craze + 0.12 * (s.a[i] - 0.5), 0.0)
+        }
+    }
+    s.finish(0.060)
+}
+
+// ---- Wood, paper, food ---------------------------------------------------
+
+/// Long grain along U: growth rings bent around knots, fibres, open pores.
+/// Leaves fibre in `b`, pores in `c`, rings in `d`, knots in `e`, and how
+/// dark each ring grew in `a`.
+priv fn grain(mut s: Synth, rings: u64, knots: u64, seed: u32) {
+    let n = s.size
+    let pixel = 1.0 / n.to_f32()
+    add_noise(mut s.a, n, 1, 2, seed, 1.0, .Plain)
+    add_noise(mut s.a, n, 2, 3, seed + 5, 0.55, .Plain)
+    add_noise(mut s.a, n, 5, 9, seed + 6, 0.10, .Plain)
+    to_unit(mut s.a)
+    add_fbm(mut s.b, n, 5, fit(150, n), 1, 0.6, seed + 1, 1.0, .Plain)
+    add_noise(mut s.b, n, 11, fit(60, n), seed + 2, 0.7, .Plain)
+    add_noise(mut s.b, n, 2, 19, seed + 7, 0.5, .Plain)
+    to_unit(mut s.b)
+    add_strokes(mut s.c, n, 950, 0.012, 0.055, 0.85, 0.0, 0.03, 1.0, seed + 3)
+    for y in 0..n {
+        let v = (y.to_f32() + 0.5) * pixel
+        for x in 0..n {
+            let i = y * n + x
+            let u = (x.to_f32() + 0.5) * pixel
+            // Rings must stay in order across V, so the sway is kept gentler
+            // than the ring spacing. Otherwise they close into islands.
+            let phase = v * rings.to_f32() + (s.a[i] - 0.5) * 0.17 * rings.to_f32() + 0.10 * (s.b[i] - 0.5)
+            let dark: f32 = 0.0
+            for k in 0..knots {
+                let ku = hash01(k.to_u32(), 0, seed + 4)
+                let kv = hash01(k.to_u32(), 1, seed + 4)
+                let du = ((u - ku + 1.5).fract() - 0.5) * 0.36
+                let dv = (v - kv + 1.5).fract() - 0.5
+                let q = (du * du + dv * dv).sqrt()
+                // Grain parts and flows around the knot.
+                let pull = (0.0 - q * q * 170.0).exp()
+                phase -= pull * dv * rings.to_f32() * 0.86
+                phase += step_between(0.036, 0.0, q) * q * 110.0
+                dark = dark.max(step_between(0.034, 0.012, q))
+            }
+            // Early wood is wide and pale, late wood is a thin dark line.
+            let ring = phase.floor()
+            let f = phase - ring
+            let year = ((ring.to_i64() % rings.to_i64() + rings.to_i64()) % rings.to_i64()).to_u32()
+            s.a[i] = hash01(year, 3, seed + 8)
+            s.d[i] = step_between(0.20 + 0.35 * s.a[i], 0.95, f) * step_between(1.0, 0.95, f)
+            s.e[i] = dark
+        }
+    }
+}
+
+/// Weathered camphor and cypress: raised late wood, grey where the sun got it.
+priv fn dark_wood(mut s: Synth) {
+    let n = s.size
+    grain(mut s, 17, 3, 81)
+    add_fbm(mut s.f, n, 2, 7, 6, 0.62, 98, 1.0, .Plain)
+    to_unit(mut s.f)
+    for i in 0..n * n {
+        let ring = s.d[i] * (0.45 + 0.55 * s.a[i])
+        let fibre = s.b[i]
+        let pore = unit(s.c[i] * 0.9)
+        let age = s.f[i]
+        let color = blend(rgb(0.122, 0.058, 0.027), rgb(0.036, 0.0165, 0.0090), ring * 0.85)
+        color = dim(color, (0.62 + 0.76 * fibre) * (0.86 + 0.28 * s.a[i]))
+        color = blend(color, rgb(0.020, 0.0100, 0.0065), s.e[i] * 0.75 + pore * 0.55)
+        color = blend(color, rgb(0.105, 0.092, 0.078), step_between(0.50, 1.10, age + 0.20 * (fibre - 0.5)) * 0.50)
+        let height = 0.52 + 0.24 * ring + 0.17 * (fibre - 0.5) - 0.34 * pore + 0.08 * s.e[i]
+        s.put(i, height, color, 0.50 + 0.12 * (fibre - 0.5) - 0.10 * ring + 0.10 * pore + 0.08 * (age - 0.5), 0.0)
+    }
+    s.finish(0.0036)
+}
+
+/// Folding-table plywood under worn varnish: knife cuts, cup rings, wiped oil.
+priv fn wood_counter(mut s: Synth) {
+    let n = s.size
+    let pixel = 1.0 / n.to_f32()
+    grain(mut s, 27, 1, 191)
+    fill(mut s.a, 0.0)
+    add_fbm(mut s.a, n, 3, 3, 6, 0.62, 206, 1.0, .Plain)
+    to_unit(mut s.a)
+    add_strokes(mut s.f, n, 170, 0.03, 0.22, 0.85, 0.9, 1.5, 1.0, 197)
+    for y in 0..n {
+        let v = (y.to_f32() + 0.5) * pixel
+        for x in 0..n {
+            let i = y * n + x
+            let u = (x.to_f32() + 0.5) * pixel
+            let stain: f32 = 0.0
+            for k in 0..5u32 {
+                let du = (u - hash01(k, 0, 198) + 1.5).fract() - 0.5
+                let dv = (v - hash01(k, 1, 198) + 1.5).fract() - 0.5
+                let q = ((du * du + dv * dv).sqrt() - 0.036 - 0.012 * hash01(k, 2, 198)).abs()
+                stain = stain.max(step_between(0.0055, 0.0015, q) * (0.35 + 0.65 * s.a[i]))
+            }
+            let worn = step_between(0.50, 1.0, s.a[i] + 0.25 * (s.b[i] - 0.5))
+            let cut = unit(s.f[i])
+            let color = blend(rgb(0.41, 0.245, 0.120), rgb(0.225, 0.112, 0.048), s.d[i] * 0.66)
+            color = dim(color, 0.80 + 0.40 * s.b[i])
+            color = blend(color, rgb(0.13, 0.065, 0.030), unit(s.c[i] * 0.45 + s.e[i] * 0.7))
+            color = blend(color, rgb(0.50, 0.375, 0.235), worn * 0.40)
+            color = blend(color, rgb(0.115, 0.055, 0.026), stain * 0.60 + cut * 0.45)
+            let height = 0.66 + 0.06 * s.d[i] + 0.07 * (s.b[i] - 0.5) - 0.10 * unit(s.c[i]) - 0.42 * cut - 0.05 * worn
+            s.put(i, height, color, 0.42 + 0.26 * worn + 0.12 * (s.b[i] - 0.5) - 0.08 * stain + 0.16 * cut, 0.0)
+        }
+    }
+    s.finish(0.0024)
+}
+
+/// Kraft board: flutes telegraphing through the liner, loose fibres, a faint
+/// tide mark, creases where the box was folded flat.
+priv fn cardboard(mut s: Synth) {
+    let n = s.size
+    let pixel = 1.0 / n.to_f32()
+    add_fbm(mut s.a, n, 3, 3, 5, 0.50, 151, 1.0, .Plain)
+    to_unit(mut s.a)
+    add_strokes(mut s.b, n, 2600, 0.008, 0.030, 0.8, 0.0, 1.0, 1.0, 152)
+    add_strokes(mut s.c, n, 1700, 0.006, 0.024, 0.8, 0.0, 1.0, 1.0, 153)
+    add_fbm(mut s.d, n, 100, 100, 2, 0.7, 154, 0.8, .Plain)
+    add_fbm(mut s.d, n, 14, 20, 3, 0.7, 156, 0.7, .Plain)
+    to_unit(mut s.d)
+    add_strokes(mut s.e, n, 7, 0.14, 0.40, 1.6, 0.7, 1.2, 1.0, 155)
+    for y in 0..n {
+        for x in 0..n {
+            let i = y * n + x
+            let u = (x.to_f32() + 0.5) * pixel
+            let flute = 0.5 + 0.5 * (u * 72.0 * std.f32.TAU).cos()
+            let wet = s.a[i] + 0.05 * (s.d[i] - 0.5)
+            let damp = step_between(0.72, 0.80, wet)
+            let tide = step_between(0.695, 0.73, wet) * step_between(0.80, 0.735, wet)
+            let crease = unit(s.e[i])
+            let color = dim(rgb(0.375, 0.232, 0.123), 0.76 + 0.36 * s.d[i] + 0.10 * flute)
+            color = blend(color, rgb(0.52, 0.365, 0.225), unit(s.b[i]) * 0.42)
+            color = blend(color, rgb(0.175, 0.095, 0.045), unit(s.c[i]) * 0.48)
+            color = blend(color, rgb(0.215, 0.125, 0.062), damp * 0.42 + tide * 0.32)
+            color = blend(color, rgb(0.50, 0.36, 0.23), crease * 0.6)
+            let height = 0.50 + 0.17 * (flute - 0.5) + 0.07 * (s.d[i] - 0.5) + 0.07 * unit(s.b[i]) - 0.26 * crease
+            s.put(i, height, color, 0.51 + 0.06 * (s.d[i] - 0.5) - 0.08 * damp, 0.0)
+        }
+    }
+    s.finish(0.0026)
+}
+
+/// Deep-fried crust: blisters on blisters, browned where they stand proud,
+/// with oil shining between them.
+priv fn food_crust(mut s: Synth) {
+    let n = s.size
+    // Domes rise from the cell borders, where the gap is zero, so neighbours
+    // of different size still meet without a cliff.
+    bend(mut s.a, mut s.b, n, 16, 0.30, 226)
+    cells(mut s.a, mut s.b, mut s.f, n, 11, 11, 1.0, 221)
+    for i in 0..n * n {
+        let g = unit(s.b[i] * 1.25)
+        s.d[i] = g * (2.0 - g) * (0.35 + 0.65 * s.f[i])
+    }
+    bend(mut s.a, mut s.b, n, 44, 0.30, 227)
+    cells(mut s.a, mut s.b, mut s.f, n, 31, 31, 1.0, 222)
+    for i in 0..n * n {
+        let g = unit(s.b[i] * 1.25)
+        s.d[i] += g * (2.0 - g) * s.f[i] * s.f[i] * 0.52
+    }
+    add_fbm(mut s.d, n, 5, 5, 3, 0.6, 228, 0.42, .Plain)
+    add_fbm(mut s.d, n, 70, 70, 2, 0.7, 223, 0.085, .Plain)
+    to_unit(mut s.d)
+    add_fbm(mut s.e, n, 4, 4, 6, 0.62, 224, 1.0, .Plain)
+    to_unit(mut s.e)
+    fill(mut s.c, 0.0)
+    add_discs(mut s.c, n, 420, 0.0022, 0.0100, 1.0, 225)
+    for i in 0..n * n {
+        let h = s.d[i]
+        let heat = s.e[i]
+        let crumb = unit(s.c[i])
+        let done = unit(0.46 * h + 0.66 * heat - 0.08)
+        let color = blend(rgb(0.66, 0.385, 0.120), rgb(0.42, 0.170, 0.038), step_between(0.18, 0.62, done))
+        color = blend(color, rgb(0.150, 0.048, 0.0135), step_between(0.60, 1.0, done))
+        // Hollows hold oil and shadow.
+        color = dim(blend(color, rgb(0.72, 0.47, 0.185), crumb * 0.5), 0.70 + 0.36 * step_between(0.05, 0.50, h))
+        s.put(i, 0.08 + 0.80 * h + 0.12 * crumb, color, 0.58 - 0.22 * step_between(0.60, 0.15, h) - 0.10 * step_between(0.5, 0.8, heat), 0.0)
+    }
+    s.finish(0.030)
+}
+
+// ---- Metal, paint, plastic, glass ----------------------------------------
+
+/// Sheet steel brushed along U, with cross scratches and wiped grease.
+priv fn brushed_steel(mut s: Synth) {
+    let n = s.size
+    add_noise(mut s.a, n, 3, n / 2, 81, 1.0, .Plain)
+    add_noise(mut s.a, n, 7, n / 3, 82, 0.8, .Plain)
+    add_noise(mut s.a, n, 2, n / 8, 83, 0.5, .Plain)
+    to_unit(mut s.a)
+    add_fbm(mut s.b, n, 3, 4, 5, 0.55, 84, 1.0, .Plain)
+    to_unit(mut s.b)
+    add_strokes(mut s.c, n, 90, 0.05, 0.35, 0.8, 0.0, 0.5, 1.0, 85)
+    add_strokes(mut s.c, n, 60, 0.02, 0.10, 0.8, 1.5, 1.6, 1.0, 86)
+    for i in 0..n * n {
+        let line = s.a[i]
+        let scratch = unit(s.c[i])
+        let grease = step_between(0.56, 0.88, s.b[i])
+        let tone = 0.545 + 0.12 * (line - 0.5) + 0.12 * scratch
+        let color = blend(rgb(tone * 1.01, tone, tone * 0.965), rgb(0.40, 0.355, 0.285), grease * 0.35)
+        s.put(i, 0.5 + 0.44 * (line - 0.5) - 0.25 * scratch, color, 0.46 + 0.20 * (line - 0.5) + 0.20 * grease + 0.14 * scratch, 0.97 - 0.10 * grease)
+    }
+    s.finish(0.00085)
+}
+
+/// Powder coat: orange peel, scratches down to steel, chips with a rust halo.
+priv fn painted_metal(mut s: Synth) {
+    let n = s.size
+    add_fbm(mut s.a, n, 52, 52, 2, 0.45, 91, 1.0, .Plain)
+    to_unit(mut s.a)
+    add_fbm(mut s.b, n, 4, 4, 6, 0.6, 92, 1.0, .Plain)
+    to_unit(mut s.b)
+    add_strokes(mut s.c, n, 85, 0.015, 0.14, 0.95, 0.2, 1.4, 1.5, 93)
+    add_discs(mut s.d, n, 34, 0.0060, 0.032, 1.0, 94)
+    add_fbm(mut s.e, n, 26, 1, 4, 0.7, 95, 1.0, .Plain)
+    to_unit(mut s.e)
+    add_fbm(mut s.f, n, 26, 26, 4, 0.72, 96, 1.0, .Plain)
+    to_unit(mut s.f)
+    for i in 0..n * n {
+        // The disc says where paint lifted, the noise where it tore.
+        let ragged = s.d[i] * (2.2 * s.f[i] - 0.25)
+        let chip = step_between(0.42, 0.50, ragged)
+        let rust = step_between(0.06, 0.42, ragged) * (0.35 + 0.65 * s.f[i])
+        let scratch = step_between(0.35, 0.75, s.c[i]) * (1.0 - chip)
+        let grime = step_between(0.48, 1.05, s.e[i]) * (0.4 + 0.6 * s.b[i])
+        let color = dim(rgb(0.90, 0.90, 0.90), 0.90 + 0.14 * (s.b[i] - 0.5) + 0.05 * (s.a[i] - 0.5))
+        color = blend(color, rgb(0.36, 0.33, 0.29), grime * 0.55)
+        color = blend(color, rgb(0.34, 0.115, 0.035), rust * 0.75)
+        color = blend(color, dim(rgb(0.20, 0.085, 0.038), 0.6 + 0.8 * s.f[i]), chip)
+        color = blend(color, rgb(0.62, 0.61, 0.59), scratch * 0.85)
+        let height = 0.60 + 0.13 * (s.a[i] - 0.5) - 0.24 * chip - 0.20 * scratch + 0.05 * rust * (1.0 - chip) + 0.10 * chip * (s.f[i] - 0.5)
+        s.put(i, height, color, 0.46 + 0.10 * (s.a[i] - 0.5) + 0.16 * grime + 0.34 * chip + 0.18 * rust - 0.06 * scratch, 0.92 * scratch * scratch)
+    }
+    s.finish(0.0032)
+}
+
+/// Rolled steel slats, spangled zinc, grime packed into the hinges.
+priv fn shutter(mut s: Synth) {
+    let n = s.size
+    cells(mut s.a, mut s.b, mut s.c, n, 34, 34, 1.0, 181)
+    add_fbm(mut s.d, n, 4, 4, 5, 0.6, 182, 1.0, .Plain)
+    to_unit(mut s.d)
+    add_fbm(mut s.e, n, 30, 2, 3, 0.6, 183, 1.0, .Plain)
+    to_unit(mut s.e)
+    add_strokes(mut s.f, n, 60, 0.02, 0.12, 0.85, 0.0, 1.5, 1.0, 184)
+    let pixel = 1.0 / n.to_f32()
+    for y in 0..n {
+        let f = ((y.to_f32() + 0.5) * pixel * 11.0).fract()
+        // Each slat is a shallow curve that hooks over the next.
+        let curve = (f * std.f32.PI).sin().max(0.0).sqrt()
+        let hinge = step_between(0.075, 0.025, f) + step_between(0.93, 0.98, f)
+        for x in 0..n {
+            let i = y * n + x
+            let spangle = s.c[i]
+            let run = step_between(0.55, 0.90, s.e[i])
+            let grime = unit(hinge * 0.85 + step_between(0.30, 0.0, f) * 0.35 + run * 0.35)
+            let rust = step_between(0.80, 0.97, s.d[i] * 0.7 + s.e[i] * 0.3 + hinge * 0.10)
+            let scratch = unit(s.f[i])
+            let tone = 0.47 + 0.16 * (spangle - 0.5) + 0.06 * (s.d[i] - 0.5) + 0.12 * scratch
+            let color = blend(rgb(tone * 0.985, tone, tone * 1.01), rgb(0.080, 0.072, 0.060), grime * 0.66)
+            color = blend(color, rgb(0.30, 0.105, 0.035), rust * 0.85)
+            let height = 0.14 + 0.72 * curve * (1.0 - unit(hinge) * 0.8) + 0.010 * (spangle - 0.5) - 0.02 * scratch
+            s.put(i, height, color, 0.45 + 0.16 * (spangle - 0.5) + 0.26 * grime + 0.40 * rust, 0.90 - 0.46 * grime - 0.80 * rust)
+        }
+    }
+    s.finish(0.020)
+}
+
+/// Small glazed facade tiles in stack bond. No two sit quite flat, which is
+/// what makes a wet wall of them glitter.
+priv fn ceramic_tile(mut s: Synth) {
+    let n = s.size
+    add_fbm(mut s.a, n, 3, 3, 5, 0.6, 91, 1.0, .Plain)
+    to_unit(mut s.a)
+    add_fbm(mut s.b, n, 40, 3, 3, 0.6, 97, 1.0, .Plain)
+    to_unit(mut s.b)
+    add_fbm(mut s.c, n, 60, 60, 2, 0.7, 98, 1.0, .Plain)
+    to_unit(mut s.c)
+    let pixel = 1.0 / n.to_f32()
+    for y in 0..n {
+        let v = (y.to_f32() + 0.5) * pixel * 16.0
+        let row = v.floor()
+        let fv = v - row
+        for x in 0..n {
+            let i = y * n + x
+            let u = (x.to_f32() + 0.5) * pixel * 8.0
+            let col = u.floor()
+            let fu = u - col
+            let cu = col.to_u32()
+            let rv = row.to_u32()
+            let edge = std.f32.min(std.f32.min(fu, 1.0 - fu) * 0.125, std.f32.min(fv, 1.0 - fv) * 0.0625)
+            let mortar = step_between(0.0042, 0.0026, edge)
+            let bevel = step_between(0.0030, 0.0085, edge)
+            let id = hash01(cu, rv, 99)
+            let tilt = (fu - 0.5) * (hash01(cu, rv, 100) - 0.5) + (fv - 0.5) * (hash01(cu, rv, 101) - 0.5)
+            let missing = hash01(cu, rv, 102) > 0.985
+            let run = step_between(0.55, 0.92, s.b[i]) * (0.4 + 0.6 * s.a[i])
+            let color = dim(rgb(0.86, 0.85, 0.83), 0.80 + 0.28 * id + 0.08 * (s.a[i] - 0.5))
+            if id > 0.90 {
+                color = blend(color, rgb(0.62, 0.52, 0.42), 0.6)
+            }
+            color = blend(color, rgb(0.20, 0.185, 0.155), run * 0.60)
+            let paste = dim(rgb(0.115, 0.108, 0.098), 0.6 + 0.8 * s.c[i])
+            if missing {
+                color = dim(paste, 1.8)
+            }
+            color = blend(color, paste, mortar)
+            let raised = if missing { 0.10 } else { 0.62 + 0.34 * tilt }
+            let height = 0.12 + bevel * raised + 0.03 * (s.c[i] - 0.5) * mortar
+            let rough = if missing { 0.95 } else { 0.38 + 0.10 * (id - 0.5) + 0.22 * run + 0.04 * (s.c[i] - 0.5) }
+            s.put(i, height, color, lerp(rough, 1.0, mortar), 0.0)
+        }
+    }
+    s.finish(0.0100)
+}
+
+/// Moulded polypropylene: fine pebble, sink marks, white scuffs.
+priv fn plastic(mut s: Synth) {
+    let n = s.size
+    add_fbm(mut s.a, n, fit(120, n), fit(120, n), 1, 0.5, 141, 1.0, .Plain)
+    to_unit(mut s.a)
+    add_fbm(mut s.b, n, 3, 3, 5, 0.55, 142, 1.0, .Plain)
+    to_unit(mut s.b)
+    add_strokes(mut s.c, n, 300, 0.010, 0.085, 0.9, 0.3, 1.57, 1.1, 143)
+    add_discs(mut s.d, n, 220, 0.0012, 0.004, 0.8, 144)
+    for i in 0..n * n {
+        let scuffed = step_between(0.45, 0.80, s.b[i])
+        let scuff = unit(s.c[i]) * (0.35 + 0.65 * scuffed)
+        let dust = unit(s.d[i]) * 0.5
+        let color = dim(rgb(0.88, 0.88, 0.88), 0.94 + 0.10 * (s.b[i] - 0.5))
+        color = blend(color, rgb(1.0, 1.0, 1.0), scuff * 0.55)
+        color = blend(color, rgb(0.42, 0.39, 0.35), dust + 0.10 * scuffed)
+        let height = 0.55 + 0.16 * (s.a[i] - 0.5) + 0.12 * (s.b[i] - 0.5) - 0.24 * scuff
+        s.put(i, height, color, 0.44 + 0.08 * (s.a[i] - 0.5) + 0.18 * scuffed + 0.24 * scuff + 0.10 * dust, 0.0)
+    }
+    s.finish(0.0026)
+}
+
+/// Case glass fogged from inside: a mist of fine beads, bigger ones that
+/// drank their neighbours, and clear tracks where some ran down.
+priv fn frosted_glass(mut s: Synth) {
+    let n = s.size
+    let pixel = 1.0 / n.to_f32()
+    let fine = fit(150, n)
+    cells(mut s.a, mut s.b, mut s.c, n, fine, fine, 0.9, 201)
+    add_discs(mut s.d, n, 520, 0.0035, 0.0145, 1.0, 202)
+    add_fbm(mut s.e, n, 3, 3, 5, 0.55, 203, 1.0, .Plain)
+    to_unit(mut s.e)
+    for k in 0..9u32 {
+        // A track wanders down the pane and leaves small beads behind.
+        let x = hash01(k, 0, 204) * n.to_f32()
+        let y = hash01(k, 1, 204) * n.to_f32()
+        let long = ((0.25 + 0.5 * hash01(k, 2, 204)) * n.to_f32()).to_u64()
+        for i in 0..long {
+            let t = i.to_f32()
+            let sway = 5.0 * (t * 0.021 * 512.0 * pixel + hash01(k, 3, 204) * 6.0).sin() + 2.0 * (t * 0.063 * 512.0 * pixel).sin()
+            splat(mut s.f, n, x + sway / (512.0 * pixel), y - t, 0.0075 * n.to_f32(), 0.34)
+        }
+    }
+    for i in 0..n * n {
+        let track = step_between(0.30, 0.9, s.f[i])
+        let drop = unit(s.d[i] * 1.3)
+        let mist = step_between(0.48, 0.10, s.a[i]) * (0.35 + 0.65 * s.c[i]) * (1.0 - track) * (1.0 - unit(drop * 3.0))
+        let fog = (0.40 + 0.60 * s.e[i]) * (1.0 - track) * (1.0 - unit(drop * 2.5))
+        let tone = 0.70 + 0.22 * fog
+        s.put(i, 0.10 + 0.80 * drop.max(0.0).sqrt() + 0.20 * mist, rgb(tone * 0.985, tone, tone), 0.12 + 0.66 * fog, 0.0)
+    }
+    s.finish(0.0075)
+}
+
+/// Ripples for moving water: gradient noise dragged through its own swirl.
+priv fn water(mut s: Synth) {
+    let n = s.size
+    let pixel = 1.0 / n.to_f32()
+    add_fbm(mut s.a, n, 3, 3, 3, 0.5, 211, 1.0, .Plain)
+    add_fbm(mut s.b, n, 8, 9, 3, 0.46, 212, 1.0, .Plain)
+    for y in 0..n {
+        for x in 0..n {
+            let i = y * n + x
+            let u = (x.to_f32() + 0.5) * pixel
+            let v = (y.to_f32() + 0.5) * pixel
+            // Curl of the slow field: divergence-free, so nothing bunches up.
+            let e = 4.0 * pixel
+            let du = sample(s.a, n, u, v + e) - sample(s.a, n, u, v - e)
+            let dv = sample(s.a, n, u - e, v) - sample(s.a, n, u + e, v)
+            s.c[i] = sample(s.b, n, u + du * 0.10, v + dv * 0.10) + 0.55 * s.a[i]
+        }
+    }
+    to_unit(mut s.c)
+    for i in 0..n * n {
+        let h = s.c[i]
+        let tone = 0.72 + 0.28 * h
+        s.put(i, h, rgb(tone, tone, tone), 0.42 + 0.16 * (1.0 - h), 0.0)
+    }
+    s.finish(0.024)
+}
+
+// ---- Cloth ---------------------------------------------------------------
+
+/// Plain weave: `threads` crossings per tile, warp and weft trading places.
+/// Leaves thread height in `a` and which one is on top in `b`. `c` pushes the
+/// threads around by up to `slack` of their spacing.
+priv fn weave(mut s: Synth, threads: u64, flat: f32, slack: f32) {
+    let n = s.size
+    let pixel = 1.0 / n.to_f32()
+    let count = threads.to_f32()
+    for y in 0..n {
+        for x in 0..n {
+            let i = y * n + x
+            let slub = (s.c[i] - 0.5) * slack
+            let u = (x.to_f32() + 0.5) * pixel * count + slub
+            let v = (y.to_f32() + 0.5) * pixel * count + slub
+            let iu = (u + count).floor()
+            let iv = (v + count).floor()
+            let fu = (u + count - iu) * 2.0 - 1.0
+            let fv = (v + count - iv) * 2.0 - 1.0
+            let over = (iu + iv).to_u32() & 1 == 0
+            // Across the thread it is round, along it rises over the crossing.
+            let across = if over { fu } else { fv }
+            let along = if over { fv } else { fu }
+            let round = (1.0 - across * across * (1.0 - flat)).max(0.0).sqrt()
+            s.a[i] = step_between(1.0, 0.86, across.abs()) * round * (1.0 - 0.45 * along * along)
+            s.b[i] = if over { 1.0 } else { 0.0 }
+        }
+    }
+}
+
+/// Woven polyethylene sheet: flat shiny tapes under a film, creased by use.
+priv fn tarp(mut s: Synth) {
+    let n = s.size
+    add_fbm(mut s.c, n, 6, 6, 4, 0.5, 111, 1.0, .Plain)
+    to_unit(mut s.c)
+    weave(mut s, n / 8, 0.75, 0.30)
+    add_noise(mut s.d, n, 3, 4, 113, 1.0, .Ridge)
+    add_noise(mut s.d, n, 7, 6, 114, 0.55, .Ridge)
+    to_unit(mut s.d)
+    add_fbm(mut s.e, n, 4, 4, 5, 0.6, 115, 1.0, .Plain)
+    to_unit(mut s.e)
+    for i in 0..n * n {
+        let thread = s.a[i]
+        let crease = step_between(0.72, 0.97, s.d[i])
+        let dirt = step_between(0.45, 1.15, s.e[i])
+        let color = dim(rgb(0.86, 0.86, 0.86), 0.87 + 0.13 * thread + 0.03 * (s.b[i] - 0.5))
+        color = blend(color, rgb(1.0, 1.0, 1.0), crease * 0.30)
+        color = blend(color, rgb(0.34, 0.31, 0.27), dirt * 0.26)
+        let height = 0.24 + 0.13 * thread + 0.40 * s.d[i] + 0.08 * (s.e[i] - 0.5)
+        s.put(i, height, color, 0.44 + 0.10 * (1.0 - thread) + 0.18 * dirt + 0.10 * crease, 0.0)
+    }
+    s.finish(0.0110)
+}
+
+/// Parasol canvas: fine round yarn with slubs, slack folds and rain marks.
+priv fn parasol(mut s: Synth) {
+    let n = s.size
+    add_fbm(mut s.c, n, 5, 40, 3, 0.6, 121, 1.0, .Plain)
+    add_fbm(mut s.c, n, 40, 5, 3, 0.6, 122, 1.0, .Plain)
+    to_unit(mut s.c)
+    weave(mut s, n / 4, 0.25, 0.10)
+    add_fbm(mut s.d, n, 2, 2, 4, 0.5, 123, 1.0, .Plain)
+    to_unit(mut s.d)
+    add_fbm(mut s.e, n, 90, 90, 2, 0.7, 124, 1.0, .Plain)
+    to_unit(mut s.e)
+    for i in 0..n * n {
+        let thread = s.a[i]
+        let slub = s.c[i]
+        let tide = step_between(0.58, 0.62, s.d[i]) * step_between(0.70, 0.63, s.d[i])
+        let color = dim(rgb(0.88, 0.88, 0.88), (0.66 + 0.34 * thread) * (0.84 + 0.30 * slub) * (0.94 + 0.12 * s.e[i]))
+        color = blend(color, rgb(0.48, 0.44, 0.40), tide * 0.25 + step_between(0.75, 1.0, s.d[i]) * 0.22)
+        let height = 0.20 + 0.36 * thread + 0.12 * (slub - 0.5) + 0.40 * s.d[i]
+        s.put(i, height, color, 0.50 + 0.07 * (1.0 - thread) + 0.05 * (s.e[i] - 0.5), 0.0)
+    }
+    s.finish(0.0062)
+}
+
+/// Lantern silk stretched over eight bamboo hoops per tile. It sags between
+/// them, and height doubles as how much light the cloth lets out.
+priv fn lantern_silk(mut s: Synth) {
+    let n = s.size
+    let pixel = 1.0 / n.to_f32()
+    add_noise(mut s.a, n, n / 4, 3, 131, 1.0, .Plain)
+    add_noise(mut s.a, n, n / 8, 5, 132, 0.6, .Plain)
+    add_noise(mut s.a, n, 3, n / 4, 133, 0.35, .Plain)
+    to_unit(mut s.a)
+    add_fbm(mut s.b, n, 4, 4, 4, 0.6, 134, 1.0, .Plain)
+    to_unit(mut s.b)
+    for y in 0..n {
+        let f = ((y.to_f32() + 0.5) * pixel * 8.0).fract()
+        let mid = (f * std.f32.PI).sin()
+        let hoop = step_between(0.060, 0.025, std.f32.min(f, 1.0 - f))
+        for x in 0..n {
+            let i = y * n + x
+            let u = (x.to_f32() + 0.5) * pixel
+            // Soft vertical pleats gather at the hoops.
+            let pleat = 0.5 + 0.5 * (u * 24.0 * std.f32.TAU + 0.8 * (s.b[i] - 0.5)).cos()
+            let gather = 1.0 - 0.65 * mid
+            let fibre = s.a[i]
+            let tone = (0.74 + 0.26 * mid) * (0.86 + 0.28 * fibre) * (1.0 - 0.20 * pleat * gather) * (0.90 + 0.20 * s.b[i])
+            let color = blend(rgb(0.90 * tone, 0.90 * tone, 0.90 * tone), rgb(0.30, 0.22, 0.13), hoop * 0.80)
+            let height = 0.44 - 0.16 * mid + 0.34 * hoop + 0.16 * pleat * gather + 0.06 * (fibre - 0.5)
+            s.put(i, height, color, 0.50 + 0.14 * (fibre - 0.5) + 0.12 * hoop, 0.0)
+        }
+    }
+    s.finish(0.0120)
+}
+
+// ---- Sampling noise ------------------------------------------------------
+
+/// Four independent blue-noise channels on a 128 texel tile, repeated.
+///
+/// Each round removes what a small gaussian can see, then ranks the values so
+/// the distribution stays exactly uniform. Low frequencies die out and the
+/// error a dither leaves behind is too fine to notice.
+priv fn blue_noise(mut s: Synth) {
+    let n = s.size
+    let m = std.num.min(n, 128)
+    let count = m * m
+    let x: Vec<f32> = Vec.filled(count, 0.0)
+    let low: Vec<f32> = Vec.filled(count, 0.0)
+    let tmp: Vec<f32> = Vec.filled(count, 0.0)
+    let order: Vec<u32> = Vec.filled(count, 0)
+    for channel in 0..4u64 {
+        for i in 0..count {
+            x[i] = hash01((i % m).to_u32(), (i / m).to_u32(), 231 + channel.to_u32())
+        }
+        for _ in 0..7u64 {
+            for i in 0..count {
+                low[i] = x[i]
+            }
+            blur(mut low, mut tmp, m, 1.5)
+            for i in 0..count {
+                x[i] -= low[i]
+            }
+            equalize(mut x, mut order)
+        }
+        for i in 0..n * n {
+            let at = i / n % m * m + i % n % m
+            let v = (x[at] * 256.0).to_u8()
+            s.normal_rough_metal[i * 4 + channel] = v
+            s.albedo_height[i * 4 + channel] = v
+        }
+    }
+}
+
+/// Replaces every value by its rank, mapped to the centres of equal steps.
+/// Counting sort on 16 bits: ties keep their scan order.
+priv fn equalize(mut x: [f32], mut order: [u32]) {
+    let count = x.len()
+    let lo = x[0]
+    let hi = x[0]
+    for i in 0..count {
+        lo = std.f32.min(lo, x[i])
+        hi = std.f32.max(hi, x[i])
+    }
+    let k = 65535.0 / (hi - lo).max(1e-9)
+    let starts: Vec<u32> = Vec.filled(65537, 0)
+    for i in 0..count {
+        starts[((x[i] - lo) * k).to_u64() + 1] += 1
+    }
+    for b in 0..65536u64 {
+        starts[b + 1] += starts[b]
+    }
+    for i in 0..count {
+        let b = ((x[i] - lo) * k).to_u64()
+        order[i] = starts[b]
+        starts[b] += 1
+    }
+    for i in 0..count {
+        x[i] = (order[i].to_f32() + 0.5) / count.to_f32()
+    }
+}

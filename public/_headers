@@ -16,6 +16,10 @@
 /lantern.svg
   Cache-Control: public, max-age=86400, stale-while-revalidate=604800
 
+/*.wasm
+  Content-Type: application/wasm
+  Cache-Control: public, max-age=0, must-revalidate
+
 /
   Cache-Control: public, max-age=0, must-revalidate
 

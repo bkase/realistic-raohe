@@ -62,24 +62,23 @@ async function desktopCheck(){
   watch(page)
   await page.goto(server.resolvedUrls.local[0] + (capture||benchmark?'?scale=1':''))
   await page.waitForFunction(() => window.market?.frames>4 && !document.querySelector('#loading'))
-  const info = await page.evaluate(() => {
-    const {ctx,stats} = market
-    const bounce = ctx.grid.uBounce.value.image.data
-    let characters=0
-    ctx.scene.traverse(o=>{if(o.isSkinnedMesh)characters++})
-    return {gpu:window.diagnostics[0],...stats,lights:ctx.lamps.length,fixtures:ctx.fixtures?.length,
-      characters,
-      menus:new Set(ctx.stalls.map(a=>a.type)).size, stalls:ctx.stalls.length,
-      bounce:bounce.some((x,i)=>i%4!==3 && x>0), views:Object.keys(market.views)}
-  })
+  const info = await page.evaluate(()=>({
+    gpu:market.gpu,...market.stats,views:Object.keys(market.views),lions:market.lions,
+    compact:market.compact
+  }))
   console.log(info)
   if(benchmark){
     const size=page.viewportSize()
     await profile(page,Number(benchmark.split('=')[1])||1920)
     await page.setViewportSize(size)
   }
-  assert.equal(info.characters,0)
-  assert.ok(info.stalls>=40)
+  assert.equal(info.stalls,46)
+  assert.equal(info.programs,31)
+  assert.ok(info.draws>0 && info.triangles>100000)
+  assert.ok(info.signs===info.jobs && info.jobs>=172 && info.fans>0)
+  assert.ok(info.fixtures>0)
+  assert.equal(info.probe,!info.compact)
+  assert.ok(Math.abs(info.lions[0]-17.045)<.001)
   assert.ok(info.lights>500 && info.bounce && info.batches<info.count/20)
   assert.equal(info.menus,13)
   assert.equal(info.views.length,10)
@@ -94,16 +93,20 @@ async function desktopCheck(){
   for (const [i,name] of info.views.entries()) {
     await page.keyboard.press('Digit'+((i+1)%10))
     await page.waitForFunction(n=>{
-      const {camera,views}=market
-      const [x,,z]=views[n]
-      return Math.abs(camera.position.x-x)+Math.abs(camera.position.z-z)<.03
+      const [x,,z]=market.views[n]
+      return Math.abs(market.pose[0]-x)+Math.abs(market.pose[2]-z)<.03
     },name)
     await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))))
-    assert.equal(await page.evaluate(()=>market.renderer.getContext().getError()),0)
+    const sample=await page.evaluate(()=>({
+      ...market.inspect(),error:market.gl.getError(),finite:market.pose.every(Number.isFinite),
+      draws:market.stats.draws,triangles:market.stats.triangles
+    }))
+    assert.equal(sample.error,0,name)
+    assert.equal(sample.invalid,0,name+' non-finite HDR samples')
+    assert.ok(sample.finite && sample.peak>.1 && sample.draws>0 && sample.triangles>0,name)
     if (capture) await save(name)
     if(name==='temple'){
-      const inspect=()=>page.evaluate(()=>market.ctx.scene.children
-        .filter(o=>o.name.startsWith('Ciyou •')).map(o=>o.geometry.index.count/3))
+      const inspect=()=>page.evaluate(()=>Array.from(market.guardians))
       const distant=await inspect()
       assert.equal(distant.length,2)
       assert.ok(distant.every(n=>n<2000))
@@ -112,35 +115,32 @@ async function desktopCheck(){
         ['lioness',[14.38,1.29,2.34,.436,-.09,55]],
         ['lion',[17.045,1.21,2.4,-.41,-.077,54]]
       ]){
-        await page.evaluate(v=>market.walk.jump(v),position)
+        await page.evaluate(v=>market.jump(v),position)
         await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
         if(capture)await save(filename)
       }
       assert.ok((await inspect()).some(n=>n>=40000))
     }
-    if (name==='gate') assert.equal(await page.evaluate(()=>market.ctx.sheltered),false)
-    if(name==='buns' && info.fixtures){
-      await page.waitForFunction(()=>market.ctx.history.uHistoryValid.value===1)
+    if (name==='gate') assert.equal(await page.evaluate(()=>market.sheltered),false)
+    if(name==='buns'){
+      await page.waitForFunction(()=>market.history)
       const check=await page.evaluate(()=>{
-        const {ctx}=market
-        const assigned=ctx.fixtures.filter(f=>f.slot>=0)
-        return {assigned:assigned.length,distinct:new Set(assigned.map(f=>f.slot)).size,
-          depthSize:ctx.grid.uShade.value.image.width,
-          historySize:ctx.history.uSceneHistory.value.image.width}
+        const ids=Array.from(market.slots).filter(Boolean)
+        return {assigned:ids.length,distinct:new Set(ids).size,
+          depthSize:market.stats.shadowSize,historySize:market.inspect().historyWidth}
       })
       assert.ok(check.assigned>0 && check.assigned<=16)
       assert.equal(check.distinct,check.assigned)
-      assert.ok(check.depthSize>1000 && check.historySize>0)
-      console.log('Live shadows and glossy reflection history',check)
+      assert.equal(check.depthSize,info.compact?1024:2048)
+      assert.ok(check.historySize>0)
+      console.log('Live shadows and reflection history',check)
     }
     if(name==='table'){
-      assert.ok(await page.evaluate(()=>market.ctx.cover?.parasol))
-      if(info.fixtures)assert.ok(await page.evaluate(()=>{
-        const history=market.ctx.history
-        return history.uShopFade.value.x===1&&history.uCurrentShop.value?.isCubeTexture
-      }))
+      assert.ok(await page.evaluate(()=>market.parasol && market.sheltered))
+      if(info.probe)await page.waitForFunction(()=>market.fade===1 && market.probeReady &&
+        Math.hypot(market.probeX-market.pose[0],market.probeZ-market.pose[2])<.01)
     }
-    if (name==='shelter') assert.equal(await page.evaluate(()=>market.ctx.sheltered),true)
+    if (name==='shelter') assert.equal(await page.evaluate(()=>market.sheltered),true)
   }
   if (capture) {
     for (const [name,view] of Object.entries({
@@ -155,39 +155,46 @@ async function desktopCheck(){
       grill:[-2.82,1.49,-10.00,1.5,-.367,55],
       crossing:[1.89,1.58,-23.18,.092,.14,67]
     })) {
-      await page.evaluate(view=>market.walk.jump(view),view)
+      await page.evaluate(view=>market.jump(view),view)
       await save(name)
     }
   }
 
-  await page.keyboard.press('Digit1')
+  async function returnToGate(){
+    await page.keyboard.press('Digit1')
+    // Camera jumps take effect on the next Blood tick. A previous viewpoint
+    // can already satisfy the walking target before the key reaches the engine.
+    await page.waitForFunction(()=>Math.abs(market.pose[2]-market.views.gate[2])<.01)
+  }
+  await returnToGate()
   await page.keyboard.down('w')
-  await page.waitForFunction(()=>market.camera.position.z<10.55)
+  await page.waitForFunction(()=>market.pose[2]<10.55)
   await page.keyboard.up('w')
-  await page.waitForFunction(()=>market.ctx.tracks.some(t=>t.z>=0 && t.y>9))
+  await page.waitForFunction(()=>market.steps>0 && market.foot[2]>=0 && market.foot[1]>9)
   await page.mouse.move(260,300)
   await page.mouse.down()
   await page.mouse.move(430,250,{steps:6})
   await page.mouse.up()
-  await page.waitForFunction(()=>market.camera.rotation.y<-.25)
+  await page.waitForFunction(()=>market.pose[3]<-.25)
   await page.keyboard.down('c')
-  await page.waitForFunction(()=>market.camera.position.y<.86)
+  await page.waitForFunction(()=>market.pose[1]<.86)
   await page.keyboard.up('c')
   assert.equal(await page.getAttribute('#sound','aria-pressed'),'true')
+  assert.equal(await page.evaluate(()=>market.audio),'worklet')
   await page.keyboard.press('m')
   assert.equal(await page.getAttribute('#sound','aria-pressed'),'false')
-  await page.keyboard.press('Digit1')
+  await returnToGate()
   const cdp=await page.context().newCDPSession(page)
   const touch=(type,touchPoints)=>cdp.send('Input.dispatchTouchEvent',{type,touchPoints})
   await touch('touchStart',[{id:1,x:140,y:420},{id:2,x:900,y:320}])
   await touch('touchMove',[{id:1,x:140,y:355},{id:2,x:1035,y:320}])
-  await page.waitForFunction(()=>market.camera.position.z<11.08 && market.camera.rotation.y<-.22)
+  await page.waitForFunction(()=>market.pose[2]<11.08 && market.pose[3]<-.22)
   await touch('touchEnd',[])
   console.log('Walk, look, crouch, multi-touch, rain cover, sound and ten camera views passed.',
-    await page.evaluate(()=>({fps:market.fps,draws:market.renderer.info.render.calls,frames:market.frames})))
-  assert.equal(await page.evaluate(()=>market.renderer.getContext().isContextLost()),false)
+    await page.evaluate(()=>({fps:market.fps,draws:market.stats.draws,triangles:market.stats.triangles,audio:market.audio,frames:market.frames})))
+  assert.equal(await page.evaluate(()=>market.gl.isContextLost()),false)
   assert.deepEqual(errors,[])
-  if(benchmark && info.fixtures){
+  if(!info.compact){
     await page.goto(server.resolvedUrls.local[0]+'?view=lions')
     await page.waitForFunction(()=>window.market?.frames>8 && !document.querySelector('#loading'))
     const result=await exerciseBudget(page)
@@ -195,19 +202,43 @@ async function desktopCheck(){
     assert.equal(result.error,0)
     assert.ok(result.reduced<result.initialWidth && result.events.some(e=>e[2]===0))
     assert.equal(result.final,page.viewportSize().width)
-    console.log('Adaptive lighting, render size and MSAA transitions passed',result)
+    console.log('Adaptive lighting, render size and sample budget transitions passed',result)
   }
   await page.close()
   if (existsSync('dist/Raohe.html')) {
     const offline=await browser.newPage({offline:true,viewport:{width:1000,height:625}})
     watch(offline)
+    // Exercise the file-origin fallback on a browser without a worklet.
+    // Listen to the actual buffers scheduled on its native AudioContext.
+    await offline.addInitScript(()=>{
+      const Native=window.AudioContext
+      window.AudioContext=class extends Native {
+        get audioWorklet(){return undefined}
+        createBufferSource(){
+          const source=super.createBufferSource()
+          const start=source.start.bind(source)
+          source.start=(...args)=>{
+            for(let i=0;i<2;i++){
+              const data=source.buffer.getChannelData(i)
+              if(!data.every(Number.isFinite))throw Error('Non-finite audio sample')
+              if(data.some(x=>Math.abs(x)>1e-6))window.audioChannels=(window.audioChannels||0)|(1<<i)
+            }
+            start(...args)
+          }
+          return source
+        }
+      }
+    })
     await offline.goto(pathToFileURL(resolve('dist/Raohe.html')).href)
     await offline.waitForFunction(()=>!document.querySelector('#loading'))
     await offline.keyboard.press('Digit0')
+    await offline.waitForFunction(()=>window.audioChannels===3)
     await offline.waitForTimeout(1100)
     assert.deepEqual(await offline.evaluate(()=>[...document.fonts].map(f=>f.status)),['loaded','loaded'])
     assert.equal(await offline.getAttribute('#sound','aria-pressed'),'true')
     assert.equal(await offline.evaluate(()=>window.badShader),undefined)
+    assert.ok(await offline.evaluate(()=>window.RAOHE_ASSETS['raohe.wasm']?.startsWith('data:application/wasm;base64,')))
+    assert.equal(await offline.evaluate(()=>document.querySelector('#view').getContext('webgl2').getError()),0)
     assert.equal(await offline.evaluate(()=>document.querySelector('#view').getContext('webgl2').isContextLost()),false)
     assert.deepEqual(await offline.evaluate(()=>['cooking.webp','cooking-produce.webp','dining.webp','architecture/shops.webp','food.webp'].map(
       name=>window.RAOHE_ASSETS[name]?.startsWith('data:image/webp;base64,'))),[true,true,true,true,true])

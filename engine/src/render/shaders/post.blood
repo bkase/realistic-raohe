@@ -1,0 +1,309 @@
+// Screen-space passes. Each draws the fullscreen triangle and takes its input
+// sizes from textureSize, so only three of them need the pass block.
+//
+//   halfz          half R32F        <- uSceneDepth
+//   gtao           half RGBA8       <- uHalfZ, uSceneNormal, GI volumes
+//   gtao_blur      half RGBA8       <- uAoRaw, uHalfZ
+//   taa            full RGBA16F     <- uSceneColor, uHistory; uPass[0].x = history valid
+//   bloom_down     each level half the last, R11F or RGBA16F <- uBloomSrc
+//   bloom_up       <- uBloomSrc (smaller level), uBloomHigh (same size); uPass[0].x = spread, 0 = .62
+//   meter          64 x 64 RGBA16F with mips <- uSceneColor
+//   adapt          1 x 1 RG16F      <- uMeterTex, uExposurePrev; uPass[0].x = dt
+//   composite      screen, sRGB encoded <- uSceneColor, uBloomTex, uHalationTex, uExposureTex
+//
+// Bloom levels are separate textures with linear filtering.
+//
+// Picking emissive colours: exposure lands near 2, and AgX keeps a hue pure up
+// to about 1 after exposure. So lanterns and coloured signs want a peak near
+// .4 to .9, white tubes 2 to 4, bare bulbs 15 to 25.
+namespace raohe.shaders
+
+// One consistent texel per 2x2 block. Alternating min and max in a
+// checkerboard corrupts slanted planes: flat ground came out at .75.
+priv const HALFZ_FS: str = r#"
+uniform sampler2D uSceneDepth;
+layout(location=0) out vec4 oZ;
+void main(){oZ=vec4(linearZ(texelFetch(uSceneDepth,min(ivec2(gl_FragCoord.xy)*2,textureSize(uSceneDepth,0)-1),0).r),0.,0.,1.);}
+"#
+
+// Depth is always fetched at a texel centre. Sampling on a corner lets
+// rounding pick the row, which draws pinstripes across every flat table.
+priv const GTAO_FS: str = r#"
+uniform sampler2D uHalfZ;
+uniform sampler2D uSceneNormal;
+layout(location=0) out vec4 oAo;
+const float RADIUS=.45;
+ivec2 sz;
+vec3 viewAt(ivec2 q){q=clamp(q,ivec2(0),sz-1);return viewFromUv((vec2(q)*2.+.5)*uViewport.zw,texelFetch(uHalfZ,q,0).r);}
+void main(){
+  sz=textureSize(uHalfZ,0);ivec2 q=ivec2(gl_FragCoord.xy);vec3 p=viewAt(q);float z=-p.z;
+#ifdef NORMAL_FROM_DEPTH
+  vec3 e=viewAt(q+ivec2(1,0))-p,w=p-viewAt(q-ivec2(1,0)),n=viewAt(q+ivec2(0,1))-p,s=p-viewAt(q-ivec2(0,1));
+  vec3 N=normalize(cross(abs(e.z)<abs(w.z)?e:w,abs(n.z)<abs(s.z)?n:s));
+#else
+  vec3 N=mat3(uView)*octD(texelFetch(uSceneNormal,min(q*2,textureSize(uSceneNormal,0)-1),0).rg);
+#endif
+  vec3 V=normalize(-p),Nw=worldDir(N);if(dot(N,V)<.02)N=normalize(N+V*(.02-dot(N,V)));
+  float rpx=min(RADIUS/z*uProj[1][1]*.5*float(sz.y),float(sz.y)*.22);
+  if(z>40.||rpx<1.5){oAo=vec4(octE(Nw),1.,1.);return;}
+  float j0=ignT(gl_FragCoord.xy),j1=fract(j0*7.13+.7548777*mod(frameIndex(),64.)),vis=0.;vec3 bent=vec3(0.);
+  int slices=2,steps=uParams.z>1.5?3:4;
+  for(int i=0;i<slices;i++){
+    float phi=(float(i)+j0)*PI/float(slices);vec2 om=vec2(cos(phi),sin(phi));vec3 D=vec3(om,0.),A=normalize(cross(D,V)),T=normalize(D-dot(D,V)*V);
+    vec3 pn=N-A*dot(N,A);float pl=length(pn),cn=sat(dot(pn,V)/max(pl,1e-4)),g=(dot(T,pn)>=0.?1.:-1.)*facos(cn);
+    float lo0=cos(g+PI*.5),lo1=cos(g-PI*.5),c0=lo0,c1=lo1;
+    for(int k=0;k<steps;k++){float t=(float(k)+j1)/float(steps);ivec2 of=ivec2(round(om*(1.3+t*t*rpx)));vec3 a=viewAt(q+of)-p,b=viewAt(q-of)-p;float la=length(a),lb=length(b);
+      c0=max(c0,mix(dot(a,V)/max(la,1e-5),lo0,sat(la*la/(RADIUS*RADIUS))));c1=max(c1,mix(dot(b,V)/max(lb,1e-5),lo1,sat(lb*lb/(RADIUS*RADIUS))));}
+    float h0=-facos(c1),h1=facos(c0),sg=sin(g);
+    vis+=pl*.25*((cn+2.*h0*sg-cos(2.*h0-g))+(cn+2.*h1*sg-cos(2.*h1-g)));
+    float t0=(6.*sin(h0-g)-sin(3.*h0-g)+6.*sin(h1-g)-sin(3.*h1-g)+16.*sg-3.*(sin(h0+g)+sin(h1+g)))/12.,t1=(-cos(3.*h0-g)-cos(3.*h1-g)+8.*cn-3.*(cos(h0+g)+cos(h1+g)))/12.;
+    bent+=(T*t0+V*t1)*pl;}
+  vis=sat(vis/float(slices));
+  // 9 cm towards the strongest light, for the contact a shadow texel misses.
+  float cs=1.;
+  if(z<9.){vec3 P=eyePos()+worldDir(p),u=gridUvw(P+Nw*.12),dl=textureLod(uGiShR,u,0.).xyz*.3+textureLod(uGiShG,u,0.).xyz*.59+textureLod(uGiShB,u,0.).xyz*.11;float len=length(dl);
+    vec3 L=mat3(uView)*(dl/max(len,1e-6));
+    if(len>1e-5&&dot(N,L)>.05){vec3 st=L*(.09/8.),r=p+N*(.0015+.0012*z)+st*j0;
+      for(int k=0;k<8;k++){r+=st;vec2 ndc=(r.xy*vec2(uProj[0][0],uProj[1][1])/-r.z-uProj[2].xy)*.5+.5;if(any(greaterThan(abs(ndc-.5),vec2(.5))))break;
+        float dz=-r.z-texelFetch(uHalfZ,ivec2(ndc*vec2(sz)),0).r;if(dz>.0012+.0008*z&&dz<.05){cs=float(k)/8.*.55;break;}}
+      cs=mix(cs,1.,smoothstep(6.,9.,z));}}
+  oAo=vec4(octE(normalize(worldDir(bent)+Nw*1e-3)),vis,cs);
+}
+"#
+
+priv const GTAO_BLUR_FS: str = r#"
+uniform sampler2D uAoRaw;
+uniform sampler2D uHalfZ;
+layout(location=0) out vec4 oAo;
+void main(){
+  ivec2 q=ivec2(gl_FragCoord.xy),m=textureSize(uAoRaw,0)-1;float z=texelFetch(uHalfZ,q,0).r,W=0.;vec2 s=vec2(0.);vec3 b=vec3(0.),c=octD(texelFetch(uAoRaw,q,0).rg);
+  // Follow the surface's own slope, so a table seen edge-on still blurs.
+  vec2 g=vec2(texelFetch(uHalfZ,min(q+ivec2(1,0),m),0).r-texelFetch(uHalfZ,max(q-ivec2(1,0),ivec2(0)),0).r,texelFetch(uHalfZ,min(q+ivec2(0,1),m),0).r-texelFetch(uHalfZ,max(q-ivec2(0,1),ivec2(0)),0).r)*.5;
+  g=clamp(g,-.05*z,.05*z);
+  for(int y=-2;y<2;y++)for(int x=-2;x<2;x++){ivec2 p=clamp(q+ivec2(x,y),ivec2(0),m);vec4 a=texelFetch(uAoRaw,p,0);vec3 n=octD(a.rg);
+    float w=exp(-abs(texelFetch(uHalfZ,p,0).r-z-dot(g,vec2(x,y)))/(.010+.010*z))*(.15+.85*pow(sat(dot(n,c)),4.));s+=a.ba*w;b+=n*w;W+=w;}
+  oAo=vec4(octE(normalize(b+c*1e-3)),s/max(W,1e-4));
+}
+"#
+
+priv const TAA_FS: str = r#"
+uniform sampler2D uSceneColor;
+uniform sampler2D uHistory;
+layout(location=0) out vec4 oColor;
+vec3 Y(vec3 c){return vec3(dot(c,vec3(.25,.5,.25)),dot(c,vec3(.5,0.,-.5)),dot(c,vec3(-.25,.5,-.25)));}
+vec3 iY(vec3 c){return vec3(c.x+c.y-c.z,c.x+c.z,c.x-c.y-c.z);}
+vec3 squash(vec3 c){return c/(1.+peak(c));}
+vec3 unsquash(vec3 c){return c/max(1.-peak(c),1e-3);}
+vec3 catmull(vec2 uv){vec2 s=vec2(textureSize(uHistory,0)),p=uv*s,c=floor(p-.5)+.5,f=p-c,w0=f*(-.5+f*(1.-.5*f)),w1=1.+f*f*(-2.5+1.5*f),w2=f*(.5+f*(2.-1.5*f)),w3=f*f*(-.5+.5*f),w=w1+w2,m=(c+w2/w)/s,a=(c-1.)/s,b=(c+2.)/s;
+  vec4 r=vec4(textureLod(uHistory,vec2(m.x,a.y),0.).rgb,1.)*w.x*w0.y+vec4(textureLod(uHistory,vec2(a.x,m.y),0.).rgb,1.)*w0.x*w.y+vec4(textureLod(uHistory,m,0.).rgb,1.)*w.x*w.y+vec4(textureLod(uHistory,vec2(b.x,m.y),0.).rgb,1.)*w3.x*w.y+vec4(textureLod(uHistory,vec2(m.x,b.y),0.).rgb,1.)*w.x*w3.y;return max(r.rgb/r.a,0.);}
+void main(){
+  ivec2 q=ivec2(gl_FragCoord.xy),lim=textureSize(uSceneColor,0)-1;vec2 px=uViewport.zw,u=gl_FragCoord.xy*px;
+  vec4 C=texelFetch(uSceneColor,q,0);vec3 m=vec3(0.),m2=vec3(0.),F=vec3(0.);float zn=C.a,W=0.;ivec2 zq=q;
+  for(int y=-1;y<2;y++)for(int x=-1;x<2;x++){ivec2 p=clamp(q+ivec2(x,y),ivec2(0),lim);vec4 s=texelFetch(uSceneColor,p,0);vec3 c=Y(squash(s.rgb));m+=c;m2+=c*c;
+    if(s.a<zn){zn=s.a;zq=p;}vec2 d=vec2(x,y)-uJitter.xy;float w=exp(-2.29*dot(d,d));F+=c*w;W+=w;}
+  m/=9.;vec3 sd=sqrt(max(m2/9.-m*m,0.)),cur=F/W;
+  // Move with the closest surface in the neighbourhood, or edges tear.
+  vec2 zu=(vec2(zq)+.5)*px;vec4 h=uPrevViewProj*vec4(eyePos()+worldDir(viewFromUv(zu,zn)),1.);
+  vec2 mv=(h.xy/max(h.w,1e-4)*.5+.5-uJitter.zw*px)-(zu-uJitter.xy*px),hu=u+mv;
+  float ok=uPass[0].x*step(1e-3,h.w)*step(max(abs(hu.x-.5),abs(hu.y-.5)),.5),speed=length(mv/px);
+  // A tight clamp follows the noise of nine samples, so loosen it while the
+  // pixel stands still. Real changes still fade in over some twenty frames.
+  vec3 H=ok>0.?Y(squash(catmull(hu))):cur,e=sd*mix(mix(2.4,1.25,sat(speed*2.)),.85,sat(speed*.1))+1e-4,d=H-m,a=abs(d/e);float k=max(a.x,max(a.y,a.z));H=k>1.?m+d/k:H;
+  vec3 c=unsquash(iY(mix(H,cur,mix(1.,mix(.045,.15,sat(speed*.06)),ok))));
+  if(!(c.r+c.g+c.b<1e4))c=C.rgb;
+  oColor=vec4(max(c,0.),C.a);
+}
+"#
+
+priv const BLOOM_DOWN_FS: str = r#"
+in vec2 vUv;
+uniform sampler2D uBloomSrc;
+layout(location=0) out vec4 oColor;
+vec3 at(vec2 d){return max(textureLod(uBloomSrc,vUv+d/vec2(textureSize(uBloomSrc,0)),0.).rgb,0.);}
+void main(){
+  vec3 a=at(vec2(-2,2)),b=at(vec2(0,2)),c=at(vec2(2,2)),d=at(vec2(-2,0)),e=at(vec2(0)),f=at(vec2(2,0)),g=at(vec2(-2,-2)),h=at(vec2(0,-2)),i=at(vec2(2,-2)),
+    j=at(vec2(-1,1)),l=at(vec2(1,1)),m=at(vec2(-1,-1)),n=at(vec2(1,-1));
+  vec3 g0=(j+l+m+n)*.25,g1=(a+b+d+e)*.25,g2=(b+c+e+f)*.25,g3=(d+e+g+h)*.25,g4=(e+f+h+i)*.25,r;
+#ifdef KARIS
+  // Weight blocks by 1/(1+peak): a one-pixel LED cannot flicker the frame.
+  float w0=.5/(1.+peak(g0)),w1=.125/(1.+peak(g1)),w2=.125/(1.+peak(g2)),w3=.125/(1.+peak(g3)),w4=.125/(1.+peak(g4));
+  r=min((g0*w0+g1*w1+g2*w2+g3*w3+g4*w4)/(w0+w1+w2+w3+w4),vec3(64.));
+#else
+  r=g0*.5+(g1+g2+g3+g4)*.125;
+#endif
+  oColor=vec4(r,1.);
+}
+"#
+
+priv const BLOOM_UP_FS: str = r#"
+in vec2 vUv;
+uniform sampler2D uBloomSrc;
+uniform sampler2D uBloomHigh;
+layout(location=0) out vec4 oColor;
+void main(){
+  vec2 p=1./vec2(textureSize(uBloomSrc,0));vec3 r=textureLod(uBloomSrc,vUv,0.).rgb*4.;
+  r+=(textureLod(uBloomSrc,vUv+vec2(p.x,0),0.).rgb+textureLod(uBloomSrc,vUv-vec2(p.x,0),0.).rgb+textureLod(uBloomSrc,vUv+vec2(0,p.y),0.).rgb+textureLod(uBloomSrc,vUv-vec2(0,p.y),0.).rgb)*2.;
+  r+=textureLod(uBloomSrc,vUv+p,0.).rgb+textureLod(uBloomSrc,vUv-p,0.).rgb+textureLod(uBloomSrc,vUv+vec2(p.x,-p.y),0.).rgb+textureLod(uBloomSrc,vUv+vec2(-p.x,p.y),0.).rgb;
+  // Lerp, not add: glare moves energy around, it does not create any.
+  oColor=vec4(mix(textureLod(uBloomHigh,vUv,0.).rgb,r/16.,uPass[0].x>0.?uPass[0].x:.62),1.);
+}
+"#
+
+priv const METER_FS: str = r#"
+in vec2 vUv;
+uniform sampler2D uSceneColor;
+layout(location=0) out vec4 oMeter;
+void main(){
+  vec2 c=vUv-.5,px=1./vec2(textureSize(uSceneColor,0)),o=vec2(.25/64.);vec3 s=vec3(0.);
+  for(int i=0;i<4;i++)s+=min(textureLod(uSceneColor,clamp(vUv+o*vec2(i&1,i>>1)*2.-o,px,1.-px),0.).rgb,vec3(24.));
+  float w=1.3-dot(c,c)*1.77;vec2 f=(vUv-vec2(.5,.478))*vec2(1.4,1.);float k=exp(-dot(f,f)*54.);
+  // Focus averages in dioptres: a gap between two signs cannot pull it to infinity.
+  oMeter=vec4(log(.009+dot(s*.25,vec3(.222,.708,.07)))*w,w,clamp(1./max(textureLod(uSceneColor,vUv,0.).a,.05),.065,1.95)*k,k);
+}
+"#
+
+priv const ADAPT_FS: str = r#"
+uniform sampler2D uMeterTex;
+uniform sampler2D uExposurePrev;
+layout(location=0) out vec4 oExposure;
+void main(){
+  vec4 a=textureLod(uMeterTex,vec2(.5),16.);float L=exp(a.r/max(a.g,1e-3)),goal=clamp(.88*pow(.119/max(L,1e-4),.47),.57,1.71),dt=uPass[0].x;vec2 was=texelFetch(uExposurePrev,ivec2(0),0).rg;
+  float f=a.b/max(a.a,1e-4);
+  if(dt<=0.||!(was.x>.01)){oExposure=vec4(goal,f,0.,1.);return;}
+  // Eyes close down faster than they open up.
+  oExposure=vec4(mix(was.x,goal,1.-exp(-dt*(was.x>goal?3.7:1.68))),mix(was.y,f,1.-exp(-dt*5.2)),0.,1.);
+}
+"#
+
+priv const COMPOSITE_FS: str = r#"
+in vec2 vUv;
+uniform sampler2D uSceneColor;
+uniform sampler2D uBloomTex;
+uniform sampler2D uHalationTex;
+uniform sampler2D uExposureTex;
+uniform sampler2DArray uProcNormRM;
+layout(location=0) out vec4 oColor;
+// AgX in Rec.2020. Every matrix row sums to 1, so white stays white.
+const mat3 S2R=mat3(.6274,.0691,.0164,.3293,.9195,.0880,.0433,.0113,.8956);
+const mat3 R2S=mat3(1.6605,-.1246,-.0182,-.5876,1.1329,-.1006,-.0728,-.0083,1.1187);
+const mat3 AGI=mat3(.856627153315983,.137318972929847,.11189821299995,.0951212405381588,.761241990602591,.0767994186031903,.0482516061458583,.101439036467562,.811302368396859);
+const mat3 AGO=mat3(1.1271005818144368,-.1413297634984383,-.14132976349843826,-.11060664309660323,1.157823702216272,-.11060664309660294,-.016493938717834573,-.016493938717834257,1.2519364065950405);
+vec3 agx(vec3 c,float power,float satur){
+  c=AGI*(S2R*max(c,0.));c=sat((log2(max(c,1e-10))+12.47393)/16.5);vec3 a=c*c,b=a*a;
+  c=15.5*b*a-40.14*b*c+31.96*b-6.868*a*c+.4298*a+.1191*c-.00232;
+  c=pow(max(c,0.),vec3(power));float l=dot(c,vec3(.2126,.7152,.0722));c=l+satur*(c-l);return sat(R2S*pow(max(AGO*c,0.),vec3(2.2)));}
+vec3 oetf(vec3 c){return mix(12.92*c,1.055*pow(max(c,1e-6),vec3(1./2.4))-.055,step(.0031308,c));}
+// Drops on the front element, far out of focus: soft discs, image reversed.
+// Each gathers light from a wide angle, so it never looks darker than the view.
+vec4 lensDrop(vec2 u,float asp){vec2 q=u*vec2(asp,1.)*vec2(4.3,3.5),id=floor(q);float r=h21(id+.7),T=uTime*(.045+.05*r)+r*13.,a=fract(T),s=h21(id+floor(T)*3.1);
+  if(s<.80)return vec4(0.);vec2 d=fract(q)-vec2(.3+.4*h21(id+5.+floor(T)),.72-.34*a*a);d.y*=.86;float R=.075+.16*(s-.8)*5.*r,l=length(d)/R;
+  return vec4(d/R*exp(-l*l*.4),smoothstep(1.,.80,l)*smoothstep(0.,.03,a)*smoothstep(1.,.65,a),smoothstep(.55,.96,l));}
+void main(){
+  vec2 u=vUv,c=u-.5,px=1./vec2(textureSize(uSceneColor,0));float asp=uViewport.x*uViewport.w;vec2 ex=texelFetch(uExposureTex,ivec2(0),0).rg;
+  vec4 s=textureLod(uSceneColor,u,0.);vec3 h=s.rgb;
+  // Restore the bite TAA's filter took out, without ringing on neon.
+  vec3 n0=textureLod(uSceneColor,u+vec2(px.x,0.),0.).rgb,n1=textureLod(uSceneColor,u-vec2(px.x,0.),0.).rgb,n2=textureLod(uSceneColor,u+vec2(0.,px.y),0.).rgb,n3=textureLod(uSceneColor,u-vec2(0.,px.y),0.).rgb;
+  vec3 lo=min(h,min(min(n0,n1),min(n2,n3))),hi=max(h,max(max(n0,n1),max(n2,n3)));h=clamp(h+(h-(n0+n1+n2+n3)*.25)*.32,lo*.85,hi*1.12);
+  // A wide lens barely defocuses: only what leaves the focal plane by dioptres.
+  if(uParams.z<.5&&ex.y>0.){float coc=min(.0042,.0021*max(0.,abs(ex.y-1./max(s.a,.05))-.22));
+    if(coc>px.y*.8){vec3 a=h;float W=1.;for(int i=0;i<10;i++){float r=sqrt((float(i)+.5)/10.),t=2.3999632*float(i)+ign(gl_FragCoord.xy)*6.283;vec4 k=textureLod(uSceneColor,u+coc*r*vec2(cos(t)/asp,sin(t)),0.);float w=k.a>s.a-.12*s.a?1.:.12;a+=min(k.rgb,vec3(24.))*w;W+=w;}h=a/W;}}
+  vec3 b=textureLod(uBloomTex,u,0.).rgb,w=textureLod(uHalationTex,u,0.).rgb;
+  if(uPlayer.w<.5&&uParams.w>.05&&uParams.z<1.5){vec4 d=lensDrop(u,asp);if(d.z>.001){vec3 k=textureLod(uBloomTex,clamp(u-d.xy*.16*vec2(1./asp,1.),vec2(.01),vec2(.99)),0.).rgb;h=mix(h,max(k*(.8+.5*d.w),h*.9),d.z*.6);}}
+  h=mix(h,b,.075);
+  // Halation: red light scattered back off the film base, seen only where
+  // the surroundings are darker than the glow.
+  h+=max(w-h*.25,0.)*vec3(1.,.27,.055)*.05;
+  h*=ex.x*(uParams.x>0.?uParams.x:1.)*1.7*(1.-.42*dot(c,c));
+  // AgX bleaches a bright red to salmon, but silk, lacquer and red neon are
+  // what this street is made of. Keep the curve's brightness and give reds
+  // their own ratios back, letting go again where a real sensor would clip.
+  float top=max(peak(h),1e-4),red=smoothstep(.60,.93,1.-h.g/top)*smoothstep(.45,.80,1.-h.b/top)*step(top,h.r)*(1.-smoothstep(4.,16.,top));
+  // As in colour film, a strong red layer holds back the weakest one, which
+  // here is mostly haze lying over the dye.
+  vec3 d=oetf(agx(h,1.18,1.32)),dye=max(h-.70*min(h.g,h.b),0.)/max(top-.70*min(h.g,h.b),1e-4);d=mix(d,oetf(dye)*peak(d),.93*red);
+  ivec3 bn=ivec3((ivec2(gl_FragCoord.xy)+ivec2(int(mod(frameIndex()*37.,64.)),int(mod(frameIndex()*17.,64.))))&(textureSize(uProcNormRM,0).xy-1),23);
+  vec4 g=texelFetch(uProcNormRM,bn,0);
+  // Triangular dither hides 8-bit steps in the indigo; the shadows keep a
+  // breath of grain.
+  vec3 tri=vec3(g.r+g.g,g.g+g.b,g.b+g.r)-1.;
+  oColor=vec4(d+tri*(1./255.+.0055*(1.-lum(d))*(1.-lum(d))),1.);
+}
+"#
+
+/// Linear view depth at half resolution.
+pub fn halfz_fs() -> str {
+    let s = begin()
+    s.push(HALFZ_FS)
+    s
+}
+
+/// Half-res ambient occlusion, bent normal and contact shadow. Without a
+/// prepass (mobile), set `normal_from_depth` and leave uSceneNormal unbound.
+pub fn gtao_fs(normal_from_depth: bool) -> str {
+    let s: str = GLSL_HEADER.clone()
+    if normal_from_depth {
+        s.push("#define NORMAL_FROM_DEPTH\n")
+    }
+    s.push(GLSL_FRAME_UBO)
+    s.push(GLSL_MATH)
+    s.push(GLSL_GI)
+    s.push(GTAO_FS)
+    s
+}
+
+/// 4x4 depth- and normal-aware box over the raw occlusion.
+pub fn gtao_blur_fs() -> str {
+    let s = begin()
+    s.push(GTAO_BLUR_FS)
+    s
+}
+
+/// Temporal resolve: YCoCg variance clip, Catmull-Rom history.
+pub fn taa_fs() -> str {
+    let s = begin()
+    s.push(GLSL_PASS_UBO)
+    s.push(TAA_FS)
+    s
+}
+
+/// 13-tap bloom downsample. Use `karis` for the first level only.
+pub fn bloom_down_fs(karis: bool) -> str {
+    let s: str = GLSL_HEADER.clone()
+    if karis {
+        s.push("#define KARIS\n")
+    }
+    s.push(GLSL_FRAME_UBO)
+    s.push(GLSL_MATH)
+    s.push(BLOOM_DOWN_FS)
+    s
+}
+
+/// Tent upsample blended into the next larger level.
+pub fn bloom_up_fs() -> str {
+    let s = begin()
+    s.push(GLSL_PASS_UBO)
+    s.push(BLOOM_UP_FS)
+    s
+}
+
+/// Weighted log luminance and centre focus distance (in dioptres).
+pub fn exposure_meter_fs() -> str {
+    let s = begin()
+    s.push(METER_FS)
+    s
+}
+
+/// Adapted exposure (r) and focus (g).
+pub fn exposure_adapt_fs() -> str {
+    let s = begin()
+    s.push(GLSL_PASS_UBO)
+    s.push(ADAPT_FS)
+    s
+}
+
+/// Glare, halation, wet lens, AgX and dither.
+pub fn composite_fs() -> str {
+    let s = begin()
+    s.push(COMPOSITE_FS)
+    s
+}

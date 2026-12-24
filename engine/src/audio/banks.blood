@@ -1,0 +1,132 @@
+namespace raohe.audio
+
+// The worklet reads one interleaved noise row and four mono texture loops
+// at device rate. All filtering and impulse placement here runs at open.
+@derive(Copy)
+priv struct Noise {
+    left: f32
+    right: f32
+    rumble: f32
+    heel: f32
+    spray: f32
+}
+
+@derive(Copy)
+priv struct Pink {
+    slow: f32 = 0.0
+    mid: f32 = 0.0
+    fast: f32 = 0.0
+}
+
+priv fn pole(hz: f32, rate: f32) -> f32 {
+    1.0 - (-raohe.core.TAU * hz / rate).exp()
+}
+
+// Three spaced poles approximate a pink spectrum. A small shelf above
+// the fastest pole restores the sharp edge of close drops.
+priv fn rain_sample(mut p: Pink, white: f32, k: Pink) -> f32 {
+    p.slow += k.slow * (white - p.slow)
+    p.mid += k.mid * (white - p.mid)
+    p.fast += k.fast * (white - p.fast)
+    1.55 * p.slow + 0.78 * p.mid + 0.41 * p.fast + 0.22 * (white - p.fast)
+}
+
+priv fn noise_bank(rate: f32, mut rng: raohe.core.Rng) -> Vec<Noise> {
+    let n = (rate * 4.7).round().to_u64()
+    let noise = Vec.with_capacity<Noise>(n)
+    for i in 0..n {
+        let left = rng.next_f32() * 2.0 - 1.0
+        let right = rng.next_f32() * 2.0 - 1.0
+        noise.push(Noise { left, right, rumble: 0.0, heel: 0.0, spray: 0.0 })
+    }
+    let k = Pink { slow: pole(90.0, rate), mid: pole(660.0, rate), fast: pole(4250.0, rate) }
+    let k_low = pole(49.0, rate)
+    let k_high = pole(5300.0, rate)
+    let k_heel = pole(235.0, rate)
+    let k_spray = pole(1500.0, rate)
+    let l = Pink {}
+    let r = Pink {}
+    let low: f32 = 0.0
+    let heel: f32 = 0.0
+    let spray: f32 = 0.0
+    let high: f32 = 0.0
+    // Prime the filter memories with the tail, then overwrite white noise
+    // in place. This makes even the long rumble seamless at the loop point.
+    let warm = (rate * 0.16).to_u64()
+    for i in 0..(warm + n) {
+        let j = if i < warm { n - warm + i } else { i - warm }
+        let raw = noise[j]
+        let left = rain_sample(mut l, raw.left, k)
+        let right = rain_sample(mut r, raw.right, k)
+        low += k_low * (l.slow + r.slow - low)
+        heel += k_heel * (raw.left - heel)
+        spray += k_spray * (raw.right - spray)
+        high += k_high * (raw.right - high)
+        if i >= warm {
+            noise[j] = Noise {
+                left, right, rumble: 3.0 * low,
+                heel: (l.mid - heel) * 2.7, spray: high - spray
+            }
+        }
+    }
+    noise
+}
+
+priv fn texture(rate: f32, mut rng: raohe.core.Rng, hits: f32, decay: f32,
+                tone: f32, base: f32, cutoff: f32) -> Vec<f32> {
+    let n = (rate * 5.51).round().to_u64()
+    let data = Vec.with_capacity<f32>(n)
+    for i in 0..n { data.push(base * (rng.next_f32() * 2.0 - 1.0)) }
+
+    // Share 64 short swept strikes across thousands of hits, as in audio.js.
+    // The offset table lets the impulses have different decay lengths.
+    let offsets: [u64; 65] = [0; 65]
+    let bank = Vec.with_capacity<f32>(64 * (rate * decay * 1.7).ceil().to_u64())
+    for i in 0..64 {
+        let omega = raohe.core.TAU * (tone * rng.range(0.58, 1.84) / rate).min(0.24)
+        let duration = (decay * rng.range(0.6, 1.7) * rate).ceil().to_u64()
+        for j in 0..duration {
+            let age = j.to_f32() / duration.to_f32()
+            let noise = (rng.next_f32() - 0.5) * 1.28
+            let strike = (omega * j.to_f32() * (1.0 + age * 0.5)).sin()
+            let w = (1.0 - age) * (1.0 - age)
+            bank.push((noise * 0.64 + strike * 0.47) * w * w)
+        }
+        offsets[i + 1] = bank.len()
+    }
+    for i in 0..(hits * 5.51).ceil().to_u64() {
+        let at = rng.pick_u64(n)
+        let amp = rng.range(0.08, 0.97)
+        let index = rng.pick_u64(64)
+        for j in offsets[index]..offsets[index + 1] {
+            data[at] += amp * amp * bank[j]
+            at += 1
+            if at == n { at = 0 }
+        }
+    }
+    let coefficient = pole(cutoff, rate)
+    let lp: f32 = 0.0
+    for i in (n - 256)..n { lp += coefficient * (data[i] - lp) }
+    for i in 0..n {
+        lp += coefficient * (data[i] - lp)
+        data[i] = lp
+    }
+    data
+}
+
+priv struct Banks {
+    noise: Vec<Noise>
+    griddle: Vec<f32>
+    boil: Vec<f32>
+    tarp_l: Vec<f32>
+    tarp_r: Vec<f32>
+}
+
+priv fn make_banks(rate: f32, mut rng: raohe.core.Rng) -> Banks {
+    let noise = noise_bank(rate, mut rng)
+    let griddle = texture(rate, mut rng, 422.0, 0.031, 3700.0, 0.22, 7300.0)
+    let boil = texture(rate, mut rng, 86.0, 0.086, 370.0, 0.039, 1600.0)
+    let tarp_l = texture(rate, mut rng, 552.0, 0.073, 1220.0, 0.014, 3200.0)
+    let tarp_r = texture(rate, mut rng, 552.0, 0.073, 1220.0, 0.014, 3200.0)
+    Banks { noise, griddle, boil, tarp_l, tarp_r }
+}

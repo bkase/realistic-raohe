@@ -1,0 +1,123 @@
+namespace raohe.core
+
+priv fn near(a: f32, b: f32) -> bool { (a - b).abs() < 0.00001 }
+priv fn near3(a: Vec3, b: Vec3) -> bool { len(a.sub(b)) < 0.00001 }
+
+test "vectors, bounds and transfer functions" {
+    let x = v3(3.0, 0.0, 0.0)
+    let y = v3(0.0, 4.0, 0.0)
+    assert near(len(x.add(y)), 5.0)
+    assert near3(cross(x, y), v3(0.0, 0.0, 12.0))
+    assert near3(normalize(Vec3 {}), Vec3 {})
+    assert near(dot(normalize(y), x), 0.0)
+    let b = Aabb.empty()
+    b.include(x)
+    b.include(y)
+    assert near3(b.min, Vec3 {})
+    assert near3(b.max, x.add(y))
+    assert near3(hex_to_linear_rgb(0xff8000), v3(1.0, 0.2158605, 0.0))
+    assert near(srgb_to_linear(0.01292), 0.001)
+    assert near(lerp(1.0, 3.0, 0.25), 1.5)
+    assert near(smoothstep(0.0, 1.0, 0.25), 0.15625)
+    assert near(clamp(1.2, 0.0, 1.0), 1.0)
+    assert near(deg_to_rad(360.0), TAU)
+}
+
+test "LCG follows JavaScript unsigned 32 bit overflow" {
+    let r = Rng.new(1)
+    let expected: [u32; 5] = [1015568748, 1586005467, 2165703038, 3027450565, 217083232]
+    for seed in expected {
+        assert r.next_f64() * 4294967296.0 == seed.to_f64()
+        assert r.seed == seed
+    }
+    let a = Rng.new(1)
+    assert a.pick_u64(13) == 3
+    assert near(a.range(-1.0, 1.0), -0.26145866)
+    assert near(a.next_f32(), 0.504242)
+}
+
+test "column-major YXZ composes scale, rotation, translation and inverse" {
+    let xyz = v3(-0.13, 1.26, 0.83)
+    let r = from_euler_yxz(xyz.x, xyz.y, xyz.z)
+    let expect = mul(rotate_y(xyz.y), mul(rotate_x(xyz.x), rotate_z(xyz.z)))
+    for i in 0..16 { assert near(r.m[i], expect.m[i]) }
+    let t = v3(0.2, 1.2, -4.6)
+    let s = v3(-2.0, 3.0, 0.25)
+    let m = from_trs(t, xyz, s)
+    let reference = mul(translate(t), mul(expect, scale(s)))
+    for i in 0..16 { assert near(reference.m[i], m.m[i]) }
+    let p = v3(0.5, 2.0, -1.0)
+    assert near3(mul_point(invert(m), mul_point(m, p)), p)
+    let normal = normal_mat3(m)
+    assert normal.mirrored
+    assert near3(normal.apply(v3(1.0, 1.0, 1.0)), mul_dir(r, v3(-0.5, 1.0 / 3.0, 4.0)))
+    assert near(dot(normal.apply(v3(1.0, 1.0, 0.0)), mul_dir(m, v3(1.0, -1.0, 0.0))), 0.0)
+    assert !normal_mat3(mul(m, m)).mirrored
+}
+
+test "WebGL projection, view, pivoted inverse and frustum planes" {
+    let p = perspective(PI * 0.5, 2.0, 1.0, 9.0)
+    let v = look_at(v3(3.0, 0.0, 0.0), Vec3 {}, v3(0.0, 1.0, 0.0))
+    let vp = mul(p, v)
+    assert near3(mul_point(vp, v3(2.0, 1.0, -2.0)), v3(1.0, 1.0, -1.0))
+    assert near3(mul_point(vp, v3(-6.0, 0.0, 0.0)), v3(0.0, 0.0, 1.0))
+    let prod = mul(invert(vp), vp)
+    for i in 0..16 { assert near(prod.m[i], identity().m[i]) }
+    let planes = frustum_planes(vp)
+    assert near(planes[4].x, -1.0) && near(planes[4].w, 2.0)
+    assert near(planes[5].x, 1.0) && near(planes[5].w, 6.0)
+    for plane in planes {
+        assert near(len(v3(plane.x, plane.y, plane.z)), 1.0)
+        assert plane.w > 0.0
+    }
+}
+
+test "binary16 all finite encodings round-trip, ties, infinities and NaN" {
+    for i in 0..65536 {
+        let bits = i.to_u16()
+        if (bits & 0x7fff) <= 0x7c00 {
+            assert f32_to_f16(std.f16.from_bits(bits).to_f32()) == bits
+        }
+    }
+    assert f32_to_f16(std.f32.NAN) & 0x7fff == 0x7e00
+    assert f32_to_f16(std.f32.from_bits(0x33000000)) == 0
+    assert f32_to_f16(std.f32.from_bits(0x33000001)) == 1
+    assert f32_to_f16(1.00048828125) == 0x3c00
+    assert f32_to_f16(1.00146484375) == 0x3c02
+    assert f32_to_f16(65520.0) == 0x7c00
+}
+
+priv fn decode_oct(a: i16, b: i16) -> Vec3 {
+    let x = a.to_f32() / 32767.0
+    let y = b.to_f32() / 32767.0
+    let z = 1.0 - x.abs() - y.abs()
+    let t = (-z).max(0.0)
+    normalize(v3(x + (if x >= 0.0 { -t } else { t }), y + (if y >= 0.0 { -t } else { t }), z))
+}
+
+test "octahedral encoding covers the lower hemisphere and all quadrants" {
+    let rng = Rng.new(92123)
+    for i in 0..2048 {
+        let n = if i == 0 { v3(0.0, 0.0, -1.0) } else {
+            normalize(v3(rng.range(-1.0, 1.0), rng.range(-1.0, 1.0), rng.range(-1.0, 1.0)))
+        }
+        let (x, y) = oct_encode_snorm16(n)
+        assert len(decode_oct(x, y).sub(n)) < 0.00007
+    }
+    assert pack_u8_norm(-1.0) == 0 && pack_u8_norm(0.5) == 128 && pack_u8_norm(1.2) == 255
+}
+
+test "vertex and instance match little-endian WebGL strides" {
+    let bytes = std.bytes.Bytes.new()
+    pack_vertex_24(v3(1.0, -2.0, 3.0), v3(0.0, -1.0, 0.0), v2(1.0, -0.5), 0xabcd, 123, 45, mut bytes)
+    assert bytes.len() == VERTEX_BYTES
+    let expected: [u32; 6] = [0x3f800000, 0xc0000000, 0x40400000, 0x80010000, 0xb8003c00, 0x2d7babcd]
+    for i in 0..6 { assert std.bytes.load_u32_le(bytes, i * 4) == expected[i] }
+    bytes.clear()
+    let m = mul(translate(v3(1.0, 2.0, 3.0)), scale(v3(-1.0, 4.0, 5.0)))
+    pack_instance_64(m, 255, 0.8, 7.0, 3, mut bytes)
+    assert bytes.len() == INSTANCE_BYTES
+    let values: [f32; 16] = [-1.0, 0.0, 0.0, 1.0, 0.0, 4.0, 0.0, 2.0,
+                            0.0, 0.0, 5.0, 3.0, 255.0, 0.8, 7.0, 3.0]
+    for i in 0..16 { assert std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4)) == values[i] }
+}

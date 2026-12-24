@@ -1,0 +1,461 @@
+// Parked scooters. Bodywork is lofted between rounded-rectangular sections
+// measured in metres, with the front wheel turned separately so that no two
+// machines stand quite alike.
+//
+// The painted shell takes the colour of its instance. Everything else (seat,
+// trim, wheels, chrome, lamps) keeps its own materials.
+namespace raohe.world
+
+/// Height, half width, rear and front of one section.
+priv struct ArchLoft {
+    rings: Vec<[f32; 4]>
+    segments: u64 = 24
+    /// Superellipse exponent: 1 is an ellipse, lower is squarer.
+    shape: f32 = 0.7
+}
+
+priv fn arch_round(a: f32, shape: f32) -> f32 {
+    let r = a.abs().pow(shape)
+    if a < 0.0 { -r } else { r }
+}
+
+priv fn arch_spline(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    // Tension keeps the narrow lips of a fairing from overshooting.
+    let a = (p2 - p0) * 0.3
+    let b = (p3 - p1) * 0.3
+    let t2 = t * t
+    let t3 = t2 * t
+    (2.0 * t3 - 3.0 * t2 + 1.0) * p1 + (t3 - 2.0 * t2 + t) * a + (3.0 * t2 - 2.0 * t3) * p2 + (t3 - t2) * b
+}
+
+/// Section `row / spans` along the loft.
+priv fn ArchLoft.section(shape: ArchLoft, at: f32) -> [f32; 4] {
+    let last = shape.rings.len() - 1
+    let j = std.num.min(at.to_u64(), last - 1)
+    let t = at - j.to_f32()
+    let before = if j == 0 { 0 } else { j - 1 }
+    let after = std.num.min(j + 2, last)
+    let ring: [f32; 4] = [0.0; 4]
+    for c in 0..4 { ring[c] = arch_spline(shape.rings[before][c], shape.rings[j][c], shape.rings[j + 1][c], shape.rings[after][c], t) }
+    ring
+}
+
+/// Half width of the surface at height y and position z along the machine.
+priv fn ArchLoft.flank(shape: ArchLoft, y: f32, z: f32) -> f32 {
+    let steps = (shape.rings.len() - 1) * 16
+    let ring = shape.section(0.0)
+    for i in 0..=steps {
+        ring = shape.section(i.to_f32() / 16.0)
+        if ring[0] >= y { break }
+    }
+    let along = ((2.0 * z - ring[2] - ring[3]) / (ring[3] - ring[2])).abs().min(1.0)
+    let c = along.pow(1.0 / shape.shape)
+    ring[1] * (1.0 - c * c).max(0.0).sqrt().pow(shape.shape)
+}
+
+/// A bead that follows the bodywork through (y, z) stations on side `s`.
+priv fn ArchKit.seam(mut k: ArchKit, mat: u16, shape: ArchLoft, s: f32, stations: [(f32, f32)], r: f32) {
+    let points: Vec<raohe.core.Vec3> = []
+    for i in 1..stations.len() {
+        for j in 0..=5 {
+            if j == 0 && i > 1 { continue }
+            let t = j.to_f32() * 0.2
+            let y = raohe.core.lerp(stations[i - 1].0, stations[i].0, t)
+            let z = raohe.core.lerp(stations[i - 1].1, stations[i].1, t)
+            points.push(raohe.core.v3(s * (shape.flank(y, z) + 0.001), y, z))
+        }
+    }
+    k.pipe(mat, points, r, 5, 1)
+}
+
+priv fn arch_rear_fairing() -> ArchLoft {
+    ArchLoft { rings: [
+        [0.245, 0.115, -0.27, -0.128], [0.263, 0.16, -0.309, -0.018], [0.37, 0.203, -0.376, 0.052], [0.476, 0.222, -0.726, 0.061],
+        [0.514, 0.237, -0.815, 0.048], [0.594, 0.234, -0.862, 0.039], [0.636, 0.219, -0.832, 0.02], [0.651, 0.195, -0.786, -0.007],
+        [0.658, 0.01, -0.453, -0.421]
+    ] }
+}
+
+priv fn arch_leg_shield() -> ArchLoft {
+    ArchLoft { rings: [
+        [0.206, 0.133, 0.315, 0.434], [0.218, 0.176, 0.282, 0.441], [0.323, 0.195, 0.302, 0.468], [0.483, 0.212, 0.334, 0.529],
+        [0.557, 0.226, 0.332, 0.614], [0.677, 0.238, 0.311, 0.619], [0.756, 0.218, 0.303, 0.543], [0.82, 0.105, 0.306, 0.429],
+        [0.829, 0.022, 0.335, 0.383]
+    ] }
+}
+
+/// Smooth closed body through the sections, capped at both ends.
+priv fn ArchKit.loft(mut k: ArchKit, mat: u16, shape: ArchLoft) {
+    let n = shape.segments
+    let last = shape.rings.len() - 1
+    let spans: u64 = 2
+    let points: Vec<raohe.core.Vec3> = []
+    for row in 0..=last * spans {
+        let ring = shape.section(row.to_f32() / spans.to_f32())
+        for i in 0..n {
+            let (s, c) = (i.to_f32() * raohe.core.TAU / n.to_f32()).sin_cos()
+            points.push(raohe.core.v3(ring[1].max(0.001) * arch_round(s, shape.shape), ring[0],
+                                      0.5 * (ring[2] + ring[3] + (ring[3] - ring[2]) * arch_round(c, shape.shape))))
+        }
+    }
+    let faces: Vec<u32> = []
+    let rows = points.len() / n
+    for j in 1..rows {
+        for i in 0..n {
+            let a = ((j - 1) * n + i).to_u32()
+            let b = ((j - 1) * n + (i + 1) % n).to_u32()
+            let up = n.to_u32()
+            for v in [a, b, a + up, b, b + up, a + up] { faces.push(v) }
+        }
+    }
+    let end = (points.len() - n).to_u32()
+    for i in 1..n.to_u32() - 1 {
+        for v in [0u32, i + 1, i, end, end + i, end + i + 1] { faces.push(v) }
+    }
+    let normals: Vec<raohe.core.Vec3> = [raohe.core.Vec3 {} for _ in 0..points.len()]
+    for f in 0..faces.len() / 3 {
+        let a = faces[3 * f].to_u64()
+        let b = faces[3 * f + 1].to_u64()
+        let c = faces[3 * f + 2].to_u64()
+        let normal = raohe.core.cross(points[b].sub(points[a]), points[c].sub(points[a]))
+        for v in [a, b, c] { normals[v] = normals[v].add(normal) }
+    }
+    k.grade(mat, 0.6, 0.5)
+    let (i, surface) = k.s.chunk_for(points[0], mat)
+    let first = k.s.chunks[i].vertex_count()
+    for v in 0..points.len() {
+        let _ = k.s.chunks[i].vertex(surface, points[v], normals[v], raohe.core.v2(points[v].x * 1.87 + 0.5, points[v].z + 0.824))
+    }
+    for f in 0..faces.len() / 3 {
+        k.s.chunks[i].triangle(surface, first + faces[3 * f], first + faces[3 * f + 1], first + faces[3 * f + 2])
+    }
+}
+
+/// A ring of round section about the X axis: tyres and rims.
+priv fn ArchKit.hoop(mut k: ArchKit, mat: u16, r: f32, tube: f32, wide: f32, around: u64, across: u64) {
+    k.skin(mat, around, across, raohe.core.v2(8.0, 1.0)) { u, v =>
+        let (s, c) = (u * raohe.core.TAU).sin_cos()
+        let (t, d) = (v * raohe.core.TAU).sin_cos()
+        raohe.core.v3(-wide * t, (r + tube * d) * c, (r + tube * d) * s)
+    }
+}
+
+/// Alloy wheel with tyre, five spokes, drum and brake disc.
+priv fn ArchKit.scooter_wheel(mut k: ArchKit) {
+    let m = k.m
+    k.hoop(m.rubber, 0.178, 0.049, 0.05, 24, 8)
+    k.hoop(m.zinc, 0.127, 0.012, 0.04, 20, 5)
+    k.tilt(0.0, 0.0, 0.0, 0.0, 0.0, raohe.core.PI * 0.5)
+    k.post(m.stainless, 0.0, 0.0, 0.0, 0.05, 0.12)
+    k.post(m.zinc, 0.0, 0.052, 0.0, 0.088, 0.005)
+    k.post(m.stainless, 0.0, 0.0, 0.0, 0.018, 0.175)
+    k.pop()
+    for i in 0..5 {
+        let (s, c) = (i.to_f32() * raohe.core.TAU / 5.0).sin_cos()
+        for side in ARCH_SIDES {
+            k.beam(m.zinc, raohe.core.v3(0.022 * side, 0.03 * c, 0.03 * s), raohe.core.v3(0.012 * side, 0.128 * c, 0.128 * s), 0.02)
+        }
+    }
+}
+
+/// Sipes across the crown of the tyre.
+priv fn ArchKit.scooter_tread(mut k: ArchKit) {
+    let m = k.m
+    for i in 0..26 {
+        let (s, c) = ((i.to_f32() + 0.5) * raohe.core.TAU / 26.0).sin_cos()
+        for side in ARCH_SIDES {
+            k.beam(m.black, raohe.core.v3(0.004 * side, 0.2275 * c, 0.2275 * s), raohe.core.v3(0.031 * side, 0.2165 * c + 0.006 * s, 0.2165 * s - 0.006 * c), 0.005)
+        }
+    }
+}
+
+priv fn ArchKit.scooter_shell(mut k: ArchKit) -> u32 {
+    let paint = k.m.red
+    k.part("arch_scooter_shell") { k =>
+        k.loft(paint, arch_rear_fairing())
+        k.loft(paint, arch_leg_shield())
+        k.loft(paint, ArchLoft { segments: 20, rings: [
+            [0.866, 0.048, 0.321, 0.395], [0.906, 0.189, 0.254, 0.475], [0.96, 0.245, 0.25, 0.492], [1.022, 0.216, 0.266, 0.445],
+            [1.058, 0.113, 0.285, 0.388], [1.064, 0.001, 0.327, 0.329]
+        ] })
+        k.loft(paint, ArchLoft { segments: 16, rings: [
+            [0.372, 0.077, 0.374, 0.796], [0.427, 0.087, 0.383, 0.807], [0.458, 0.079, 0.434, 0.764], [0.474, 0.054, 0.519, 0.697],
+            [0.478, 0.002, 0.585, 0.597]
+        ] })
+    }
+}
+
+priv fn ArchKit.scooter_trim(mut k: ArchKit) -> u32 {
+    let m = k.m
+    let leather = k.mat(raohe.MaterialDef { tex_layer: ARCH_UNTEXTURED, ..arch_paint(0x232123, 0.46, 0.0) })
+    let silver = k.paint(0xd4d1b9, 0.21, 0.67)
+    let lens = k.mat(raohe.MaterialDef {
+        base_color: raohe.core.v3(0.62, 0.66, 0.68), roughness: 0.05, metallic: 0.55, wet_coat_strength: 0.95, tex_layer: ARCH_UNTEXTURED
+    })
+    let orange = k.mat(raohe.MaterialDef { tex_layer: ARCH_UNTEXTURED, emissive: raohe.core.v3(0.05, 0.012, 0.001), ..arch_paint(0xd85a14, 0.16, 0.1) })
+    let tail = k.mat(raohe.MaterialDef { tex_layer: ARCH_UNTEXTURED, emissive: raohe.core.v3(0.05, 0.002, 0.001), ..arch_paint(0xb01410, 0.14, 0.1) })
+    let shield = arch_leg_shield()
+    k.part("arch_scooter_trim") { k =>
+        k.loft(leather, ArchLoft { shape: 0.78, rings: [
+            [0.627, 0.184, -0.779, -0.016], [0.646, 0.215, -0.801, 0.018], [0.713, 0.221, -0.789, 0.011], [0.752, 0.208, -0.773, -0.013],
+            [0.758, 0.19, -0.737, -0.118], [0.784, 0.186, -0.704, -0.359], [0.795, 0.169, -0.639, -0.449], [0.801, 0.003, -0.557, -0.553]
+        ] })
+        k.loft(m.black, ArchLoft { rings: [
+            [0.293, 0.146, 0.284, 0.398], [0.546, 0.181, 0.284, 0.411], [0.725, 0.192, 0.262, 0.42], [0.759, 0.162, 0.258, 0.35], [0.783, 0.01, 0.281, 0.289]
+        ] })
+        k.loft(m.black, ArchLoft { segments: 16, rings: [
+            [0.879, 0.038, 0.427, 0.483], [0.924, 0.136, 0.423, 0.514], [0.99, 0.131, 0.423, 0.492], [1.027, 0.081, 0.425, 0.471], [1.034, 0.012, 0.421, 0.431]
+        ] })
+        k.loft(lens, ArchLoft { segments: 16, rings: [
+            [0.888, 0.04, 0.446, 0.492], [0.929, 0.127, 0.438, 0.5205], [0.989, 0.122, 0.429, 0.5045], [1.022, 0.074, 0.424, 0.4775], [1.027, 0.004, 0.421, 0.435]
+        ] })
+        // Rear wheel, swing arm, twin shocks and exhaust.
+        k.push(0.0, 0.228, -0.594, 0.0)
+        k.scooter_wheel()
+        for s in ARCH_SIDES {
+            k.rod(m.zinc, raohe.core.v3(0.067 * s, 0.0, 0.0), raohe.core.v3(0.073 * s, 0.293, 0.099), 0.018)
+            k.rod(m.black, raohe.core.v3(0.073 * s, 0.14, 0.054), raohe.core.v3(0.089 * s, 0.339, 0.105), 0.026)
+        }
+        k.pop()
+        k.pipe(m.zinc, [raohe.core.v3(-0.09, 0.22, 0.0), raohe.core.v3(-0.15, 0.17, -0.16), raohe.core.v3(-0.173, 0.225, -0.31)], 0.021, 8, 4)
+        k.pipe(m.stainless, [raohe.core.v3(-0.173, 0.225, -0.3), raohe.core.v3(-0.173, 0.235, -0.35), raohe.core.v3(-0.173, 0.288, -0.783)], 0.062, 14, 1)
+        k.pipe(m.black, [raohe.core.v3(-0.173, 0.284, -0.756), raohe.core.v3(-0.173, 0.299, -0.837)], 0.034, 10, 1)
+        k.tilt(-0.238, 0.268, -0.55, 0.12, 0.0, 0.0)
+        k.eased(m.zinc, 0.0, 0.0, 0.0, 0.012, 0.08, 0.3, 0.004)
+        k.pop()
+        // Engine cases, side stand and centre stand.
+        k.eased(m.zinc, 0.105, 0.232, -0.33, 0.07, 0.15, 0.4, 0.02)
+        k.eased(m.black, 0.142, 0.25, -0.2, 0.012, 0.1, 0.13, 0.006)
+        k.pipe(m.black, [raohe.core.v3(0.03, 0.269, -0.2), raohe.core.v3(0.14, 0.13, -0.27), raohe.core.v3(0.219, 0.013, -0.34)], 0.014, 7, 3)
+        k.box(m.black, 0.225, 0.008, -0.34, 0.05, 0.008, 0.04)
+        // Step-through floor with a ribbed mat.
+        k.eased(m.black, 0.0, 0.241, 0.057, 0.392, 0.07, 0.6, 0.012)
+        k.pipe(m.stainless, [raohe.core.v3(-0.158, 0.68, -0.65), raohe.core.v3(-0.19, 0.751, -0.818), raohe.core.v3(0.0, 0.777, -0.865), raohe.core.v3(0.19, 0.751, -0.818), raohe.core.v3(0.158, 0.68, -0.65)], 0.016, 8, 4)
+        // Instrument pod, steering shaft and luggage hook.
+        k.tilt(0.0, 1.045, 0.29, -0.55, raohe.core.PI, 0.0)
+        k.eased(m.black, 0.0, 0.0, 0.0, 0.2, 0.09, 0.03, 0.01)
+        k.ring(m.paper, 0.0, 0.0, 0.0155, 0.0, 0.034, 18)
+        k.ring(silver, 0.0, 0.0, 0.0158, 0.034, 0.038, 18)
+        k.beam(tail, raohe.core.v3(0.0, 0.0, 0.017), raohe.core.v3(-0.02, 0.018, 0.017), 0.003)
+        k.pop()
+        k.post(m.black, 0.0, 0.832, 0.354, 0.073, 0.048)
+        for j in 0..2 { k.post(m.black, 0.0, 0.854 + j.to_f32() * 0.022, 0.354, 0.068, 0.012) }
+        k.rod(silver, raohe.core.v3(0.0, 0.827, 0.36), raohe.core.v3(0.0, 0.916, 0.354), 0.04)
+        k.eased(m.black, 0.0, 0.79, 0.286, 0.073, 0.037, 0.024, 0.006)
+        for s in ARCH_SIDES {
+            let grip = s * 0.35
+            k.pipe(m.stainless, [raohe.core.v3(0.1 * s, 0.957, 0.362), raohe.core.v3(0.22 * s, 0.968, 0.34), raohe.core.v3(grip, 0.963, 0.28)], 0.013, 8, 3)
+            k.pipe(m.rubber, [raohe.core.v3(0.258 * s, 0.967, 0.323), raohe.core.v3(grip, 0.963, 0.28)], 0.021, 9, 1)
+            k.orb(m.zinc, 0.357 * s, 0.963, 0.277, 0.014, 0.019, 0.019)
+            // Mirror: stem, moulded back, and glass facing the rider.
+            k.pipe(m.black, [raohe.core.v3(0.17 * s, 0.977, 0.341), raohe.core.v3(0.2 * s, 1.08, 0.372), raohe.core.v3(0.278 * s, 1.154, 0.368)], 0.007, 6, 4)
+            k.orb(m.black, 0.293 * s, 1.16, 0.36, 0.078, 0.053, 0.026)
+            k.push(0.293 * s, 1.16, 0.333, raohe.core.PI - 0.12 * s)
+            k.s.push_trs(raohe.core.v3(0.0, 0.0, -0.001), raohe.core.v3(0.0, 0.0, 0.0), raohe.core.v3(1.0, 0.66, 1.0))
+            k.ring(lens, 0.0, 0.0, 0.0, 0.0, 0.067, 20)
+            k.ring(m.black, 0.0, 0.0, 0.001, 0.064, 0.076, 20)
+            k.pop()
+            k.pop()
+            k.seam(silver, shield, s, [(0.702, 0.572), (0.592, 0.592)], 0.021)
+            k.seam(orange, shield, s, [(0.694, 0.579), (0.604, 0.596)], 0.0195)
+            k.rod(tail, raohe.core.v3(0.144 * s, 0.568, -0.823), raohe.core.v3(0.012 * s, 0.593, -0.865), 0.035)
+            k.rod(orange, raohe.core.v3(0.196 * s, 0.566, -0.77), raohe.core.v3(0.15 * s, 0.566, -0.822), 0.028)
+            k.eased(m.black, 0.199 * s, 0.254, 0.11, 0.028, 0.073, 0.561, 0.008)
+            k.eased(silver, 0.214 * s, 0.267, 0.122, 0.007, 0.011, 0.532, 0.002)
+            k.rod(m.black, raohe.core.v3(0.2 * s, 0.26, -0.21), raohe.core.v3(0.27 * s, 0.262, -0.23), 0.012)
+        }
+        // Number plate bracket and mudguard.
+        k.tilt(0.0, 0.434, -0.846, 0.25, 0.0, 0.0)
+        k.eased(m.black, 0.0, -0.011, 0.009, 0.194, 0.231, 0.03, 0.008)
+        k.eased(m.black, 0.0, 0.017, -0.008, 0.226, 0.122, 0.016, 0.004)
+        k.eased(tail, 0.0, -0.075, -0.012, 0.094, 0.022, 0.012, 0.003)
+        k.pop()
+    }
+}
+
+/// Panel gaps, louvres, coils, levers and tread, seen only from close by.
+priv fn ArchKit.scooter_detail(mut k: ArchKit) -> u32 {
+    let m = k.m
+    let silver = k.paint(0xd4d1b9, 0.21, 0.67)
+    let rear = arch_rear_fairing()
+    let shield = arch_leg_shield()
+    k.detail("arch_scooter_detail") { k =>
+        k.push(0.0, 0.228, -0.594, 0.0)
+        k.scooter_tread()
+        for s in ARCH_SIDES {
+            for j in 0..6 { k.orb(m.stainless, (0.075 + 0.0024 * j.to_f32()) * s, 0.165 + 0.028 * j.to_f32(), 0.0605 + 0.0072 * j.to_f32(), 0.032, 0.006, 0.032) }
+        }
+        k.pop()
+        k.tilt(-0.238, 0.268, -0.55, 0.12, 0.0, 0.0)
+        for j in 0..5 { k.box(m.black, -0.007, 0.0, (j.to_f32() - 2.0) * 0.05, 0.003, 0.05, 0.014) }
+        k.pop()
+        for i in 0..9 { k.eased(m.rubber, (i.to_f32() - 4.0) * 0.038, 0.279, 0.12, 0.013, 0.009, 0.38, 0.003) }
+        k.pipe(m.stainless, [raohe.core.v3(0.0, 0.73, 0.262), raohe.core.v3(0.0, 0.715, 0.225), raohe.core.v3(0.0, 0.735, 0.21)], 0.006, 6, 3)
+        for j in 0..4 { k.box(m.black, 0.0, 0.571 + j.to_f32() * 0.021, 0.615 + j.to_f32() * 0.0014, 0.071 + j.to_f32() * 0.014, 0.011, 0.012) }
+        k.tilt(0.0, 0.711, 0.586, -0.681, 0.0, 0.0)
+        k.eased(silver, 0.0, 0.0, 0.0, 0.04, 0.046, 0.026, 0.006)
+        k.pop()
+        for s in ARCH_SIDES {
+            let grip = s * 0.35
+            for j in 0..5 {
+                let f = 0.1 + 0.2 * j.to_f32()
+                k.orb(m.rubber, s * (0.258 + 0.092 * f), 0.967 - 0.004 * f, 0.323 - 0.043 * f, 0.009, 0.0245, 0.0245)
+            }
+            k.pipe(m.stainless, [raohe.core.v3(0.13 * s, 0.962, 0.378), raohe.core.v3(0.24 * s, 0.957, 0.387), raohe.core.v3(grip, 0.945, 0.366)], 0.007, 6, 3)
+            // Panel gaps, badge strips and louvres, laid on the bodywork.
+            k.seam(m.black, shield, s, [(0.35, 0.40), (0.469, 0.45), (0.73, 0.505), (0.775, 0.43)], 0.0035)
+            k.seam(m.black, rear, s, [(0.43, -0.10), (0.47, -0.22), (0.533, -0.56), (0.55, -0.76)], 0.0032)
+            k.seam(m.black, rear, s, [(0.628, -0.02), (0.63, -0.40), (0.628, -0.74)], 0.003)
+            k.seam(silver, rear, s, [(0.556, -0.28), (0.571, -0.60)], 0.0045)
+            k.seam(silver, rear, s, [(0.571, -0.60), (0.586, -0.52)], 0.004)
+            for j in 0..4 {
+                let f = j.to_f32()
+                k.seam(m.black, rear, s, [(0.40 + f * 0.017, -0.14 - f * 0.014), (0.408 + f * 0.017, -0.25 - f * 0.014)], 0.0055)
+            }
+        }
+    }
+}
+
+/// Front wheel, telescopic fork and caliper, pivoting about the axle.
+priv fn ArchKit.scooter_fork(mut k: ArchKit) -> u32 {
+    let m = k.m
+    k.part("arch_scooter_fork") { k =>
+        k.scooter_wheel()
+        for s in ARCH_SIDES {
+            k.rod(m.stainless, raohe.core.v3(0.071 * s, 0.1, -0.034), raohe.core.v3(0.073 * s, 0.33, -0.11), 0.014)
+            k.rod(m.zinc, raohe.core.v3(0.067 * s, -0.01, 0.004), raohe.core.v3(0.0715 * s, 0.16, -0.054), 0.021)
+            k.rod(m.black, raohe.core.v3(0.073 * s, 0.15, -0.05), raohe.core.v3(0.089 * s, 0.339, -0.105), 0.024)
+        }
+        k.eased(m.lacquer, 0.062, 0.07, 0.05, 0.028, 0.06, 0.042, 0.006)
+        k.pipe(m.cable, [raohe.core.v3(0.068, 0.1, 0.05), raohe.core.v3(0.1, 0.19, 0.0), raohe.core.v3(0.075, 0.3, -0.09)], 0.005, 5, 4)
+    }
+}
+
+priv fn ArchKit.scooter_helmet(mut k: ArchKit, paint: u16) {
+    let m = k.m
+    let smoke = k.mat(raohe.MaterialDef {
+        base_color: raohe.core.v3(0.035, 0.05, 0.062), roughness: 0.07, metallic: 0.3, wet_coat_strength: 0.95, tex_layer: ARCH_UNTEXTURED
+    })
+    let shell = k.part("arch_helmet") { k =>
+        k.loft(m.red, ArchLoft { shape: 0.95, rings: [
+            [-0.128, 0.098, -0.108, 0.098], [-0.11, 0.119, -0.13, 0.128], [-0.03, 0.142, -0.158, 0.158], [0.04, 0.144, -0.166, 0.156],
+            [0.09, 0.121, -0.148, 0.128], [0.13, 0.071, -0.096, 0.076], [0.146, 0.002, -0.012, -0.008]
+        ] })
+    }
+    let visor = k.part("arch_visor") { k =>
+        k.skin(smoke, 18, 5, raohe.core.v2(1.0, 1.0)) { u, v =>
+            let (s, c) = ((u - 0.5) * 2.7).sin_cos()
+            let bulge = 1.0 + 0.045 * (v * raohe.core.PI).sin()
+            raohe.core.v3(0.146 * s * bulge, -0.072 + 0.118 * v, 0.162 * c * bulge)
+        }
+        for s in ARCH_SIDES { k.orb(m.zinc, 0.145 * s, 0.03, 0.03, 0.008, 0.02, 0.02) }
+        k.pipe(m.black, [raohe.core.v3(-0.09, -0.12, 0.02), raohe.core.v3(-0.04, -0.172, 0.05), raohe.core.v3(0.05, -0.168, 0.05), raohe.core.v3(0.09, -0.12, 0.02)], 0.007, 6, 4)
+        k.eased(m.black, 0.0, -0.098, 0.128, 0.14, 0.028, 0.02, 0.006)
+    }
+    k.place(shell, 0.0, 0.927, -0.45, 0.0, 1.0, paint)
+    k.place(visor, 0.0, 0.927, -0.45, 0.0, 1.0, ARCH_OWN_MATERIALS)
+}
+
+/// Insulated delivery box strapped to the pillion.
+priv fn ArchKit.scooter_box(mut k: ArchKit) {
+    let m = k.m
+    let shell = k.mat(arch_layer(11, 0x1f5458, 2.4, 0.5, 0.0, 0.1, 0.85))
+    let lid = k.mat(arch_layer(11, 0x3f7674, 2.4, 0.46, 0.0, 0.1, 0.85))
+    let piping = k.paint(0xd3b78e, 0.4, 0.0)
+    let id = k.part("arch_delivery_box") { k =>
+        k.eased(shell, 0.0, 0.936, -0.65, 0.52, 0.363, 0.478, 0.016)
+        k.eased(lid, 0.0, 1.118, -0.65, 0.542, 0.045, 0.5, 0.012)
+        k.eased(piping, 0.0, 0.915, -0.892, 0.52, 0.024, 0.012, 0.003)
+        for s in ARCH_SIDES {
+            k.box(m.black, s * 0.151, 0.943, -0.891, 0.043, 0.386, 0.012)
+            k.box(m.black, s * 0.151, 1.145, -0.647, 0.043, 0.009, 0.498)
+            k.eased(m.zinc, s * 0.151, 1.055, -0.905, 0.051, 0.069, 0.021, 0.004)
+            k.box(piping, s * 0.262, 0.915, -0.65, 0.01, 0.024, 0.474)
+        }
+    }
+    k.place(id, 0.0, 0.0, 0.0, 0.0, 1.0, ARCH_OWN_MATERIALS)
+}
+
+priv const ARCH_PLATE_CODES: [str; 6] = ["KMQ-827", "AEW-519", "NRD-306", "LPX-941", "TFH-275", "CUY-680"]
+
+/// `extra`: 0 bare, 1 helmet on the seat, 2 delivery box.
+pub fn ArchKit.scooter(mut k: ArchKit, x: f32, z: f32, yaw: f32, paint: u32, extra: u64, number: u64) {
+    let shell = k.scooter_shell()
+    let trim = k.scooter_trim()
+    let fork = k.scooter_fork()
+    let detail = k.scooter_detail()
+    // The bikes sit inside short side alleys behind the storefronts.
+    for id in [shell, trim, fork] { k.s.prototypes[id.to_u64()].mesh.key.lod_tier = 1 }
+    let body = k.mat(arch_paint(paint, 0.21, 0.38))
+    let (s, c) = yaw.sin_cos()
+    k.contact(x - s * 0.594, z - c * 0.594, 0.264, 0.308, 0.89)
+    let steer = k.random(-0.15, 0.15)
+    k.contact(x + s * 0.594, z + c * 0.594, 0.264, 0.308, 0.89)
+    k.push(x, 0.0, z, yaw)
+    k.place(shell, 0.0, 0.0, 0.0, 0.0, 1.0, body)
+    k.place(trim, 0.0, 0.0, 0.0, 0.0, 1.0, ARCH_OWN_MATERIALS)
+    k.place(detail, 0.0, 0.0, 0.0, 0.0, 1.0, ARCH_OWN_MATERIALS)
+    k.place(fork, 0.0, 0.228, 0.594, steer, 1.0, ARCH_OWN_MATERIALS)
+    if extra == 1 {
+        let shells: [u32; 3] = [0xe1d1b7, 0x9d2924, 0x203144]
+        let hue = shells[k.rng.pick_u64(3)]
+        let coat = k.mat(raohe.MaterialDef { tex_layer: ARCH_UNTEXTURED, ..arch_paint(hue, 0.12, 0.1) })
+        k.scooter_helmet(coat)
+    } else if extra == 2 {
+        k.scooter_box()
+    }
+    let slot = ARCH_SLOT_PAINTED + 6 + number % 6
+    if k.signs[slot] == std.u32.MAX {
+        k.signs[slot] = k.sign_job(256, 128, 0xeeeade, 0x787974, [
+            arch_glyph("台 灣", 128.0, 28.0, 22.0, 0x151915), arch_glyph(ARCH_PLATE_CODES[number % 6].clone(), 128.0, 80.0, 60.0, 0x151915)
+        ])
+    }
+    let plate = k.printed(k.signs[slot], 0.3, 0.0)
+    k.tilt(0.0, 0.434, -0.846, 0.25, 0.0, 0.0)
+    k.push(0.0, 0.017, -0.0175, raohe.core.PI)
+    k.panel(plate, 0.0, 0.0, 0.0, 0.214, 0.107)
+    k.pop()
+    k.pop()
+    k.pop()
+    let w = 0.49 + 1.15 * s.abs()
+    let d = 0.49 + 1.15 * c.abs()
+    k.contact(x, z, w + 0.16, d + 0.16, 0.8)
+    k.block(x, z, w, d)
+}
+
+priv const ARCH_SCOOTER_PAINTS: [u32; 7] = [0x2d3442, 0x7b1720, 0x93afb6, 0xe2dacc, 0x23272b, 0x435360, 0x1a414b]
+
+/// Five machines at each alley mouth, with the alley's stock.
+pub fn ArchKit.alley_parking(mut k: ArchKit) {
+    let number: u64 = 0
+    for side in ARCH_SIDES {
+        for z in ARCH_ALLEYS {
+            let w: f32 = if z < -30.0 { -1.0 } else { 1.0 }
+            for n in 0..4 {
+                let yaw = (if w == 1.0 { raohe.core.PI } else { 0.0 }) + k.random(-0.36, 0.5)
+                let paint = ARCH_SCOOTER_PAINTS[k.rng.pick_u64(7)]
+                k.scooter((6.59 + n.to_f32() * 1.05) * side, z + w * 1.12, yaw, paint, n % 3, number)
+                number += 1
+            }
+            let paint = ARCH_SCOOTER_PAINTS[k.rng.pick_u64(7)]
+            k.scooter(12.68 * side, z - w * 1.11, raohe.core.PI * 0.5 + 0.33, paint, 1, number)
+            number += 1
+            k.trolley(7.39 * side, z - w * 1.19, 0.75 * side)
+            k.alley_stock(side, z, w)
+        }
+    }
+}
+
+/// The row by the crossing and the three left on the plaza.
+pub fn ArchKit.crossing_parking(mut k: ArchKit) {
+    for j in 0..4 {
+        let z = 2.57 + k.random(-0.23, 0.23)
+        let paint = ARCH_SCOOTER_PAINTS[k.rng.pick_u64(7)]
+        k.scooter(19.18 + j.to_f32() * 0.942, z, -0.43, paint, j % 3, 20 + j)
+    }
+    k.scooter(8.17, 3.97, 1.06, 0x435867, 2, 24)
+    k.scooter(8.84, 4.92, 1.19, 0xc7c9c5, 0, 25)
+    k.scooter(-9.05, 5.69, 1.18, 0x622530, 1, 26)
+    k.trolley(-7.24, 3.78, 0.55)
+    k.trolley(6.81, 1.97, -0.29)
+}

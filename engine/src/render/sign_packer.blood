@@ -1,0 +1,73 @@
+namespace raohe
+
+@derive(Copy)
+priv struct Rect { x: u32 = 0, y: u32 = 0, w: u32 = 0, h: u32 = 0 }
+
+// Sort once by descending height. Search for the largest common scale
+// that fits, with a two-pixel gutter on all four edges of each sign.
+priv fn shelves(jobs: [raohe.geometry.SignJob], order: [u64], width: u32, scale: f32, mut rects: [Rect]) -> bool {
+    let x: u32 = 0
+    let y: u32 = 0
+    let row: u32 = 0
+    for i in order {
+        let w = (jobs[i].width.to_f32() * scale).ceil().max(2.0).to_u32()
+        let h = (jobs[i].height.to_f32() * scale).ceil().max(2.0).to_u32()
+        if x + w + 4 > width {
+            y += row
+            row = 0
+            x = 0
+        }
+        if y + h + 4 > width / 2 || w + 4 > width { return false }
+        rects[i] = Rect { x: x + 2, y: y + 2, w, h }
+        x += w + 4
+        row = std.num.max(row, h + 4)
+    }
+    true
+}
+
+// All menu rows (including prices) are already laid out as glyph runs.
+// The byte stream is a six-word header, then ten words and padded UTF-8
+// per run. Only temple lettering has alphabetic baselines.
+priv fn raster_sign(mut w: CommandWriter, mut out: [u32], job: raohe.geometry.SignJob, r: Rect) {
+    let b = std.bytes.Bytes.new()
+    for value in [job.width, job.height, job.background, job.accent, job.photo ?? std.u32.MAX, job.glyphs.len().to_u32()] {
+        b.push_u32_le(value)
+    }
+    for g in job.glyphs {
+        let flags: u32 = (if g.vertical { 1u32 } else { 0u32 }) | (if job.brush { 2u32 } else { 0u32 })
+        for value in [g.x.to_bits(), g.y.to_bits(), g.size.to_bits(), g.color, g.stroke_color,
+                      g.stroke_width.to_bits(), g.rotation.to_bits(), g.weight, flags, g.text.len().to_u32()] {
+            b.push_u32_le(value)
+        }
+        b.push_str(g.text)
+        while b.len() % 4 != 0 { b.push_byte(0) }
+    }
+    let at = w.write_bytes(mut out, b)
+    w.push(mut out, [CMD_RASTER_SIGN, SIGN, at, r.x, r.y, r.w, r.h, job.id])
+}
+
+priv fn pack_signs(mut scene: raohe.geometry.SceneBuilder, width: u32, mut w: CommandWriter, mut out: [u32]) {
+    let n = scene.sign_jobs.len()
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0..n { order.push(i) }
+    order.sort_unstable_by { a, b => scene.sign_jobs[b].height.cmp(scene.sign_jobs[a].height) }
+    let rects = Vec.filled(n, Rect {})
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    for step in 0..14 {
+        let mid = (lo + hi) * 0.5
+        if shelves(scene.sign_jobs, order, width, mid, mut rects) { lo = mid } else { hi = mid }
+    }
+    assert shelves(scene.sign_jobs, order, width, lo, mut rects)
+    for i in 0..n { raster_sign(mut w, mut out, scene.sign_jobs[i], rects[i]) }
+    let dx = 1.0 / width.to_f32()
+    let dy = 2.0 * dx
+    for i in 0..scene.materials.rows.len() {
+        if scene.materials.rows[i].tex_source != 1 { continue }
+        let r = rects[scene.materials.rows[i].tex_layer.to_u64()]
+        // Canvas rows are uploaded bottom first, UVs sample texel centres.
+        scene.materials.rows[i].uv_scale = raohe.core.v2((r.w - 1).to_f32() * dx, (r.h - 1).to_f32() * dy)
+        scene.materials.rows[i].uv_bias = raohe.core.v2((r.x.to_f32() + 0.5) * dx, 1.0 - ((r.y + r.h).to_f32() - 0.5) * dy)
+        scene.materials.rows[i].tex_layer = 0
+    }
+}

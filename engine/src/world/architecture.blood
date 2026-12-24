@@ -1,0 +1,1098 @@
+// The East Entrance gateway and the working kit behind the street itself.
+//
+// Lots, storeys, lamps and collision follow src/architecture.js draw for draw:
+// the port consumes the same LCG stream, so every roofline and lamp lands
+// where the original put it. Only the surfaces are new: relief instead of
+// painted canvases, chamfers on edges that catch the wet, and LED impostors.
+//
+// Conventions for the renderer:
+//   signs        materials with texSource 1 keep the SignJob id in texLayer
+//                and the identity UV transform. Quads run 0 to 1 with v up;
+//                the atlas pass writes its rectangle into uvScale and uvBias.
+//   glyph runs   x, y is the centre of the run (textAlign center, baseline
+//                middle), y down, in job-local pixels.
+//   shops.webp   photo layer 4, 2 x 3 panels, uploaded with v = 1 at the top.
+//   mat 65535    an instance that keeps its prototype's own materials.
+namespace raohe.world
+
+pub const ARCH_SEED: u32 = 71461
+pub const ARCH_SIDES: [f32; 2] = [-1.0, 1.0]
+pub const ARCH_OWN_MATERIALS: u16 = 65535
+pub const ARCH_DOUBLE: u32 = 1
+pub const ARCH_BLEND: u32 = 4
+pub const ARCH_UNLIT: u32 = 16
+pub const ARCH_UNTEXTURED: u32 = 255
+
+// Draws architecture.js spends painting canvases before it divides the lots.
+priv const ARCH_PAINT_DRAWS: u32 = 1646899
+
+/// Advance the scene's LCG by `draws` steps in logarithmic time.
+pub fn arch_skip(seed: u32, draws: u32) -> u32 {
+    let a: u32 = 1664525
+    let c: u32 = 1013904223
+    let gain: u32 = 1
+    let offset: u32 = 0
+    let n = draws
+    while n > 0 {
+        if n & 1 == 1 {
+            gain = gain.wrapping_mul(a)
+            offset = offset.wrapping_mul(a).wrapping_add(c)
+        }
+        c = a.wrapping_add(1).wrapping_mul(c)
+        a = a.wrapping_mul(a)
+        n >>= 1
+    }
+    gain.wrapping_mul(seed).wrapping_add(offset)
+}
+
+/// Finishes shared by facades, shops, scooters and service fittings.
+@derive(Copy)
+pub struct ArchMats {
+    pub black: u16
+    pub cable: u16
+    pub stainless: u16
+    pub zinc: u16
+    pub rusty: u16
+    pub cast: u16
+    pub brass: u16
+    pub gold: u16
+    pub faded: u16
+    pub lacquer: u16
+    pub red: u16
+    pub concrete: u16
+    pub kerb: u16
+    pub sheet: u16
+    pub dirty: u16
+    pub shutter: u16
+    pub rubber: u16
+    pub paper: u16
+    pub cream: u16
+    pub jade: u16
+    pub wood: u16
+    pub oak: u16
+    pub glass: u16
+    pub tube: u16
+    pub tungsten: u16
+    pub led: u16
+    pub led_cool: u16
+    pub filament: u16
+    pub trim: u16
+    pub silk: u16
+}
+
+/// Owns the scene while a builder runs, so parts can be emitted by one
+/// receiver. `close` hands it back.
+pub struct ArchKit {
+    pub s: raohe.geometry.SceneBuilder
+    pub p: raohe.geometry.PrototypeIds
+    pub rng: raohe.core.Rng
+    pub m: ArchMats
+    /// Variation that must not disturb the lot stream.
+    pub wear: raohe.core.Rng
+    pub signs: [u32; 96]
+    pub shutters: u64
+    priv mono: bool
+    priv gate_trim: bool = false
+}
+
+priv fn arch_same_material(a: raohe.MaterialDef, b: raohe.MaterialDef) -> bool {
+    a.tex_source == b.tex_source && a.tex_layer == b.tex_layer && a.shader_mode == b.shader_mode && a.flags == b.flags
+        && a.base_color.x == b.base_color.x && a.base_color.y == b.base_color.y && a.base_color.z == b.base_color.z
+        && a.emissive.x == b.emissive.x && a.emissive.y == b.emissive.y && a.emissive.z == b.emissive.z
+        && a.roughness == b.roughness && a.metallic == b.metallic && a.porosity == b.porosity
+        && a.wet_coat_strength == b.wet_coat_strength && a.opacity == b.opacity
+        && a.emissive_mirror_scale == b.emissive_mirror_scale && a.extra_param == b.extra_param
+        && a.uv_scale.x == b.uv_scale.x && a.uv_scale.y == b.uv_scale.y
+}
+
+/// Identical rows are shared, including with an earlier builder's.
+pub fn arch_material(mut table: raohe.MaterialTable, def: raohe.MaterialDef) -> u16 {
+    for i in 0..table.rows.len() {
+        if arch_same_material(table.rows[i], def) { return i.to_u16() }
+    }
+    table.add(def)
+}
+
+/// A procedural layer in world-space triplanar mapping, `tiles` per metre.
+pub fn arch_layer(layer: u32, hex: u32, tiles: f32, roughness: f32, metallic: f32, porosity: f32, coat: f32) -> raohe.MaterialDef {
+    raohe.MaterialDef {
+        base_color: raohe.core.hex_to_linear_rgb(hex), roughness, metallic, porosity,
+        wet_coat_strength: coat, uv_scale: raohe.core.v2(0.0, tiles), tex_layer: layer
+    }
+}
+
+/// Painted sheet steel, the default for street furniture.
+pub fn arch_paint(hex: u32, roughness: f32, metallic: f32) -> raohe.MaterialDef {
+    arch_layer(8, hex, 1.2, roughness, metallic, 0.0, 0.9)
+}
+
+/// A luminous surface. `mirror` boosts what the wet street sees of it.
+pub fn arch_glow(hex: u32, level: f32, mirror: f32) -> raohe.MaterialDef {
+    let c = raohe.core.hex_to_linear_rgb(hex)
+    raohe.MaterialDef {
+        base_color: c.scaled(0.4), emissive: c.scaled(level), emissive_mirror_scale: mirror,
+        roughness: 0.32, wet_coat_strength: 0.9, tex_layer: ARCH_UNTEXTURED, shader_mode: 6
+    }
+}
+
+/// `frost` 1 is a diffused LED, 0 shows a tungsten filament.
+pub fn arch_bulb(hex: u32, level: f32, frost: f32) -> raohe.MaterialDef {
+    raohe.MaterialDef { extra_param: frost, ..arch_glow(hex, level, 1.0) }
+}
+
+priv fn ArchMats.new(mut t: raohe.MaterialTable) -> ArchMats {
+    let silk = raohe.MaterialDef {
+        base_color: raohe.core.v3(0.46, 0.018, 0.010), emissive: raohe.core.v3(0.50, 0.0165, 0.0035),
+        emissive_mirror_scale: 5.0, roughness: 0.55, porosity: 0.2, wet_coat_strength: 0.6,
+        tex_layer: 13, shader_mode: 1, sss_tint: raohe.core.v3(1.0, 0.56, 0.15), extra_param: 11.0
+    }
+    let glass = raohe.MaterialDef {
+        base_color: raohe.core.v3(0.32, 0.46, 0.53), opacity: 0.145, roughness: 0.06, wet_coat_strength: 0.9,
+        tex_layer: ARCH_UNTEXTURED, flags: ARCH_BLEND
+    }
+    let steel = raohe.MaterialDef { shader_mode: 4, ..arch_layer(7, 0xf0eee8, 2.0, 0.3, 0.95, 0.0, 0.9) }
+    ArchMats {
+        black: arch_material(mut t, arch_paint(0x24201f, 0.6, 0.2)),
+        cable: arch_material(mut t, raohe.MaterialDef { tex_layer: ARCH_UNTEXTURED, ..arch_paint(0x13161b, 0.62, 0.0) }),
+        stainless: arch_material(mut t, steel),
+        zinc: arch_material(mut t, arch_layer(7, 0xb8b2a8, 2.0, 0.44, 0.8, 0.0, 0.9)),
+        rusty: arch_material(mut t, arch_layer(8, 0xa0654a, 1.7, 0.78, 0.24, 0.35, 0.8)),
+        cast: arch_material(mut t, arch_paint(0x4f575a, 0.52, 0.4)),
+        brass: arch_material(mut t, arch_layer(6, 0xe0b080, 3.0, 0.34, 0.92, 0.0, 0.9)),
+        gold: arch_material(mut t, raohe.MaterialDef {
+            emissive: raohe.core.v3(0.10, 0.045, 0.006), ..arch_layer(6, 0xffe2a8, 3.0, 0.27, 0.92, 0.0, 0.9)
+        }),
+        faded: arch_material(mut t, arch_paint(0xaca696, 0.74, 0.05)),
+        lacquer: arch_material(mut t, arch_layer(4, 0xffe8e0, 1.0, 0.28, 0.0, 0.1, 0.85)),
+        red: arch_material(mut t, raohe.MaterialDef {
+            emissive: raohe.core.v3(0.030, 0.003, 0.001), ..arch_layer(4, 0xffffff, 1.0, 0.24, 0.0, 0.1, 0.9)
+        }),
+        concrete: arch_material(mut t, arch_layer(3, 0xf4efe6, 0.4, 0.9, 0.0, 0.95, 0.85)),
+        kerb: arch_material(mut t, arch_layer(17, 0xffffff, 1.25, 0.8, 0.0, 0.75, 0.9)),
+        sheet: arch_material(mut t, arch_paint(0x8b8d8b, 0.55, 0.48)),
+        dirty: arch_material(mut t, arch_paint(0xe2deca, 0.62, 0.1)),
+        shutter: arch_material(mut t, raohe.MaterialDef {
+            uv_scale: raohe.core.v2(1.0, 1.0), ..arch_layer(18, 0xffffff, 1.1, 0.42, 0.78, 0.0, 0.85)
+        }),
+        rubber: arch_material(mut t, raohe.MaterialDef { tex_layer: ARCH_UNTEXTURED, ..arch_paint(0x17181a, 0.68, 0.0) }),
+        paper: arch_material(mut t, arch_layer(15, 0xfff6e4, 2.0, 0.8, 0.0, 0.6, 0.6)),
+        cream: arch_material(mut t, arch_paint(0xf0ddb8, 0.38, 0.05)),
+        jade: arch_material(mut t, arch_layer(9, 0x2a8272, 3.0, 0.3, 0.0, 0.1, 0.9)),
+        wood: arch_material(mut t, arch_layer(5, 0xffd9c4, 1.4, 0.5, 0.0, 0.5, 0.8)),
+        oak: arch_material(mut t, arch_layer(19, 0xffffff, 1.2, 0.45, 0.0, 0.3, 0.8)),
+        glass: arch_material(mut t, glass),
+        tube: arch_material(mut t, arch_glow(0xe4fbff, 16.0, 1.0)),
+        tungsten: arch_material(mut t, arch_glow(0xffc570, 9.0, 1.0)),
+        led: arch_material(mut t, arch_bulb(0xffc565, 16.0, 1.0)),
+        led_cool: arch_material(mut t, arch_bulb(0xe4fbff, 15.0, 1.0)),
+        filament: arch_material(mut t, arch_bulb(0xffbd68, 18.0, 0.0)),
+        trim: arch_material(mut t, arch_glow(0xff9234, 2.4, 1.6)),
+        silk: arch_material(mut t, silk)
+    }
+}
+
+/// Take the scene out of the caller's hands until `close`.
+pub fn ArchKit.open(mut scene: raohe.geometry.SceneBuilder, protos: raohe.geometry.PrototypeIds, seed: u32) -> ArchKit {
+    let s = std.mem.replace(mut scene, raohe.geometry.SceneBuilder.new())
+    let m = ArchMats.new(mut s.materials)
+    ArchKit {
+        s, p: protos, rng: raohe.core.Rng.new(seed), m, wear: raohe.core.Rng.new(seed ^ 0x5eed),
+        signs: [std.u32.MAX; 96], shutters: 0, mono: false
+    }
+}
+
+pub fn ArchKit.close(move k: ArchKit, mut scene: raohe.geometry.SceneBuilder) {
+    scene = k.s
+    scene.key = raohe.geometry.BucketKey {}
+    scene.ao = 255
+    scene.tint = 255
+}
+
+// ---- Materials, transforms, records ---------------------------------------
+
+pub fn ArchKit.mat(mut k: ArchKit, def: raohe.MaterialDef) -> u16 { arch_material(mut k.s.materials, def) }
+pub fn ArchKit.paint(mut k: ArchKit, hex: u32, roughness: f32, metallic: f32) -> u16 { k.mat(arch_paint(hex, roughness, metallic)) }
+pub fn ArchKit.glow(mut k: ArchKit, hex: u32, level: f32, mirror: f32) -> u16 { k.mat(arch_glow(hex, level, mirror)) }
+
+pub fn ArchKit.random(mut k: ArchKit, lo: f32, hi: f32) -> f32 { k.rng.range(lo, hi) }
+pub fn ArchKit.chance(mut k: ArchKit, p: f64) -> bool { k.rng.next_f64() < p }
+pub fn ArchKit.choose(mut k: ArchKit, options: [u16]) -> u16 { options[k.rng.pick_u64(options.len())] }
+
+pub fn ArchKit.push(mut k: ArchKit, x: f32, y: f32, z: f32, yaw: f32) {
+    k.s.push_trs(raohe.core.v3(x, y, z), raohe.core.v3(0.0, yaw, 0.0), raohe.core.v3(1.0, 1.0, 1.0))
+}
+
+pub fn ArchKit.tilt(mut k: ArchKit, x: f32, y: f32, z: f32, rx: f32, ry: f32, rz: f32) {
+    k.s.push_trs(raohe.core.v3(x, y, z), raohe.core.v3(rx, ry, rz), raohe.core.v3(1.0, 1.0, 1.0))
+}
+
+pub fn ArchKit.pop(mut k: ArchKit) { k.s.pop_mat() }
+
+pub fn ArchKit.light(mut k: ArchKit, x: f32, y: f32, z: f32, color: u32, power: f32, radius: f32) {
+    k.s.add_lamp(raohe.geometry.Lamp { x, y, z, color, power, radius })
+}
+
+/// A shaded luminaire that throws its light, and its shadows, straight down.
+pub fn ArchKit.fixture(mut k: ArchKit, x: f32, y: f32, z: f32, color: u32, power: f32, radius: f32) {
+    k.s.add_lamp(raohe.geometry.Lamp { x, y, z, color, power, radius, fixture: true })
+}
+
+pub fn ArchKit.block(mut k: ArchKit, x: f32, z: f32, w: f32, d: f32) { k.s.blocks.push(raohe.geometry.Block { x, z, w, d }) }
+pub fn ArchKit.shelter(mut k: ArchKit, x: f32, z: f32, w: f32, d: f32, y: f32) { k.s.roofs.push(raohe.geometry.Roof { x, z, w, d, y }) }
+pub fn ArchKit.contact(mut k: ArchKit, x: f32, z: f32, w: f32, d: f32, alpha: f32) {
+    k.s.contacts.push(raohe.geometry.ContactShadow { x, z, w, d, alpha })
+}
+
+/// Record a local box as an opaque mass for the irradiance voxels.
+pub fn ArchKit.occlude(mut k: ArchKit, x: f32, y: f32, z: f32, w: f32, h: f32, d: f32) {
+    let world = k.s.current_mat()
+    let bounds = raohe.core.Aabb.empty()
+    for a in ARCH_SIDES {
+        for b in ARCH_SIDES {
+            for c in ARCH_SIDES {
+                bounds.include(raohe.core.mul_point(world, raohe.core.v3(x + 0.5 * a * w, y + 0.5 * b * h, z + 0.5 * c * d)))
+            }
+        }
+    }
+    k.s.occluders.push(bounds)
+}
+
+// ---- Level of detail -------------------------------------------------------
+
+priv fn arch_tier(radius: f32) -> u8 { if radius >= 0.59 { 0 } else if radius >= 0.29 { 1 } else if radius >= 0.105 { 2 } else { 3 } }
+
+/// Pick bucket, tier and passes from a part's radius, like src/batch.js.
+/// Luminous parts stay visible for the length of the street and never cast.
+pub fn ArchKit.grade(mut k: ArchKit, mat: u16, radius: f32, y: f32) {
+    if k.mono { return }
+    let flags = k.s.materials.rows[mat.to_u64()].flags
+    let lit = k.s.materials.rows[mat.to_u64()].shader_mode == 6 || flags & ARCH_UNLIT != 0
+    let tier: u8 = if lit { 0 } else if k.gate_trim { std.num.min(arch_tier(radius), 1) } else { arch_tier(radius) }
+    let blended = flags & ARCH_BLEND != 0
+    let height = k.s.current_mat().m[13] + y
+    k.s.key.lod_tier = tier
+    k.s.key.render_bucket = if blended { raohe.geometry.BUCKET_BLEND } else { raohe.geometry.BUCKET_OPAQUE }
+    k.s.key.pass_mask = if blended { raohe.geometry.PASS_MAIN }
+        else if tier == 3 { raohe.geometry.PASS_MAIN | raohe.geometry.PASS_SHADOW }
+        else if lit || height > 6.2 { raohe.geometry.PASS_MAIN | raohe.geometry.PASS_MIRROR | raohe.geometry.PASS_PROBE }
+        else if tier == 2 { raohe.geometry.PASS_MAIN | raohe.geometry.PASS_MIRROR | raohe.geometry.PASS_SHADOW }
+        else { raohe.geometry.PASS_ALL }
+}
+
+/// Model a reusable part in local space. Everything emitted by `draw` lands
+/// in one mesh that keeps its own materials (ARCH_OWN_MATERIALS). The mesh
+/// key carries the tier its size deserves, for culling instances by distance.
+pub fn ArchKit.part(mut k: ArchKit, move name: str, draw: (mut ArchKit) -> ()) -> u32 {
+    if k.s.find_prototype(name) is .Some(id) { return id }
+    let model = raohe.geometry.SceneBuilder.new()
+    model.reduced = k.s.reduced
+    model.key.zone_z_bucket = 0
+    let main = std.mem.replace(mut k.s, move model)
+    k.mono = true
+    draw(mut k)
+    k.mono = false
+    let done = std.mem.replace(mut k.s, move main)
+    assert done.chunks.len() == 1
+    let mesh = done.chunks.pop() ?? raohe.geometry.MeshChunk.new(done.key)
+    mesh.key.lod_tier = arch_tier(0.5 * raohe.core.len(mesh.bounds.max.sub(mesh.bounds.min)))
+    k.s.register_prototype(move name, move mesh)
+}
+
+/// Fine detail of a larger part, dropped beyond tier 2's range.
+pub fn ArchKit.detail(mut k: ArchKit, move name: str, draw: (mut ArchKit) -> ()) -> u32 {
+    if k.s.find_prototype(name) is .Some(id) { return id }
+    let id = k.part(move name) { k => draw(mut k) }
+    k.s.prototypes[id.to_u64()].mesh.key.lod_tier = 2
+    id
+}
+
+pub fn ArchKit.place(mut k: ArchKit, id: u32, x: f32, y: f32, z: f32, yaw: f32, size: f32, mat: u16) {
+    k.s.add_instance(id, raohe.core.from_trs(raohe.core.v3(x, y, z), raohe.core.v3(0.0, yaw, 0.0), raohe.core.v3(size, size, size)), mat, 1.0, 1.0, 0)
+}
+
+// ---- Primitives ------------------------------------------------------------
+
+priv fn arch_half_diagonal(w: f32, h: f32, d: f32) -> f32 { 0.5 * raohe.core.len(raohe.core.v3(w, h, d)) }
+
+pub fn ArchKit.box(mut k: ArchKit, mat: u16, x: f32, y: f32, z: f32, w: f32, h: f32, d: f32) {
+    k.grade(mat, arch_half_diagonal(w, h, d), y)
+    raohe.geometry.add_box(mut k.s, raohe.core.v3(x, y, z), raohe.core.v3(w, h, d), mat)
+}
+
+/// A box whose edges are eased by `bevel` metres and carry a rim highlight.
+pub fn ArchKit.eased(mut k: ArchKit, mat: u16, x: f32, y: f32, z: f32, w: f32, h: f32, d: f32, bevel: f32) {
+    k.grade(mat, arch_half_diagonal(w, h, d), y)
+    raohe.geometry.add_chamfer_box(mut k.s, raohe.core.v3(x, y, z), raohe.core.v3(w, h, d), bevel, mat)
+}
+
+pub fn ArchKit.turned(mut k: ArchKit, mat: u16, x: f32, y: f32, z: f32, w: f32, h: f32, d: f32, rx: f32, ry: f32, rz: f32) {
+    k.tilt(x, y, z, rx, ry, rz)
+    k.box(mat, 0.0, 0.0, 0.0, w, h, d)
+    k.pop()
+}
+
+/// Counterclockwise quad with its own UV rectangle, a at (u0, v0).
+pub fn ArchKit.quad(mut k: ArchKit, mat: u16, a: raohe.core.Vec3, b: raohe.core.Vec3, c: raohe.core.Vec3, d: raohe.core.Vec3,
+                    u0: f32, v0: f32, u1: f32, v1: f32) {
+    let middle = a.add(c).scaled(0.5)
+    k.grade(mat, 0.5 * raohe.core.len(c.sub(a)), middle.y)
+    let (i, surface) = k.s.chunk_for(middle, mat)
+    let normal = raohe.core.cross(b.sub(a), d.sub(a))
+    let first = k.s.chunks[i].vertex(surface, a, normal, raohe.core.v2(u0, v0))
+    let _ = k.s.chunks[i].vertex(surface, b, normal, raohe.core.v2(u1, v0))
+    let _ = k.s.chunks[i].vertex(surface, c, normal, raohe.core.v2(u1, v1))
+    let _ = k.s.chunks[i].vertex(surface, d, normal, raohe.core.v2(u0, v1))
+    k.s.chunks[i].triangle(surface, first, first + 1, first + 2)
+    k.s.chunks[i].triangle(surface, first, first + 2, first + 3)
+}
+
+pub fn ArchKit.panel_uv(mut k: ArchKit, mat: u16, x: f32, y: f32, z: f32, w: f32, h: f32, u0: f32, v0: f32, u1: f32, v1: f32) {
+    let a = 0.5 * w
+    let b = 0.5 * h
+    k.quad(mat, raohe.core.v3(x - a, y - b, z), raohe.core.v3(x + a, y - b, z),
+           raohe.core.v3(x + a, y + b, z), raohe.core.v3(x - a, y + b, z), u0, v0, u1, v1)
+}
+
+/// A sheet facing local +Z.
+pub fn ArchKit.panel(mut k: ArchKit, mat: u16, x: f32, y: f32, z: f32, w: f32, h: f32) {
+    k.panel_uv(mat, x, y, z, w, h, 0.0, 0.0, 1.0, 1.0)
+}
+
+/// A sheet facing up, `d` along Z.
+pub fn ArchKit.floor(mut k: ArchKit, mat: u16, x: f32, y: f32, z: f32, w: f32, d: f32) {
+    let a = 0.5 * w
+    let b = 0.5 * d
+    k.quad(mat, raohe.core.v3(x - a, y, z + b), raohe.core.v3(x + a, y, z + b),
+           raohe.core.v3(x + a, y, z - b), raohe.core.v3(x - a, y, z - b), 0.0, 0.0, 1.0, 1.0)
+}
+
+/// A slat seen from the front: the face and its two long sides, 12 vertices.
+pub fn ArchKit.slat(mut k: ArchKit, mat: u16, x: f32, y: f32, z: f32, w: f32, h: f32, d: f32) {
+    let a = 0.5 * w
+    let b = 0.5 * h
+    let c = 0.5 * d
+    let p = [raohe.core.v3(x - a, y - b, z + c), raohe.core.v3(x + a, y - b, z + c),
+             raohe.core.v3(x + a, y + b, z + c), raohe.core.v3(x - a, y + b, z + c)]
+    let q = [raohe.core.v3(x - a, y - b, z - c), raohe.core.v3(x + a, y - b, z - c),
+             raohe.core.v3(x + a, y + b, z - c), raohe.core.v3(x - a, y + b, z - c)]
+    k.quad(mat, p[0], p[1], p[2], p[3], 0.0, 0.0, 1.0, 1.0)
+    if h > w {
+        k.quad(mat, p[1], q[1], q[2], p[2], 0.0, 0.0, 1.0, 1.0)
+        k.quad(mat, q[0], p[0], p[3], q[3], 0.0, 0.0, 1.0, 1.0)
+    } else {
+        k.quad(mat, p[3], p[2], q[2], q[3], 0.0, 0.0, 1.0, 1.0)
+        k.quad(mat, q[0], q[1], p[1], p[0], 0.0, 0.0, 1.0, 1.0)
+    }
+}
+
+/// A vertical cylinder.
+pub fn ArchKit.post(mut k: ArchKit, mat: u16, x: f32, y: f32, z: f32, r: f32, h: f32) {
+    let radius = arch_half_diagonal(2.0 * r, h, 2.0 * r)
+    k.grade(mat, radius, y)
+    let segments: u32 = if r > 0.2 { 20 } else if r > 0.04 { 12 } else { 7 }
+    let sides = if k.s.reduced { segments * 3 / 4 } else { segments }
+    raohe.geometry.add_cylinder(mut k.s, raohe.core.v3(x, y, z), r, h, sides, mat)
+}
+
+pub fn ArchKit.orb(mut k: ArchKit, mat: u16, x: f32, y: f32, z: f32, rx: f32, ry: f32, rz: f32) {
+    let r = rx.max(ry).max(rz)
+    k.grade(mat, r, y)
+    k.s.push_trs(raohe.core.v3(x, y, z), raohe.core.Vec3 {}, raohe.core.v3(rx, ry, rz))
+    let fine = r > 0.12
+    raohe.geometry.add_sphere(mut k.s, raohe.core.Vec3 {}, 1.0, if fine { 14 } else { 7 }, if fine { 9 } else { 5 }, mat)
+    k.pop()
+}
+
+/// A shallow round boss facing +Z: rivets, screw heads and eave tiles.
+pub fn ArchKit.stud(mut k: ArchKit, mat: u16, x: f32, y: f32, z: f32, r: f32, raise: f32) {
+    k.grade(mat, r, y)
+    let segments: u64 = if r > 0.03 { 12 } else { 6 }
+    let (i, surface) = k.s.chunk_for(raohe.core.v3(x, y, z), mat)
+    let first = k.s.chunks[i].vertex(surface, raohe.core.v3(x, y, z + raise), raohe.core.v3(0.0, 0.0, 1.0), raohe.core.v2(0.5, 0.5))
+    for j in 0..segments {
+        let (s, c) = (raohe.core.TAU * j.to_f32() / segments.to_f32()).sin_cos()
+        let _ = k.s.chunks[i].vertex(surface, raohe.core.v3(x + r * c, y + r * s, z), raohe.core.v3(c, s, 0.45), raohe.core.v2(0.5 + 0.5 * c, 0.5 + 0.5 * s))
+    }
+    for j in 0..segments {
+        k.s.chunks[i].triangle(surface, first, first + 1 + j.to_u32(), first + 1 + ((j + 1) % segments).to_u32())
+    }
+}
+
+/// A flat disc or annulus facing +Z.
+pub fn ArchKit.ring(mut k: ArchKit, mat: u16, x: f32, y: f32, z: f32, inner: f32, outer: f32, segments: u64) {
+    k.grade(mat, outer, y)
+    let (i, surface) = k.s.chunk_for(raohe.core.v3(x, y, z), mat)
+    let normal = raohe.core.v3(0.0, 0.0, 1.0)
+    let first = k.s.chunks[i].vertex_count()
+    for j in 0..=segments {
+        let (s, c) = (raohe.core.TAU * (j % segments).to_f32() / segments.to_f32()).sin_cos()
+        let q = 0.5 * inner / outer
+        let _ = k.s.chunks[i].vertex(surface, raohe.core.v3(x + inner * c, y + inner * s, z), normal, raohe.core.v2(0.5 + q * c, 0.5 + q * s))
+        let _ = k.s.chunks[i].vertex(surface, raohe.core.v3(x + outer * c, y + outer * s, z), normal, raohe.core.v2(0.5 + 0.5 * c, 0.5 + 0.5 * s))
+        if j == 0 { continue }
+        let b = first + 2 * j.to_u32()
+        k.s.chunks[i].triangle(surface, b - 2, b - 1, b + 1)
+        if inner > 0.0 { k.s.chunks[i].triangle(surface, b - 2, b + 1, b) }
+    }
+}
+
+/// A square bar between two points, open at the hidden ends when thin.
+pub fn ArchKit.beam(mut k: ArchKit, mat: u16, a: raohe.core.Vec3, b: raohe.core.Vec3, width: f32) {
+    let along = raohe.core.normalize(b.sub(a))
+    let guide = if along.y.abs() > 0.95 { raohe.core.v3(0.0, 0.0, 1.0) } else { raohe.core.v3(0.0, 1.0, 0.0) }
+    let u = raohe.core.normalize(raohe.core.cross(guide, along)).scaled(0.5 * width)
+    let v = raohe.core.cross(along, u)
+    let ring = [u.scaled(-1.0).sub(v), u.sub(v), u.add(v), v.sub(u)]
+    let middle = a.add(b).scaled(0.5)
+    k.grade(mat, 0.5 * raohe.core.len(b.sub(a)), middle.y)
+    let (i, surface) = k.s.chunk_for(middle, mat)
+    for j in 0..4 {
+        let p = ring[j]
+        let q = ring[(j + 1) % 4]
+        let normal = p.add(q)
+        let first = k.s.chunks[i].vertex(surface, a.add(p), normal, raohe.core.v2(0.0, 0.0))
+        let _ = k.s.chunks[i].vertex(surface, a.add(q), normal, raohe.core.v2(1.0, 0.0))
+        let _ = k.s.chunks[i].vertex(surface, b.add(q), normal, raohe.core.v2(1.0, 1.0))
+        let _ = k.s.chunks[i].vertex(surface, b.add(p), normal, raohe.core.v2(0.0, 1.0))
+        k.s.chunks[i].triangle(surface, first, first + 1, first + 2)
+        k.s.chunks[i].triangle(surface, first, first + 2, first + 3)
+    }
+    if width < 0.045 { return }
+    k.quad(mat, b.add(ring[0]), b.add(ring[1]), b.add(ring[2]), b.add(ring[3]), 0.0, 0.0, 1.0, 1.0)
+    k.quad(mat, a.add(ring[1]), a.add(ring[0]), a.add(ring[3]), a.add(ring[2]), 0.0, 0.0, 1.0, 1.0)
+}
+
+/// Round bar through a polyline, or a Catmull-Rom curve with `steps` > 1.
+pub fn ArchKit.pipe(mut k: ArchKit, mat: u16, points: [raohe.core.Vec3], r: f32, segments: u32, steps: u32) {
+    let bounds = raohe.core.Aabb.empty()
+    for p in points { bounds.include(p) }
+    k.grade(mat, 0.5 * raohe.core.len(bounds.max.sub(bounds.min)), 0.5 * (bounds.min.y + bounds.max.y))
+    let sides = if k.s.reduced { std.num.max(4, segments * 2 / 3) } else { segments }
+    let cuts = if k.s.reduced { (steps + 1) / 2 } else { steps }
+    raohe.geometry.add_tube(mut k.s, points, r, sides, cuts, mat)
+}
+
+pub fn ArchKit.rod(mut k: ArchKit, mat: u16, a: raohe.core.Vec3, b: raohe.core.Vec3, r: f32) {
+    k.pipe(mat, [a, b], r, if r > 0.03 { 8 } else { 5 }, 1)
+}
+
+/// One LED or lamp, drawn as a two-triangle sphere impostor.
+pub fn ArchKit.bulb(mut k: ArchKit, mat: u16, x: f32, y: f32, z: f32, r: f32) {
+    k.s.add_instance(k.p.sphere_impostor_bulb, raohe.core.from_trs(raohe.core.v3(x, y, z), raohe.core.Vec3 {}, raohe.core.v3(r, r, r)), mat, 1.0, 1.0, 0)
+}
+
+pub fn ArchKit.string(mut k: ArchKit, mat: u16, a: raohe.core.Vec3, b: raohe.core.Vec3, r: f32, spacing: f32) {
+    let run = b.sub(a)
+    let n = (raohe.core.len(run) / spacing).round().max(1.0)
+    let i: f32 = 0.0
+    while i < n {
+        let p = a.add(run.scaled(i / n))
+        k.bulb(mat, p.x, p.y, p.z, r)
+        i += 1.0
+    }
+}
+
+/// A smooth parametric sheet. `at(u, v)` runs over the unit square, and the
+/// visible side is dP/du x dP/dv. `uv` counts texture repeats across it.
+pub fn ArchKit.skin(mut k: ArchKit, mat: u16, cols: u64, rows: u64, uv: raohe.core.Vec2, at: (f32, f32) -> raohe.core.Vec3) {
+    let middle = at(0.5, 0.5)
+    let radius = 0.5 * raohe.core.len(at(1.0, 1.0).sub(at(0.0, 0.0)))
+    k.grade(mat, radius, middle.y)
+    let (i, surface) = k.s.chunk_for(middle, mat)
+    let first = k.s.chunks[i].vertex_count()
+    let du = 0.25 / cols.to_f32()
+    let dv = 0.25 / rows.to_f32()
+    let stride = cols.to_u32() + 1
+    for y in 0..=rows {
+        let v = y.to_f32() / rows.to_f32()
+        for x in 0..=cols {
+            let u = x.to_f32() / cols.to_f32()
+            let across = at((u + du).min(1.0), v).sub(at((u - du).max(0.0), v))
+            let upward = at(u, (v + dv).min(1.0)).sub(at(u, (v - dv).max(0.0)))
+            let id = k.s.chunks[i].vertex(surface, at(u, v), raohe.core.cross(across, upward), raohe.core.v2(u * uv.x, v * uv.y))
+            if x > 0 && y > 0 {
+                k.s.chunks[i].triangle(surface, id - stride - 1, id - stride, id)
+                k.s.chunks[i].triangle(surface, id - stride - 1, id, id - 1)
+            }
+        }
+    }
+    assert k.s.chunks[i].vertex_count() == first + stride * (rows.to_u32() + 1)
+}
+
+// ---- Signs -----------------------------------------------------------------
+
+pub fn arch_glyph(move text: str, x: f32, y: f32, size: f32, color: u32) -> raohe.geometry.GlyphRun {
+    raohe.geometry.GlyphRun { text, x, y, size, color, stroke_color: color, stroke_width: size * 0.03 }
+}
+
+/// Register a face to be painted into the sign atlas. Ids are positions in
+/// `sign_jobs`, so builders can append in any order.
+pub fn ArchKit.sign_job(mut k: ArchKit, width: u32, height: u32, background: u32, accent: u32, move glyphs: Vec<raohe.geometry.GlyphRun>) -> u32 {
+    let id = k.s.sign_jobs.len().to_u32()
+    let foreground: u32 = if glyphs.is_empty() { 0xffffff } else { glyphs[0].color }
+    k.s.sign_jobs.push(raohe.geometry.SignJob { id, width, height, background, foreground, accent, glyphs })
+    id
+}
+
+/// Printed acrylic with `tubes` fluorescent lamps behind it.
+pub fn ArchKit.lightbox(mut k: ArchKit, job: u32, level: f32, tubes: f32) -> u16 {
+    k.mat(raohe.MaterialDef {
+        base_color: raohe.core.v3(0.35, 0.35, 0.35), emissive: raohe.core.v3(level, level, level), emissive_mirror_scale: 5.0,
+        roughness: 0.3, wet_coat_strength: 0.9, tex_source: 1, tex_layer: job, shader_mode: 6, extra_param: tubes
+    })
+}
+
+/// The same print on tin or paper: lit by the street, not from inside.
+pub fn ArchKit.printed(mut k: ArchKit, job: u32, roughness: f32, porosity: f32) -> u16 {
+    k.mat(raohe.MaterialDef {
+        emissive: raohe.core.v3(0.05, 0.05, 0.05), roughness, porosity, wet_coat_strength: 0.8, tex_source: 1, tex_layer: job
+    })
+}
+
+// ---- Gate ornament ---------------------------------------------------------
+
+/// A faceted petal lying on a face, from radius r0 to r1 at `angle`.
+pub fn ArchKit.petal(mut k: ArchKit, mat: u16, x: f32, y: f32, z: f32, angle: f32, r0: f32, r1: f32, half: f32) {
+    let (s, c) = angle.sin_cos()
+    let mid = r0 + (r1 - r0) * 0.58
+    let base = raohe.core.v3(x + c * r0, y + s * r0, z)
+    let tip = raohe.core.v3(x + c * r1, y + s * r1, z)
+    let left = raohe.core.v3(x + c * mid - s * half, y + s * mid + c * half, z)
+    let right = raohe.core.v3(x + c * mid + s * half, y + s * mid - c * half, z)
+    let peak = raohe.core.v3(x + c * mid, y + s * mid, z + half * 0.55)
+    k.grade(mat, 0.5 * (r1 - r0), y)
+    let (i, surface) = k.s.chunk_for(peak, mat)
+    let edge = [base, right, tip, left]
+    for j in 0..4 {
+        let a = edge[j]
+        let b = edge[(j + 1) % 4]
+        let normal = raohe.core.cross(b.sub(a), peak.sub(a))
+        let first = k.s.chunks[i].vertex(surface, a, normal, raohe.core.v2(0.0, 0.0))
+        let _ = k.s.chunks[i].vertex(surface, b, normal, raohe.core.v2(1.0, 0.0))
+        let _ = k.s.chunks[i].vertex(surface, peak, normal, raohe.core.v2(0.5, 1.0))
+        k.s.chunks[i].triangle(surface, first, first + 1, first + 2)
+    }
+}
+
+/// Eight-petalled flower in relief, as painted on the gate's panels.
+pub fn ArchKit.medallion(mut k: ArchKit, field: u16, petals: u16, x: f32, y: f32, z: f32, r: f32) {
+    let gold = k.m.gold
+    k.ring(field, x, y, z + 0.004, 0.0, r * 0.94, 20)
+    k.ring(gold, x, y, z + 0.007, r * 0.88, r, 20)
+    for i in 0..8 {
+        let a = i.to_f32() * raohe.core.PI * 0.25
+        k.petal(gold, x, y, z + 0.005, a, r * 0.26, r * 0.86, r * 0.21)
+        k.petal(petals, x, y, z + 0.011, a, r * 0.30, r * 0.76, r * 0.15)
+    }
+    k.stud(gold, x, y, z + 0.006, r * 0.27, r * 0.14)
+}
+
+/// Diagonal lattice clipped to a rectangle. Bulbs sit on its crossings.
+priv fn ArchKit.lattice(mut k: ArchKit, mat: u16, x: f32, y: f32, z: f32, w: f32, h: f32, cell: f32, width: f32, bulbs: f32) {
+    let x0 = x - 0.5 * w
+    let y0 = y - 0.5 * h
+    let lines = ((w + h) / cell).ceil()
+    let i: f32 = 1.0
+    while i < lines {
+        let c = i * cell - w
+        let lo = (-c).max(0.0)
+        let hi = (h - c).min(w)
+        if hi > lo + 0.01 {
+            k.beam(mat, raohe.core.v3(x0 + lo, y0 + lo + c, z), raohe.core.v3(x0 + hi, y0 + hi + c, z), width)
+            k.beam(mat, raohe.core.v3(x0 + w - lo, y0 + lo + c, z), raohe.core.v3(x0 + w - hi, y0 + hi + c, z), width)
+        }
+        i += 1.0
+    }
+    if bulbs <= 0.0 { return }
+    let led = k.m.led
+    let half = cell * 0.5
+    let row: f32 = 0.0
+    while row * half < h + 0.001 {
+        let shift: f32 = if row % 2.0 == 0.0 { half } else { 0.0 }
+        let u = shift
+        while u < w + 0.001 {
+            if u > 0.03 && u < w - 0.03 && row > 0.0 && row * half < h - 0.03 { k.bulb(led, x0 + u, y0 + row * half, z + 0.03, bulbs) }
+            u += cell
+        }
+        row += 1.0
+    }
+}
+
+/// Raised key-fret band, one square spiral per cell.
+priv fn ArchKit.fret(mut k: ArchKit, mat: u16, x: f32, y: f32, z: f32, w: f32, h: f32) {
+    let n = (w / (h * 1.15)).round().max(1.0)
+    let cell = w / n
+    let t = h * 0.12
+    let i: f32 = 0.0
+    while i < n {
+        let u = x - 0.5 * w + cell * (i + 0.5)
+        let s = cell * 0.40
+        let v = h * 0.36
+        k.panel(mat, u, y + v, z, 2.0 * s, t)
+        k.panel(mat, u - s + t * 0.5, y, z, t, 2.0 * v)
+        k.panel(mat, u + s - t * 0.5, y + v * 0.25, z, t, 1.5 * v)
+        k.panel(mat, u + s * 0.25, y - v * 0.5, z, 1.5 * s, t)
+        k.panel(mat, u - s * 0.4, y - v * 0.1, z, t, 0.8 * v)
+        i += 1.0
+    }
+}
+
+/// Patterned pedestal panel, one metre square.
+priv fn ArchKit.skirt(mut k: ArchKit, y: f32, z: f32) {
+    let gold = k.m.gold
+    let cream = k.m.cream
+    let jade = k.m.jade
+    let maroon = k.mat(arch_layer(4, 0xb89a9a, 1.0, 0.26, 0.0, 0.1, 0.9))
+    let ink = k.paint(0x491820, 0.4, 0.1)
+    k.box(maroon, 0.0, y, z, 0.985, 0.985, 0.024)
+    for s in ARCH_SIDES {
+        k.eased(gold, s * 0.462, y, z + 0.018, 0.026, 0.95, 0.022, 0.005)
+        k.eased(gold, 0.0, y + s * 0.462, z + 0.018, 0.95, 0.026, 0.022, 0.005)
+        k.slat(cream, s * 0.427, y, z + 0.014, 0.008, 0.862, 0.008)
+        k.slat(cream, 0.0, y + s * 0.427, z + 0.014, 0.862, 0.008, 0.008)
+        for t in ARCH_SIDES {
+            k.slat(cream, s * 0.325, y + t * 0.385, z + 0.017, 0.13, 0.014, 0.012)
+            k.slat(cream, s * 0.385, y + t * 0.325, z + 0.017, 0.014, 0.13, 0.012)
+            k.slat(cream, s * 0.300, y + t * 0.350, z + 0.017, 0.08, 0.012, 0.012)
+            k.slat(cream, s * 0.266, y + t * 0.318, z + 0.017, 0.012, 0.064, 0.012)
+            k.stud(gold, s * 0.342, y + t * 0.342, z + 0.012, 0.016, 0.012)
+        }
+    }
+    k.medallion(ink, jade, 0.0, y, z + 0.012, 0.272)
+    for i in 0..8 {
+        let a = (i.to_f32() + 0.5) * raohe.core.PI * 0.25
+        k.stud(gold, 0.325 * a.cos(), y + 0.325 * a.sin(), z + 0.012, 0.017, 0.011)
+    }
+}
+
+/// The illuminated owl roundel over each pier: light box, enamel and relief.
+priv fn ArchKit.owl(mut k: ArchKit, z: f32) {
+    let glow: [u16; 7] = [
+        k.glow(0xfff4d0, 1.55, 5.0), k.glow(0x195880, 1.5, 4.0), k.glow(0xd03418, 1.5, 5.0), k.glow(0xffc675, 1.5, 5.0),
+        k.glow(0xffe79e, 1.35, 4.0), k.glow(0x54231a, 1.2, 1.0), k.glow(0xffffff, 1.6, 4.0)
+    ]
+    let ink = k.paint(0x3a0f14, 0.4, 0.0)
+    let wood = k.glow(0x682918, 1.0, 1.0)
+    k.panel(glow[0], 0.0, 0.0, z, 0.94, 1.25)
+    for s in ARCH_SIDES {
+        k.slat(wood, s * 0.452, 0.0, z + 0.006, 0.034, 1.24, 0.012)
+        k.slat(wood, 0.0, s * 0.607, z + 0.006, 0.93, 0.034, 0.012)
+    }
+    k.ring(glow[3], 0.0, 0.0, z + 0.006, 0.374, 0.392, 40)
+    k.ring(glow[1], 0.0, 0.0, z + 0.007, 0.300, 0.376, 40)
+    k.ring(glow[6], 0.0, 0.0, z + 0.008, 0.292, 0.304, 40)
+    k.ring(glow[2], 0.0, 0.0, z + 0.009, 0.0, 0.294, 36)
+    for i in 0..14 {
+        let a = i.to_f32() * raohe.core.TAU / 14.0
+        k.stud(glow[6], 0.338 * a.cos(), 0.338 * a.sin(), z + 0.009, 0.014, 0.006)
+    }
+    for s in ARCH_SIDES {
+        let tip = raohe.core.v3(s * 0.172, 0.252, z + 0.02)
+        let brow = raohe.core.v3(0.0, 0.115, z + 0.02)
+        let side = raohe.core.v3(s * 0.205, -0.115, z + 0.02)
+        let hip = raohe.core.v3(s * 0.09, -0.21, z + 0.02)
+        if s > 0.0 { k.quad(glow[5], brow, hip, side, tip, 0.2, 0.2, 0.8, 0.8) }
+        else { k.quad(glow[5], brow, tip, side, hip, 0.2, 0.2, 0.8, 0.8) }
+        k.rod(glow[3], brow.add(raohe.core.v3(0.0, 0.0, 0.008)), tip.add(raohe.core.v3(0.0, 0.0, 0.008)), 0.008)
+    }
+    k.orb(glow[4], 0.0, -0.062, z + 0.012, 0.142, 0.182, 0.036)
+    for j in 0..3 {
+        for i in 0..5 {
+            let x = (i.to_f32() - 2.0) * 0.041 * (1.0 - 0.13 * j.to_f32())
+            let y = -0.105 - 0.045 * j.to_f32()
+            for s in ARCH_SIDES {
+                k.beam(ink, raohe.core.v3(x + s * 0.015, y + 0.018, z + 0.049), raohe.core.v3(x, y, z + 0.052), 0.006)
+            }
+        }
+    }
+    for s in ARCH_SIDES {
+        k.orb(ink, s * 0.071, 0.045, z + 0.034, 0.090, 0.098, 0.020)
+        k.orb(glow[6], s * 0.071, 0.045, z + 0.042, 0.077, 0.085, 0.020)
+        k.orb(ink, s * 0.066, 0.043, z + 0.055, 0.042, 0.052, 0.014)
+        k.stud(glow[6], s * 0.066 - 0.013, 0.064, z + 0.069, 0.013, 0.004)
+    }
+    k.petal(glow[3], 0.0, 0.0, z + 0.056, -raohe.core.PI * 0.5, -0.012, 0.062, 0.026)
+}
+
+/// Clay barrels run up the slope in register with the glaze texture, which
+/// holds six barrels and five courses per repeat.
+priv fn arch_barrel(f: f32) -> f32 {
+    let r = (2.0 * f - 1.0).abs() / 0.74
+    if r >= 1.0 { 0.0 } else { 0.052 * (1.0 - r * r).sqrt() }
+}
+
+@derive(Copy)
+priv struct ArchEave {
+    width: f32
+    depth: f32
+    rise: f32
+    lift: f32
+}
+
+/// t spans the eave from -1 to 1, v falls from the ridge to the eave.
+priv fn ArchEave.at(e: ArchEave, t: f32, v: f32) -> raohe.core.Vec3 {
+    let sweep = t.abs().pow(5.0) * (0.65 + 0.35 * v)
+    raohe.core.v3(t * e.width * (0.5 - (1.0 - v) * 0.085),
+                  e.rise * (1.0 - v).max(0.0).pow(1.18) + e.lift * sweep, e.depth * v)
+}
+
+priv fn ArchEave.row(e: ArchEave, v: f32, dy: f32, dz: f32, n: u64) -> Vec<raohe.core.Vec3> {
+    [e.at(i.to_f32() / n.to_f32() * 2.0 - 1.0, v).add(raohe.core.v3(0.0, dy, dz)) for i in 0..=n]
+}
+
+/// Square timber following a polyline.
+priv fn ArchKit.timber(mut k: ArchKit, mat: u16, points: [raohe.core.Vec3], width: f32) {
+    for i in 1..points.len() { k.beam(mat, points[i - 1], points[i], width) }
+}
+
+/// One pitch of the illuminated pagoda roof, falling towards local +Z.
+priv fn ArchKit.pitch(mut k: ArchKit, e: ArchEave, glaze: u16) {
+    let bays = (e.width / 0.152).round().to_u64()
+    let m = k.m
+    let courses = (e.depth / 0.2).round() / 5.0
+    let half = e.width * 0.5
+    k.skin(glaze, bays * 6, 7, raohe.core.v2(bays.to_f32() / 6.0, courses)) { u, v =>
+        let p = e.at(u * 2.0 - 1.0, 1.0 - v)
+        raohe.core.v3(p.x, p.y + arch_barrel((u * bays.to_f32()).fract()), p.z)
+    }
+    // Boarded soffit: the first thing anyone passing under the gate sees.
+    k.skin(m.red, 20, 3, raohe.core.v2(8.0, 1.0)) { u, v =>
+        e.at(1.0 - u * 2.0, 1.0 - v).add(raohe.core.v3(0.0, -0.035, 0.0))
+    }
+    k.timber(m.black, e.row(1.0, -0.094, -0.085, 22), 0.16)
+    k.pipe(m.brass, e.row(1.0, -0.125, -0.006, 22), 0.035, 7, 1)
+    k.pipe(m.trim, e.row(1.0, -0.2, -0.11, 22), 0.022, 6, 1)
+    k.timber(m.red, e.row(0.78, -0.29, -0.085, 22), 0.18)
+    let hot = k.glow(0xff8923, 4.0, 1.4)
+    k.pipe(hot, e.row(1.0, -0.165, -0.051, 22), 0.014, 5, 1)
+    for i in 0..bays {
+        let t = (i.to_f32() + 0.5) / bays.to_f32() * 2.0 - 1.0
+        let p = e.at(t, 1.0)
+        k.stud(if i % 3 == 0 { m.gold } else { m.brass }, p.x, p.y + 0.004, p.z + 0.004, 0.072, 0.034)
+        k.bulb(m.led, p.x, p.y + 0.004, p.z + 0.052, 0.03)
+        if i % 2 != 0 { continue }
+        let mid = e.at(t, 0.58)
+        k.beam(m.brass, raohe.core.v3(p.x, p.y - 0.18, p.z - 0.14), raohe.core.v3(mid.x, mid.y - 0.32, mid.z), 0.095)
+        k.beam(m.gold, raohe.core.v3(p.x, p.y - 0.207, p.z - 0.16), raohe.core.v3(mid.x, mid.y - 0.357, mid.z), 0.04)
+        for j in 0..9 {
+            let q = e.at(t, (j.to_f32() + 0.84) / 9.0)
+            k.bulb(m.led, q.x, q.y + 0.112, q.z + 0.058, 0.039)
+        }
+    }
+    for s in ARCH_SIDES {
+        let tip = s * half
+        let eave = e.at(1.0, 1.0).y
+        let hip: Vec<raohe.core.Vec3> = [e.at(s, i.to_f32() / 11.0).add(raohe.core.v3(0.0, 0.054, 0.0)) for i in 0..12]
+        k.pipe(m.brass, hip, 0.095, 9, 1)
+        for i in 0..12 { k.bulb(m.led, hip[i].x + 0.026 * s, hip[i].y + 0.125, hip[i].z, 0.035) }
+        hip.push(raohe.core.v3(tip + 0.07 * s, eave + 0.22, e.depth + 0.04))
+        hip.push(raohe.core.v3(tip + 0.18 * s, eave + 0.36, e.depth + 0.125))
+        k.pipe(m.gold, hip, 0.06, 9, 2)
+        k.string(m.led, raohe.core.v3(tip, eave + 0.16, e.depth), raohe.core.v3(tip + 0.18 * s, eave + 0.49, e.depth + 0.125), 0.032, 0.092)
+        // Gilt beast on the hip with a curling, swept-up brow.
+        k.orb(m.gold, tip - 0.12 * s, eave + 0.24, e.depth - 0.21, 0.16, 0.21, 0.11)
+        k.orb(m.brass, tip - 0.04 * s, eave + 0.31, e.depth - 0.17, 0.115, 0.11, 0.115)
+        k.orb(m.cream, tip - 0.062 * s, eave + 0.35, e.depth - 0.067, 0.036, 0.036, 0.036)
+        k.pipe(m.gold, [
+            raohe.core.v3(tip - 0.36 * s, eave + 0.13, e.depth - 0.26), raohe.core.v3(tip - 0.27 * s, eave + 0.34, e.depth - 0.24),
+            raohe.core.v3(tip - 0.15 * s, eave + 0.47, e.depth - 0.2), raohe.core.v3(tip - 0.04 * s, eave + 0.41, e.depth - 0.2)
+        ], 0.047, 8, 4)
+    }
+}
+
+priv fn ArchKit.pagoda(mut k: ArchKit, x: f32, y: f32, e: ArchEave) {
+    let glaze = k.mat(raohe.MaterialDef {
+        emissive: raohe.core.v3(0.16, 0.055, 0.008), uv_scale: raohe.core.v2(1.0, 1.0),
+        ..arch_layer(10, 0xfff0dc, 1.0, 0.2, 0.0, 0.05, 0.9)
+    })
+    let m = k.m
+    k.push(x, y, 0.0, 0.0)
+    k.pitch(e, glaze)
+    k.push(0.0, 0.0, 0.0, raohe.core.PI)
+    k.pitch(e, glaze)
+    k.pop()
+    let ridge: Vec<raohe.core.Vec3> = [e.at(i.to_f32() / 12.0 - 1.0, 0.0).add(raohe.core.v3(0.0, 0.08, 0.0)) for i in 0..=24]
+    k.timber(m.brass, ridge, 0.21)
+    let crest: Vec<raohe.core.Vec3> = [p.add(raohe.core.v3(0.0, 0.112, 0.0)) for p in ridge]
+    k.pipe(m.gold, crest, 0.045, 8, 1)
+    for i in 1..ridge.len() {
+        let lift = raohe.core.v3(0.0, 0.18, 0.0)
+        k.string(m.led, ridge[i - 1].add(lift), ridge[i].add(lift), 0.035, 0.107)
+    }
+    let top = e.at(1.0, 0.0)
+    for s in ARCH_SIDES {
+        for i in 0..3 {
+            let swell: f32 = if i == 1 { 0.13 } else { 0.0 }
+            k.orb(m.gold, top.x * s + (i.to_f32() - 1.0) * 0.113, top.y + 0.22, 0.0, 0.135, 0.19 + swell, 0.125)
+        }
+        k.orb(m.brass, top.x * s, top.y + 0.44, 0.0, 0.102, 0.118, 0.115)
+        for i in 0..9 {
+            let (sn, cs) = (i.to_f32() * 0.39).sin_cos()
+            k.bulb(m.led, top.x * s + 0.24 * cs, top.y + 0.19 + 0.39 * sn, 0.064, 0.033)
+        }
+    }
+    k.pop()
+}
+
+/// Rows evenly spaced in height, as the filament shader expects of v.
+pub fn ArchKit.lantern(mut k: ArchKit, x: f32, y: f32, z: f32, size: f32, fine: bool) {
+    let rows: u64 = if fine { 22 } else { 12 }
+    let profile: Vec<raohe.core.Vec2> = []
+    for i in 0..=rows {
+        let v = 0.97 * (i.to_f32() / rows.to_f32() * 2.0 - 1.0)
+        profile.push(raohe.core.v2(0.49 * size * (1.0 - v * v).sqrt(), 0.5 * size * v))
+    }
+    let m = k.m
+    k.grade(m.silk, 0.6, y)
+    k.s.key.lod_tier = 0
+    raohe.geometry.add_lathe(mut k.s, raohe.core.v3(x, y, z), profile, if fine { 32 } else { 16 }, m.silk)
+    for s in ARCH_SIDES {
+        k.post(m.black, x, y + s * 0.473 * size, z, 0.145 * size, 0.1 * size)
+        k.post(m.gold, x, y + s * 0.436 * size, z, 0.19 * size, 0.032 * size)
+    }
+    k.orb(m.gold, x, y - 0.59 * size, z, 0.055 * size, 0.06 * size, 0.055 * size)
+    k.rod(m.lacquer, raohe.core.v3(x, y - 0.5 * size, z), raohe.core.v3(x, y - 0.79 * size, z), 0.018 * size)
+}
+
+/// Brushed character on a round of paper that follows the silk's curve.
+priv fn ArchKit.roundel(mut k: ArchKit, mat: u16, x: f32, y: f32, z: f32, size: f32, side: f32) {
+    k.grade(mat, 0.6, y)
+    let (i, surface) = k.s.chunk_for(raohe.core.v3(x, y, z), mat)
+    let first = k.s.chunks[i].vertex_count()
+    let segments: u32 = 24
+    for ring in 0..5 {
+        let r = ring.to_f32() * 0.25
+        for j in 0..=segments {
+            let (sn, cs) = (raohe.core.TAU * (j % segments).to_f32() / segments.to_f32()).sin_cos()
+            let (across, facing) = (r * cs * 0.62).sin_cos()
+            let v = r * sn * 0.56
+            let waist = (1.0 - v * v).sqrt()
+            let normal = raohe.core.v3(across * waist * side, v, facing * waist * side)
+            let point = raohe.core.v3(x + 0.496 * size * normal.x, y + 0.506 * size * v, z + 0.496 * size * normal.z)
+            let id = k.s.chunks[i].vertex(surface, point, normal, raohe.core.v2(0.5 + 0.5 * r * cs, 0.5 + 0.5 * r * sn))
+            if ring > 0 && j > 0 {
+                let below = id - segments - 1
+                k.s.chunks[i].triangle(surface, below - 1, id - 1, id)
+                if ring > 1 { k.s.chunks[i].triangle(surface, below - 1, id, below) }
+            }
+        }
+    }
+    assert k.s.chunks[i].vertex_count() == first + 5 * (segments + 1)
+}
+
+priv const ARCH_GREETING: [str; 4] = ["歡", "迎", "光", "臨"]
+priv const ARCH_RAINBOW: [u32; 7] = [0xec5369, 0x7969e1, 0x55b4f9, 0x6689ff, 0xb084c8, 0xef5780, 0xee7352]
+
+priv fn arch_mix_hex(a: u32, b: u32, t: f32) -> raohe.core.Vec3 {
+    raohe.core.hex_to_linear_rgb(a).scaled(1.0 - t).add(raohe.core.hex_to_linear_rgb(b).scaled(t))
+}
+
+/// Pier with pedestal reliefs and rainbow light panels behind a lattice.
+priv fn ArchKit.pier(mut k: ArchKit, s: f32) {
+    let m = k.m
+    let x = s * 4.57
+    k.block(x, 0.0, 1.18, 1.16)
+    k.contact(x, 0.0, 2.05, 1.96, 0.94)
+    k.occlude(x, 3.6, 0.0, 0.54, 7.2, 0.76)
+    let foot = k.mat(arch_layer(2, 0xd9cdbb, 1.25, 0.74, 0.0, 0.7, 0.85))
+    k.eased(foot, x, 0.3, 0.0, 1.23, 0.6, 1.13, 0.018)
+    k.eased(m.red, x, 2.87, 0.0, 1.1, 4.98, 1.0, 0.014)
+    k.eased(m.red, x, 6.1, 0.0, 1.19, 2.23, 1.11, 0.014)
+    let trims: [(u16, f32, f32, f32); 6] = [(m.black, 0.11, 1.29, 0.2), (m.brass, 0.38, 1.25, 0.045), (m.stainless, 1.42, 1.145, 0.08),
+                 (m.stainless, 4.91, 1.14, 0.09), (m.black, 5.08, 1.29, 0.17), (m.gold, 5.24, 1.25, 0.068)]
+    for t in trims { k.eased(t.0, x, t.1, 0.0, t.2, t.3, t.2 * 0.91, 0.01) }
+    let grid = k.paint(0x5a1812, 0.4, 0.2)
+    for i in 0..4 {
+        k.push(x, 0.0, 0.0, i.to_f32() * raohe.core.PI * 0.5)
+        let z: f32 = if i % 2 == 0 { 0.5 } else { 0.55 }
+        k.skirt(0.907, z + 0.008)
+        k.eased(m.black, 0.0, 3.18, z, 0.957, 3.43, 0.082, 0.008)
+        let bands: u64 = 18
+        for j in 0..bands {
+            let at = (j.to_f32() + 0.5) / bands.to_f32() * 6.0
+            let n = std.num.min(at.to_u64(), 5)
+            let c = arch_mix_hex(ARCH_RAINBOW[n], ARCH_RAINBOW[n + 1], at - n.to_f32())
+            let glow = k.mat(raohe.MaterialDef { base_color: c.scaled(0.4), emissive: c.scaled(1.35), ..arch_glow(0xffffff, 1.0, 5.0) })
+            let h = 3.25 / bands.to_f32()
+            // Keep v off the ends so the light box shading spans the stack.
+            k.panel_uv(glow, 0.0, 1.555 + h * (j.to_f32() + 0.5), z + 0.045, 0.827, h, 0.0, 0.3, 1.0, 0.7)
+        }
+        k.lattice(grid, 0.0, 3.18, z + 0.051, 0.827, 3.25, 0.2067, 0.015, 0.0)
+        for u in ARCH_SIDES {
+            k.eased(m.stainless, u * 0.444, 3.18, z + 0.046, 0.049, 3.31, 0.038, 0.006)
+            k.eased(m.stainless, 0.0, 3.18 + u * 1.65, z + 0.046, 0.919, 0.05, 0.038, 0.006)
+            for j in 0..10 { k.stud(m.gold, u * 0.44, 1.63 + j.to_f32() * 0.34, z + 0.065, 0.015, 0.009) }
+        }
+        k.pop()
+    }
+    k.light(x, 2.72, 0.88, 0x797eff, 1.83, 5.0)
+    k.light(x - s * 0.58, 2.5, -0.25, 0x7398ff, 1.18, 4.6)
+    k.light(x, 5.93, 0.9, 0xff9d43, 3.6, 5.5)
+    for i in 0..5 {
+        let f = i.to_f32()
+        k.eased(if i % 2 == 0 { m.brass } else { m.jade }, s * (3.93 - f * 0.079), 4.71 + f * 0.079, 0.0, 0.28 + f * 0.171, 0.128, 0.79, 0.012)
+    }
+    k.beam(m.black, raohe.core.v3(x - 0.2 * s, 4.53, 0.0), raohe.core.v3(x - 1.48 * s, 5.1, 0.0), 0.16)
+}
+
+/// One face of the lintel: marquee, ticker, owls and mosaics.
+priv fn ArchKit.gate_face(mut k: ArchKit, yaw: f32, plaque: u16, ticker: u16, ribbon: u16) {
+    let m = k.m
+    let ink = k.paint(0x491820, 0.4, 0.1)
+    let night = k.paint(0x16414f, 0.35, 0.1)
+    let field = k.mat(raohe.MaterialDef { emissive: raohe.core.v3(0.16, 0.012, 0.004), ..arch_layer(4, 0xffffff, 1.0, 0.24, 0.0, 0.1, 0.9) })
+    k.push(0.0, 0.0, 0.0, yaw)
+    k.box(field, 0.0, 7.513, 0.459, 5.75, 0.61, 0.012)
+    for i in 0..15 {
+        let x = (i.to_f32() - 7.0) * 0.383
+        k.medallion(if i % 2 == 0 { night } else { ink }, if i % 2 == 0 { m.jade } else { m.lacquer }, x, 7.512, 0.466, 0.125)
+        if i == 14 { continue }
+        let wave: f32 = if i % 2 == 0 { 1.0 } else { -1.0 }
+        k.pipe(m.gold, [
+            raohe.core.v3(x + 0.13, 7.512 - 0.1 * wave, 0.472), raohe.core.v3(x + 0.165, 7.512 + 0.1 * wave, 0.48),
+            raohe.core.v3(x + 0.218, 7.512 - 0.1 * wave, 0.48), raohe.core.v3(x + 0.253, 7.512 + 0.1 * wave, 0.472)
+        ], 0.012, 6, 4)
+    }
+    let bands: [(f32, f32); 3] = [(7.821, 5.94), (7.203, 10.18), (5.256, 10.18)]
+    for band in bands {
+        let (h, w) = band
+        k.eased(m.lacquer, 0.0, h, 0.56, w, 0.148, 0.145, 0.012)
+        k.fret(m.gold, 0.0, h, 0.6345, w - 0.03, 0.128)
+        k.string(m.led, raohe.core.v3(-w * 0.5, h + 0.037, 0.68), raohe.core.v3(w * 0.5, h + 0.037, 0.68), 0.036, 0.105)
+    }
+    for s in ARCH_SIDES {
+        k.push(4.57 * s, 6.212, 0.57, 0.0)
+        k.eased(m.black, 0.0, 0.0, 0.0, 1.196, 1.606, 0.176, 0.012)
+        k.owl(0.092)
+        k.panel(ribbon, 0.0, -0.505, 0.099, 0.5, 0.115)
+        for t in ARCH_SIDES {
+            k.eased(m.gold, t * 0.544, 0.0, 0.105, 0.078, 1.5, 0.052, 0.01)
+            k.eased(m.gold, 0.0, t * 0.719, 0.105, 1.09, 0.079, 0.053, 0.01)
+            k.string(m.led, raohe.core.v3(t * 0.545, -0.72, 0.17), raohe.core.v3(t * 0.545, 0.72, 0.17), 0.032, 0.092)
+            k.string(m.led, raohe.core.v3(-0.55, 0.72 * t, 0.17), raohe.core.v3(0.55, 0.72 * t, 0.17), 0.032, 0.092)
+        }
+        k.pop()
+        // Lacquer, a lit diamond lattice, then three chevrons pointing out.
+        k.box(field, 2.96 * s, 6.23, 0.441, 2.004, 1.847, 0.012)
+        k.lattice(m.brass, 2.96 * s, 6.23, 0.456, 2.0, 1.84, 0.334, 0.02, 0.02)
+        for t in ARCH_SIDES {
+            k.medallion(ink, m.jade, 3.62 * s, 6.23 + t * 0.56, 0.478, 0.18)
+            k.medallion(night, m.lacquer, 3.62 * s, 6.23 + t * 0.19, 0.478, 0.12)
+        }
+        for j in 0..3 {
+            let near = s * (2.51 + j.to_f32() * 0.246)
+            let far = near + 0.61 * s
+            for t in ARCH_SIDES {
+                let a = raohe.core.v3(near, 6.23 + t * 0.865, 0.505)
+                let b = raohe.core.v3(far, 6.23, 0.505)
+                let out = raohe.core.v3(0.0, 0.0, 0.073)
+                k.rod(m.brass, a, b, 0.052)
+                k.string(m.led, a.add(out), b.add(out), 0.036, 0.122)
+            }
+            k.bulb(m.led, far, 6.23, 0.578, 0.036)
+        }
+    }
+    k.eased(m.black, 0.0, 6.446, 0.64, 3.897, 1.574, 0.401, 0.014)
+    k.panel(plaque, 0.0, 6.446, 0.845, 3.674, 1.332)
+    let carmine = k.glow(0xb21319, 1.3, 3.0)
+    for s in ARCH_SIDES {
+        k.slat(carmine, 0.0, 6.446 + s * 0.578, 0.849, 3.18, 0.017, 0.008)
+        k.slat(carmine, s * 1.745, 6.446, 0.849, 0.017, 0.86, 0.008)
+        for t in ARCH_SIDES {
+            k.slat(carmine, s * 1.65, 6.446 + t * 0.505, 0.849, 0.19, 0.014, 0.008)
+            k.slat(carmine, s * 1.672, 6.446 + t * 0.488, 0.849, 0.014, 0.18, 0.008)
+        }
+        k.eased(m.gold, s * 1.88, 6.446, 0.84, 0.078, 1.517, 0.131, 0.012)
+        k.eased(m.gold, 0.0, 6.446 + s * 0.712, 0.84, 3.824, 0.085, 0.131, 0.012)
+        k.string(m.led, raohe.core.v3(s * 1.88, 5.735, 0.929), raohe.core.v3(s * 1.88, 7.158, 0.929), 0.038, 0.103)
+        k.string(m.led, raohe.core.v3(-1.88, 6.446 + s * 0.712, 0.929), raohe.core.v3(1.88, 6.446 + s * 0.712, 0.929), 0.038, 0.103)
+    }
+    k.eased(m.black, 0.0, 5.437, 0.66, 4.21, 0.464, 0.339, 0.012)
+    k.panel(ticker, 0.0, 5.437, 0.835, 4.108, 0.389)
+    k.light(0.0, 6.36, if yaw == 0.0 { 1.23 } else { -1.23 }, 0xffa962, 4.0, 7.0)
+    k.pop()
+}
+
+priv fn ArchKit.gate(mut k: ArchKit) {
+    let m = k.m
+    for s in ARCH_SIDES { k.pier(s) }
+    k.eased(m.red, 0.0, 6.18, 0.0, 8.14, 2.11, 0.86, 0.014)
+    k.eased(m.red, 0.0, 7.53, 0.0, 5.82, 0.9, 0.91, 0.014)
+    k.eased(m.black, 0.0, 5.101, 0.0, 8.55, 0.17, 1.018, 0.012)
+    k.eased(m.brass, 0.0, 5.035, 0.0, 8.12, 0.053, 1.05, 0.008)
+    // Slimmer than the timber: the eave lamps must stay out of its voxels.
+    k.occlude(0.0, 6.5, 0.0, 8.14, 2.9, 0.76)
+
+    let title: Vec<raohe.geometry.GlyphRun> = []
+    let name = "饒河街觀光夜市"
+    for i in 0..7 {
+        title.push(arch_glyph(name[i * 3..i * 3 + 3].clone(), 768.0 + (i.to_f32() - 3.0) * 190.0, 188.0, 178.0, 0x9c0406))
+    }
+    title.push(arch_glyph("Raohe St. Night Market", 768.0, 372.0, 112.0, 0x071639))
+    let marquee = k.sign_job(1536, 512, 0xfff8e2, 0xb21319, move title)
+    let welcome = k.sign_job(1024, 100, 0x0a0806, 0xffb330, [
+        arch_glyph("饒河街", 147.0, 51.0, 78.0, 0x2beba8), arch_glyph("歡迎光臨", 471.0, 51.0, 78.0, 0xffd21d),
+        arch_glyph("觀光夜市", 830.0, 51.0, 78.0, 0x5be84a)
+    ])
+    let owl = k.sign_job(256, 60, 0x7c1a10, 0xffc675, [arch_glyph("RAOHE", 128.0, 31.0, 44.0, 0xfff3d2)])
+    let plaque = k.lightbox(marquee, 1.6, 3.0)
+    let ticker = k.lightbox(welcome, 3.4, 0.0)
+    let ribbon = k.lightbox(owl, 1.5, 0.0)
+    k.gate_face(0.0, plaque, ticker, ribbon)
+    k.gate_face(raohe.core.PI, plaque, ticker, ribbon)
+
+    for s in ARCH_SIDES {
+        k.pagoda(3.786 * s, 7.564, ArchEave { width: 3.44, depth: 0.885, rise: 0.68, lift: 0.152 })
+        k.light(s * 3.57, 7.7, 0.75, 0xff9a34, 3.1, 5.3)
+    }
+    k.pagoda(0.0, 8.19, ArchEave { width: 6.74, depth: 0.978, rise: 0.855, lift: 0.164 })
+    k.light(0.0, 8.3, 1.03, 0xff9340, 3.0, 5.1)
+
+    for i in 0..4 {
+        let x = 1.26 * (i.to_f32() - 1.5)
+        let y = 4.366 + x.abs() * 0.024
+        let size: f32 = 0.882
+        k.rod(m.black, raohe.core.v3(x, 5.05, 0.0), raohe.core.v3(x, y + 0.34, 0.0), 0.017)
+        k.lantern(x, y, 0.0, size, true)
+        let glyph = k.sign_job(160, 160, 0xe6390f, 0xffb14c, [arch_glyph(ARCH_GREETING[i].clone(), 80.0, 82.0, 128.0, 0x160300)])
+        let face = k.mat(raohe.MaterialDef { roughness: 0.55, ..k.s.materials.rows[k.lightbox(glyph, 0.85, 0.0).to_u64()] })
+        for side in ARCH_SIDES { k.roundel(face, x, y, 0.0, size, side) }
+        for j in 0..9 {
+            let u = (j.to_f32() - 4.0) * 0.014
+            k.rod(if j % 2 == 0 { m.brass } else { m.lacquer }, raohe.core.v3(x, y - 0.62 * size, 0.0),
+                  raohe.core.v3(x + u, y - 0.91 * size, 0.012 * (j % 3).to_f32()), 0.006)
+        }
+        k.light(x, y - 0.34, 0.0, 0xff3d09, 1.75, 5.5)
+    }
+    k.shelter(0.0, 0.0, 10.52, 1.7, 7.68)
+}
+
+// ---- Entry points ----------------------------------------------------------
+
+/// The gate at Z = 0, both rows of apartment houses down to Z = -68, the two
+/// cross alleys, Bade Road behind the visitor and everything strung overhead.
+pub fn build_architecture(mut scene: raohe.geometry.SceneBuilder, protos: raohe.geometry.PrototypeIds, seed: u32) {
+    let k = ArchKit.open(mut scene, protos, arch_skip(seed, ARCH_PAINT_DRAWS))
+    // The piers, silk tassels and lit fretwork read across the plaza.
+    k.gate_trim = true
+    k.gate()
+    k.gate_trim = false
+    k.market()
+    k.overhead()
+    k.towers()
+    k.horizon()
+    k.close(mut scene)
+}
+
+/// Everything standing on the ground between the stalls: 27 scooters, stock,
+/// meters, plants, barricades, gas, bins, and the ironwork in the paving.
+/// Shares prototypes and materials with build_architecture in either order.
+pub fn build_street_furniture(mut scene: raohe.geometry.SceneBuilder, protos: raohe.geometry.PrototypeIds, seed: u32) {
+    let k = ArchKit.open(mut scene, protos, seed)
+    k.alley_parking()
+    k.crossing_parking()
+    k.paving()
+    k.street_details()
+    k.alley_refuse()
+    k.close(mut scene)
+}

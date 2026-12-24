@@ -1,0 +1,238 @@
+namespace raohe.stalls
+
+priv fn finite_bounds(b: raohe.core.Aabb) {
+    assert b.min.x.is_finite() && b.min.y.is_finite() && b.min.z.is_finite()
+    assert b.max.x.is_finite() && b.max.y.is_finite() && b.max.z.is_finite()
+    assert b.min.x <= b.max.x && b.min.y <= b.max.y && b.min.z <= b.max.z
+}
+
+priv fn validate_mesh(chunk: raohe.geometry.MeshChunk, materials: [raohe.MaterialDef]) {
+    finite_bounds(chunk.bounds)
+    let count = chunk.vertex_count()
+    assert count > 0 && chunk.indices.len() > 0 && chunk.indices.len() % 3 == 0
+    for index in chunk.indices { assert index < count }
+    for i in 0..count.to_u64() {
+        let at = i * raohe.core.VERTEX_BYTES
+        for axis in 0..3 {
+            let value = std.f32.from_bits(std.bytes.load_u32_le(chunk.vertices, at + axis * 4))
+            assert value.is_finite()
+        }
+        let id = std.bytes.load_u16_le(chunk.vertices, at + 20).to_u64()
+        assert id < materials.len()
+        if chunk.key.render_bucket == raohe.geometry.BUCKET_REFRACT {
+            assert materials[id].shader_mode == 7 && materials[id].flags == 13
+            assert chunk.key.pass_mask & raohe.geometry.PASS_SHADOW == 0
+        }
+    }
+}
+
+priv fn validate_signs(s: raohe.geometry.SceneBuilder) {
+    let signs: Set<u32> = []
+    let pages: Set<u32> = []
+    let menus: Set<u32> = []
+    let prices: Set<u32> = []
+    let table_six = false
+    let white_card = false
+    let tofu_board = false
+    for m in s.materials.rows {
+        if m.tex_source == 1 {
+            assert m.tex_layer.to_u64() < s.sign_jobs.len()
+            let _ = signs.insert(m.tex_layer)
+        } else if m.tex_source == 2 {
+            assert m.tex_layer < 4
+            let _ = pages.insert(m.tex_layer)
+            let size: f32 = if m.tex_layer == 0 { 0.25 } else { 1.0 / 3.0 }
+            assert m.uv_scale.x < size && m.uv_scale.x > size * 0.95 && m.uv_scale.y == m.uv_scale.x
+            assert m.uv_bias.x > 0.0 && m.uv_bias.y > 0.0
+            assert m.uv_bias.x + m.uv_scale.x < 1.0 && m.uv_bias.y + m.uv_scale.y < 1.0
+        }
+    }
+    assert signs.len() == s.sign_jobs.len() && signs.len() >= 40 && pages.len() == 4
+    for i in 0..s.sign_jobs.len() {
+        let job = s.sign_jobs[i]
+        assert job.id == i.to_u32() && !job.glyphs.is_empty()
+        for g in job.glyphs {
+            assert g.x >= 0.0 && g.x < job.width.to_f32() && g.y >= 0.0 && g.y < job.height.to_f32()
+            assert g.size > 0.0 && !g.text.is_empty()
+            if g.text == "06" { table_six = true }
+            if g.text == "$$ 65" && job.background == 0xfffffb { white_card = true }
+            if g.text == "內用請入座" && job.rows.len() == 3 && job.rows[0].label == "酥炸臭豆腐" {
+                assert job.rows[0].price == "65元" && job.rows[1].price == "90元" && job.rows[2].price == "45元"
+                tofu_board = true
+            }
+        }
+        if job.menu is .Some(id) {
+            if job.width == 1152 { let _ = menus.insert(id) }
+            if job.width == 640 { let _ = prices.insert(id) }
+        }
+    }
+    assert table_six && white_card && tofu_board
+    assert menus.len() == 13 && prices.len() == 13
+}
+
+priv fn validate_lights(s: raohe.geometry.SceneBuilder) {
+    assert s.lamps.len() >= 300 && s.fixtures.len() >= 60 && s.heat_sources.len() >= 50
+    let fixtures: Set<u32> = []
+    for f in s.fixtures {
+        assert f.lamp_index.to_u64() < s.lamps.len() && s.lamps[f.lamp_index.to_u64()].fixture
+        assert f.slot == -1 && f.age == 0
+        let _ = fixtures.insert(f.lamp_index)
+    }
+    assert fixtures.len() == s.fixtures.len()
+    for l in s.lamps {
+        assert l.x.is_finite() && l.y.is_finite() && l.z.is_finite() && l.power > 0.0 && l.radius > 0.0
+    }
+    let steam = false
+    let oil = false
+    let smoke = false
+    for h in s.heat_sources {
+        assert h.x.is_finite() && h.y.is_finite() && h.z.is_finite() && h.radius > 0.0 && h.strength > 0.0
+        if h.kind == .Steam { steam = true }
+        if h.kind == .Oil { oil = true }
+        if h.kind == .Smoke { smoke = true }
+    }
+    assert steam && oil && smoke
+}
+
+test "night market layout, shelter, lamps, food and finite draw bounds" {
+    let s = raohe.geometry.SceneBuilder.new()
+    let ids = raohe.geometry.register_prototypes(mut s)
+    let stalls = raohe.world.layout()
+    let saved = raohe.geometry.BucketKey { pass_mask: raohe.geometry.PASS_MAIN, lod_tier: 3 }
+    s.key = saved
+    build_stalls(mut s, ids, stalls, 0xbef18)
+    assert s.key == saved
+    assert stalls.len() == 46 && s.blocks.len() == 46 && s.roofs.len() == 46
+    let menus: Set<u32> = []
+    for i in 0..stalls.len() {
+        let st = stalls[i]
+        let _ = menus.insert(st.menu)
+        assert (s.blocks[i].x - st.x).abs() < 0.0001 && (s.blocks[i].z - st.z).abs() < 0.0001
+        assert (s.blocks[i].w - st.d).abs() < 0.0001 && (s.blocks[i].d - st.w + 0.09).abs() < 0.0001
+        assert s.roofs[i].d > st.w && s.roofs[i].w > st.d
+    }
+    assert menus.len() == 13 && fan_parts(s).len() == 30
+    build_rain_sheets(mut s, ids, stalls)
+    assert s.key == saved && s.roofs.len() == 58
+    let spots = raohe.world.dining()
+    build_dining(mut s, ids, spots)
+    assert s.key == saved && s.blocks.len() == 60 && s.roofs.len() == 60
+    let parasols: u64 = 0
+    for roof in s.roofs {
+        if roof.parasol {
+            let spot = spots[parasols]
+            assert (roof.x - spot.x).abs() < 0.001 && (roof.z - spot.z).abs() < 0.026
+            assert (roof.w - 2.55).abs() < 0.001 && (roof.d - 2.55).abs() < 0.001
+            parasols += 1
+        }
+    }
+    assert parasols == 2
+    assert s.current_mat().m[12] == 0.0 && s.current_mat().m[14] == 0.0
+    validate_signs(s)
+    validate_lights(s)
+    let refracting = false
+    for chunk in s.chunks {
+        validate_mesh(chunk, s.materials.rows)
+        if chunk.key.render_bucket == raohe.geometry.BUCKET_REFRACT { refracting = true }
+    }
+    assert refracting && s.occluders.len() >= 46 && s.contacts.len() > 100
+    for b in s.occluders { finite_bounds(b) }
+    for proto in s.prototypes {
+        finite_bounds(proto.mesh.bounds)
+        for b in proto.instance_bounds { finite_bounds(b) }
+        for b in proto.mirrored_bounds { finite_bounds(b) }
+    }
+}
+
+test "materials use the frozen wet PBR, lamp and kitchen layers" {
+    let s = raohe.geometry.SceneBuilder.new()
+    let ids = raohe.geometry.register_prototypes(mut s)
+    let k = kit(mut s, ids)
+    let steel = s.materials.rows[k.steel.to_u64()]
+    let lamp = s.materials.rows[k.silk.to_u64()]
+    let stool = s.materials.rows[k.red.to_u64()]
+    let bun = s.materials.rows[k.crust.to_u64()]
+    assert steel.tex_layer == 7 && steel.metallic == 0.95 && steel.shader_mode == 4
+    assert lamp.tex_layer == 13 && lamp.shader_mode == 1 && lamp.emissive.x == 0.5 && lamp.emissive_mirror_scale == 5.0
+    assert stool.tex_layer == 14 && stool.roughness == 0.35 && stool.wet_coat_strength == 0.85
+    assert bun.tex_layer == 22 && bun.shader_mode == 3 && bun.sss_tint.x > bun.sss_tint.z
+    assert s.materials.rows[k.broth.to_u64()].extra_param > 0.0
+    assert s.materials.rows[k.clay.to_u64()].tex_layer == 16
+    assert s.materials.rows[k.bulb.to_u64()].emissive.x == 16.0 && s.materials.rows[k.bulb.to_u64()].shader_mode == 6
+    assert s.materials.rows[k.tube.to_u64()].emissive.z == 15.0
+    for layer in [11u32, 12u32] {
+        let cloth = fabric(mut s, 0xad2822, layer)
+        let m = s.materials.rows[cloth.to_u64()]
+        assert m.tex_layer == layer && m.shader_mode == 2 && m.flags == 1 && m.extra_param > 0.0
+    }
+}
+
+test "fan animation is absolute, rotates the blades and preserves pivot, bounds and material" {
+    let s = raohe.geometry.SceneBuilder.new()
+    let ids = raohe.geometry.register_prototypes(mut s)
+    let stalls = raohe.world.layout()
+    build_stalls(mut s, ids, [stalls[1]])
+    let parts = fan_parts(s)
+    assert parts.len() == 1
+    let id = parts[0].prototype.to_u64()
+    let before = s.prototypes[id].instances.clone()
+    let center = s.prototypes[id].instance_bounds[0]
+    animate_fans(mut s, parts, 0.3)
+    let turned = s.prototypes[id].instances.clone()
+    assert std.bytes.load_u32_le(turned, 16) != std.bytes.load_u32_le(before, 16)
+    for i in [12u64, 28u64, 44u64, 48u64, 52u64, 56u64, 60u64] {
+        assert std.bytes.load_u32_le(turned, i) == std.bytes.load_u32_le(before, i)
+    }
+    animate_fans(mut s, parts, 0.0)
+    for i in 0..64 { assert before.byte(i) == s.prototypes[id].instances.byte(i) }
+    assert center.min.x == s.prototypes[id].instance_bounds[0].min.x
+}
+
+test "rain layer has twelve pools and four refractive PVC canopies with clipped curtains" {
+    let s = raohe.geometry.SceneBuilder.new()
+    let ids = raohe.geometry.register_prototypes(mut s)
+    let stalls = raohe.world.layout()
+    build_rain_sheets(mut s, ids, stalls)
+    assert s.roofs.len() == 12
+    assert (s.roofs[0].x + 3.06).abs() < 0.001 && (s.roofs[0].z + 6.56).abs() < 0.001
+    let clear: u64 = 0
+    let canvas: u64 = 0
+    for m in s.materials.rows {
+        if m.shader_mode == 7 && m.flags == 13 { clear += 1 }
+        if m.tex_layer == 11 && m.shader_mode == 2 { canvas += 1 }
+    }
+    assert clear == 4 && canvas == 8
+    let pools: u64 = 0
+    let canopies: u64 = 0
+    let curtains: u64 = 0
+    for chunk in s.chunks {
+        if chunk.key.render_bucket == raohe.geometry.BUCKET_BLEND { pools += chunk.indices.len() }
+        if chunk.key.render_bucket == raohe.geometry.BUCKET_REFRACT {
+            if chunk.key.lod_tier == 0 { canopies += chunk.indices.len() }
+            else { curtains += chunk.indices.len() }
+        }
+    }
+    assert pools == 12 * 24 * 11 * 6
+    assert canopies == 4 * 32 * 28 * 6 && curtains == 4 * 18 * 8 * 6
+}
+
+test "default seed repeats the same shelter while alternate seeds vary only the dressing" {
+    let stalls = raohe.world.layout()
+    let a = raohe.geometry.SceneBuilder.new()
+    let b = raohe.geometry.SceneBuilder.new()
+    let ids_a = raohe.geometry.register_prototypes(mut a)
+    let ids_b = raohe.geometry.register_prototypes(mut b)
+    build_stalls(mut a, ids_a, [stalls[30]])
+    build_stalls(mut b, ids_b, [stalls[30]], STALL_SEED)
+    assert a.roofs[0].x == b.roofs[0].x && a.roofs[0].w == b.roofs[0].w
+    assert a.chunks.len() == b.chunks.len() && a.lamps.len() == b.lamps.len()
+    for i in 0..a.chunks.len() {
+        assert a.chunks[i].vertices.len() == b.chunks[i].vertices.len()
+        assert a.chunks[i].indices.len() == b.chunks[i].indices.len()
+    }
+    let prior = b.sign_jobs.len()
+    build_stalls(mut b, ids_b, [stalls[30]], 233)
+    assert b.sign_jobs[prior].id.to_u64() == prior
+    assert a.blocks[0].x == b.blocks[1].x && a.blocks[0].z == b.blocks[1].z
+    assert a.roofs[0].w != b.roofs[1].w
+}

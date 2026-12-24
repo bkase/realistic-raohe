@@ -1,0 +1,433 @@
+// Structural checks on the generated GLSL. A small scanner lists what each
+// stage declares at global scope, so a clash, a missing sampler or a broken
+// interface fails here instead of in a driver log on somebody's phone.
+namespace raohe.shaders
+
+/// What one stage declares at global scope.
+priv struct Outline {
+    /// Functions, structs, macros, globals and uniform block members.
+    symbols: Vec<str>
+    /// Sampler uniforms.
+    samplers: Vec<str>
+    /// Uniforms that are neither samplers nor in a block.
+    loose: Vec<str>
+    /// `type name` of varyings.
+    inputs: Vec<str>
+    outputs: Vec<str>
+    /// Worst imbalance seen in (), [] and {}. Zero means balanced.
+    imbalance: i64
+}
+
+priv fn is_word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// Splits into identifiers and numbers, dropping everything else.
+priv fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..=s.len() {
+        if i < s.len() && is_word(s.byte(i)) {
+            continue
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+        start = i + 1
+    }
+    out
+}
+
+/// The last identifier, or nothing.
+priv fn last_word(s: str) -> str {
+    let w = words(s)
+    if w.is_empty() { "" } else { w[w.len() - 1].clone() }
+}
+
+/// Non-overlapping occurrences of `needle`.
+priv fn count_of(s: str, needle: str) -> u64 { s.split(needle).len() - 1 }
+
+/// Names a declaration introduces: `float a=f(1.,2.),b[3]` gives a and b.
+priv fn declared(text: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let depth: i64 = 0
+    let piece: str = ""
+    let taking = true
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '(' || b == '[' || b == '{' {
+            depth += 1
+            taking = false
+        }
+        if b == ')' || b == ']' || b == '}' {
+            depth -= 1
+        }
+        if b == '=' {
+            taking = false
+        }
+        if depth == 0 && b == ',' {
+            names.push(last_word(piece))
+            piece = ""
+            taking = true
+            continue
+        }
+        if taking {
+            piece.push(text[i..i + 1])
+        }
+    }
+    names.push(last_word(piece))
+    names
+}
+
+priv fn note_statement(mut o: Outline, statement: str) {
+    // `layout(..)` and interpolation qualifiers do not change a declaration.
+    let text = statement.trim()
+    if text.starts_with("layout") {
+        text = text.split(")")[1].clone()
+    }
+    let all = words(text)
+    let i: u64 = 0
+    while i < all.len() && (all[i] == "flat" || all[i] == "const") {
+        i += 1
+    }
+    if i + 1 >= all.len() || all[i] == "precision" || all[i] == "invariant" {
+        return
+    }
+    for name in declared(text) {
+        o.symbols.push(name.clone())
+        if all[i] == "uniform" {
+            if all[i + 1].contains("sampler") { o.samplers.push(name.clone()) } else { o.loose.push(name.clone()) }
+        }
+        if all[i] == "in" {
+            o.inputs.push("${all[i + 1]} $name")
+        }
+        if all[i] == "out" {
+            o.outputs.push("${all[i + 1]} $name")
+        }
+    }
+}
+
+/// Reads a whole stage. Comments and preprocessor lines are dropped, but
+/// macro names still count as symbols.
+priv fn outline(source: str) -> Outline {
+    let o = Outline { symbols: [], samplers: [], loose: [], inputs: [], outputs: [], imbalance: 0 }
+    let round: i64 = 0
+    let square: i64 = 0
+    let curly: i64 = 0
+    let statement: str = ""
+    let in_block = false
+    for raw in source.lines() {
+        if raw.starts_with("#") {
+            let w = words(raw)
+            if w.len() > 1 && w[0] == "define" {
+                o.symbols.push(w[1].clone())
+            }
+            continue
+        }
+        let line = raw.split("//")[0].clone()
+        for i in 0..line.len() {
+            let b = line.byte(i)
+            if b == '{' {
+                if curly == 0 {
+                    // A block's members are global, a body's locals are not.
+                    let w = words(statement)
+                    in_block = w.contains("uniform")
+                    if statement.contains("(") && !in_block {
+                        o.symbols.push(last_word(statement.split("(")[0]))
+                    } else {
+                        o.symbols.push(last_word(statement))
+                    }
+                    statement = ""
+                }
+                curly += 1
+                if curly == 1 {
+                    continue
+                }
+            }
+            if b == '}' {
+                curly -= 1
+                if curly == 0 {
+                    statement = ""
+                    in_block = false
+                    continue
+                }
+            }
+            round += if b == '(' { 1 } else { if b == ')' { -1 } else { 0 } }
+            square += if b == '[' { 1 } else { if b == ']' { -1 } else { 0 } }
+            if round < 0 || square < 0 || curly < 0 {
+                o.imbalance = 1000
+            }
+            if curly == 0 || (in_block && curly == 1) {
+                if b == ';' {
+                    note_statement(mut o, statement)
+                    statement = ""
+                } else {
+                    statement.push(line[i..i + 1])
+                }
+            }
+        }
+        statement.push(" ")
+    }
+    o.imbalance += round.abs() + square.abs() + curly.abs()
+    o
+}
+
+/// The first name that appears twice, or nothing.
+priv fn repeated(names: [str]) -> str {
+    for i in 0..names.len() {
+        for j in 0..i {
+            if names[i] == names[j] {
+                return names[i].clone()
+            }
+        }
+    }
+    ""
+}
+
+/// std140 bytes of a block made only of mat4 and vec4 members. Any other
+/// type gives 0, because it could need padding.
+priv fn block_bytes(source: str, name: str) -> u32 {
+    let after = source.split("uniform $name {")
+    if after.len() != 2 {
+        return 0
+    }
+    let total: u32 = 0
+    for member in after[1].split("}")[0].split(";") {
+        let w = words(member)
+        if w.is_empty() {
+            continue
+        }
+        let size: u32 = if w[0] == "mat4" { 64 } else { if w[0] == "vec4" { 16 } else { 0 } }
+        if size == 0 {
+            return 0
+        }
+        let count: u32 = if w.len() > 2 { ((try std.num.parse_u64(w[2])).ok() ?? 0).to_u32() } else { 1 }
+        total += size * count
+    }
+    total
+}
+
+test "every program has two complete GLSL ES 3.00 stages" {
+    for id in 0..PROGRAM_COUNT {
+        let p = program_source(id)
+        assert !p.name.is_empty()
+        for stage in [p.vertex, p.fragment] {
+            assert stage.len() > 200
+            assert stage.starts_with("#version 300 es\n")
+            assert count_of(stage, "#version") == 1
+            assert count_of(stage, "void main(") == 1
+            assert stage.contains("precision highp float;")
+            // Names WebGL1 had and GLSL ES 3.00 removed.
+            assert !stage.contains("texture2D(") && !stage.contains("gl_FragColor") && !stage.contains("varying ")
+        }
+    }
+}
+
+test "every stage is balanced and declares each symbol once" {
+    for id in 0..PROGRAM_COUNT {
+        let p = program_source(id)
+        for stage in [p.vertex, p.fragment] {
+            let o = outline(stage)
+            assert o.imbalance == 0
+            assert o.symbols.contains("main")
+            assert !o.symbols.contains("")
+            assert repeated(o.symbols) == ""
+        }
+    }
+}
+
+test "uniforms are either registered samplers or in a block" {
+    for id in 0..PROGRAM_COUNT {
+        let p = program_source(id)
+        let bound: Vec<str> = []
+        for stage in [p.vertex, p.fragment] {
+            let o = outline(stage)
+            assert o.loose.is_empty()
+            assert o.samplers.len() <= 16
+            for name in o.samplers {
+                assert sampler_unit(name).is_some()
+                if !bound.contains(name) {
+                    bound.push(name.clone())
+                }
+            }
+        }
+        assert bound.len() <= 32
+    }
+}
+
+test "each program declares exactly its own sampler units" {
+    // Every unit here was also seen active by a WebGL2 driver, bar those that
+    // come with a shared chunk and that the linker drops again.
+    let expected = [
+        ("prepass", "0 1 2 3 4"),
+        ("prepass_instanced", "0 1 2 3 4"),
+        ("shadow", "0 1 2 3 4"),
+        ("shadow_instanced", "0 1 2 3 4"),
+        ("surface", "0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15"),
+        ("surface_instanced", "0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15"),
+        ("surface_blend", "0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15"),
+        ("surface_blend_instanced", "0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15"),
+        ("bulb", "0 1 2 3 4 6 7 8 9 14"),
+        ("pavement", "0 1 2 3 4 5 6 7 8 9 10 11 12 13 15"),
+        ("pvc", "0 1 2 3 4 5 6 7 8 9 14 15"),
+        ("pvc_instanced", "0 1 2 3 4 5 6 7 8 9 14 15"),
+        ("steam", "6 7 8 9 10 11 15 31"),
+        ("sky", ""),
+        ("air", "6 7 8 9 11 19"),
+        ("air_apply", "17 19 26"),
+        ("prefilter", "30"),
+        ("rain", "5 6 7 8 9 10 11 17"),
+        ("splash", "5 6 7 8 9 10 11 17"),
+        ("drip", "5 6 7 8 9 10 11 17"),
+        ("halfz", "17"),
+        ("gtao", "6 7 8 9 18 19"),
+        ("gtao_depth", "6 7 8 9 18 19"),
+        ("gtao_blur", "19 20"),
+        ("taa", "16 21"),
+        ("bloom_down_first", "22"),
+        ("bloom_down", "22"),
+        ("bloom_up", "22 23"),
+        ("exposure_meter", "16"),
+        ("exposure_adapt", "28 29"),
+        ("composite", "2 16 24 25 27")
+    ]
+    for id in 0..PROGRAM_COUNT {
+        let p = program_source(id)
+        let samplers = outline(p.vertex).samplers
+        for name in outline(p.fragment).samplers {
+            samplers.push(name.clone())
+        }
+        let found: str = ""
+        for i in 0..SAMPLER_UNITS.len() {
+            let entry = SAMPLER_UNITS[i]
+            if samplers.contains(entry.0) {
+                if !found.is_empty() {
+                    found.push(" ")
+                }
+                std.text.push_u64(mut found, entry.1.to_u64())
+            }
+        }
+        let row = expected[id.to_u64()]
+        assert p.name == row.0
+        assert found == row.1
+    }
+}
+
+test "sampler units match the frozen table" {
+    let frozen = [
+        "uMatTable", "uProcAlbedoH", "uProcNormRM", "uPhotoAtlas", "uSignAtlas", "uRoofContact", "uGiShR", "uGiShG",
+        "uGiShB", "uGiSky", "uLightIds", "uLightTable", "uShadowCmp", "uShadowRaw", "uEnvCube", "uScreenAux"
+    ]
+    for i in 0..frozen.len() {
+        assert (sampler_unit(frozen[i]) ?? 99) == i.to_u32()
+    }
+    let names: Vec<str> = []
+    for i in 0..SAMPLER_UNITS.len() {
+        let entry = SAMPLER_UNITS[i]
+        assert entry.1 == i.to_u32()
+        names.push(entry.0.clone())
+    }
+    assert repeated(names) == ""
+    assert names.len() <= 32
+    assert sampler_unit("uNoSuchThing").is_none()
+}
+
+test "uniform blocks have the sizes the host uploads" {
+    assert block_bytes(GLSL_FRAME_UBO, "FrameUBO") == FRAME_UBO_BYTES
+    assert block_bytes(GLSL_PASS_UBO, "PassUBO") == PASS_UBO_BYTES
+    // The order is the ABI, so pin it.
+    let order = outline(GLSL_FRAME_UBO).symbols
+    let expected = [
+        "FrameUBO", "uView", "uProj", "uViewProj", "uInvViewProj", "uPrevViewProj", "uMirrorViewProj", "uCamPos",
+        "uViewport", "uJitter", "uParams", "uPlayer", "uGridOrigin", "uGridInvExtent", "uFootsteps", "uProbe"
+    ]
+    for i in 0..expected.len() {
+        assert order[i] == expected[i]
+    }
+    // Every program that reads the frame reads the same block.
+    for id in 0..PROGRAM_COUNT {
+        let p = program_source(id)
+        for stage in [p.vertex, p.fragment] {
+            if stage.contains("uViewProj") {
+                assert block_bytes(stage, "FrameUBO") == FRAME_UBO_BYTES
+            }
+            assert count_of(stage, "uniform FrameUBO") <= 1 && count_of(stage, "uniform PassUBO") <= 1
+        }
+    }
+}
+
+test "each fragment input is written by its vertex stage" {
+    for id in 0..PROGRAM_COUNT {
+        let p = program_source(id)
+        let written = outline(p.vertex).outputs
+        for name in outline(p.fragment).inputs {
+            assert written.contains(name)
+        }
+    }
+}
+
+test "attributes sit at the frozen locations" {
+    let fixed = [
+        "layout(location=0) in vec3 aPos;", "layout(location=1) in vec2 aNormOct;", "layout(location=2) in vec2 aUv;",
+        "layout(location=3) in uint aMatId;", "layout(location=4) in vec2 aAoTint;"
+    ]
+    let streamed = [
+        "layout(location=5) in vec4 aRow0;", "layout(location=6) in vec4 aRow1;", "layout(location=7) in vec4 aRow2;",
+        "layout(location=8) in vec4 aInstMeta;"
+    ]
+    for id in [PROG_PREPASS, PROG_SHADOW, PROG_SURFACE, PROG_SURFACE_BLEND, PROG_PAVEMENT, PROG_PVC] {
+        let source = program_source(id).vertex
+        for line in fixed { assert source.contains(line) }
+        for line in streamed { assert !source.contains(line) }
+    }
+    for id in [PROG_PREPASS_INSTANCED, PROG_SHADOW_INSTANCED, PROG_SURFACE_INSTANCED, PROG_SURFACE_BLEND_INSTANCED, PROG_PVC_INSTANCED, PROG_BULB] {
+        let source = program_source(id).vertex
+        for line in fixed { assert source.contains(line) }
+        for line in streamed { assert source.contains(line) }
+    }
+    // These make their own corners, so they run without any vertex buffer.
+    for id in [PROG_RAIN, PROG_SPLASH, PROG_COMPOSITE, PROG_GTAO, PROG_TAA, PROG_AIR] {
+        assert outline(program_source(id).vertex).inputs.is_empty()
+    }
+}
+
+test "static and instanced variants shade the same way" {
+    let pairs = [
+        (PROG_PREPASS, PROG_PREPASS_INSTANCED), (PROG_SHADOW, PROG_SHADOW_INSTANCED), (PROG_SURFACE, PROG_SURFACE_INSTANCED),
+        (PROG_SURFACE_BLEND, PROG_SURFACE_BLEND_INSTANCED), (PROG_PVC, PROG_PVC_INSTANCED)
+    ]
+    for pair in pairs {
+        let a = program_source(pair.0)
+        let b = program_source(pair.1)
+        assert a.fragment == b.fragment
+        assert a.vertex != b.vertex
+    }
+    // Depth-equal shading needs the same position math in both passes.
+    assert program_source(PROG_PREPASS).vertex.contains("invariant gl_Position;")
+    assert program_source(PROG_SURFACE).vertex.contains("invariant gl_Position;")
+}
+
+test "program names are unique and unknown ids are empty" {
+    let names: Vec<str> = []
+    for id in 0..PROGRAM_COUNT {
+        names.push(program_source(id).name.clone())
+    }
+    assert repeated(names) == ""
+    let none = program_source(PROGRAM_COUNT)
+    assert none.vertex.is_empty() && none.fragment.is_empty()
+}
+
+test "the scanner notices the faults it is meant to catch" {
+    assert outline("void main(){int a[2];}").imbalance == 0
+    assert outline("void main(){int a[2;}").imbalance != 0
+    assert outline("void main(){").imbalance != 0
+    assert outline("}void main(){").imbalance != 0
+    assert repeated(outline("float f(float x){return x;}\nfloat f(float x){return x;}").symbols) == "f"
+    assert repeated(outline("const float A=max(1.,2.),B=1.;\nuniform sampler2D B;").symbols) == "B"
+    assert repeated(outline("float f(){float t=1.;return t;}\nfloat t(){return 1.;}").symbols) == ""
+    assert outline("uniform vec3 uTint;").loose[0] == "uTint"
+    assert outline("// uniform vec3 uTint;\nin vec2 vUv;").loose.is_empty()
+    assert outline("flat in uint vMat;").inputs[0] == "uint vMat"
+    assert block_bytes("uniform B {\n vec4 a[3]; mat4 m; };", "B") == 112
+    assert block_bytes("uniform B { vec3 a; };", "B") == 0
+}

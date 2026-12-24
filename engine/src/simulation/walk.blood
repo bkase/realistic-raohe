@@ -1,0 +1,280 @@
+namespace raohe.sim
+
+pub const KEY_W: u32 = 1
+pub const KEY_A: u32 = 2
+pub const KEY_S: u32 = 4
+pub const KEY_D: u32 = 8
+pub const KEY_UP: u32 = 16
+pub const KEY_DOWN: u32 = 32
+pub const KEY_LEFT: u32 = 64
+pub const KEY_RIGHT: u32 = 128
+pub const KEY_Q: u32 = 256
+pub const KEY_E: u32 = 512
+pub const KEY_SHIFT: u32 = 1024
+pub const KEY_C: u32 = 2048
+
+pub const INPUT_WORDS: u64 = 19
+pub const TOUCH_MOVE: u32 = 1
+pub const TOUCH_LOOK: u32 = 2
+pub const JUMP_VIEW: u32 = 4
+pub const JUMP_POSE: u32 = 8
+
+pub struct InputSnapshot {
+    pub keys: u32 = 0
+    pub dx: f32 = 0.0
+    pub dy: f32 = 0.0
+    pub wheel: f32 = 0.0
+    pub mx: f32 = 0.0
+    pub my: f32 = 0.0
+    pub lx: f32 = 0.0
+    pub ly: f32 = 0.0
+    pub move_active: bool = false
+    pub look_active: bool = false
+    pub view: Option<u32> = .None
+    pub pose: Option<[f32; 6]> = .None
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub dpr: f32 = 0.0
+}
+
+priv fn word(input: [u32], index: u64) -> u32 {
+    if index < input.len() { input[index] } else { 0 }
+}
+
+priv fn number(input: [u32], index: u64) -> f32 {
+    let value = std.f32.from_bits(word(input, index))
+    if value.is_finite() { value } else { 0.0 }
+}
+
+/// Input slab (u32 words, floats bitcast from f32). All-zero is idle.
+/// 0 keys, 1..7 dx dy wheel mx my lx ly, 8 zero-based view (1-9, 0, lions),
+/// 9,10 CSS width and height, 11 DPR, 12 flags, 13..18 x y z yaw pitch fov.
+/// Deltas are CSS pixels. The stick is displacement / 44 px. Only the host
+/// tracks pointer IDs. Send the stick position each frame, clear deltas and
+/// jump flags after consumption. A short slab can omit trailing fields.
+pub fn InputSnapshot.decode(input: [u32]) -> InputSnapshot {
+    let flags = word(input, 12)
+    let result = InputSnapshot {
+        keys: word(input, 0), dx: number(input, 1), dy: number(input, 2), wheel: number(input, 3),
+        mx: number(input, 4), my: number(input, 5), lx: number(input, 6), ly: number(input, 7),
+        width: word(input, 9), height: word(input, 10), dpr: number(input, 11),
+        move_active: flags & TOUCH_MOVE != 0, look_active: flags & TOUCH_LOOK != 0
+    }
+    if flags & JUMP_POSE != 0 && input.len() >= INPUT_WORDS {
+        let pose: [f32; 6] = [0.0; 6]
+        for i in 0..6 {
+            pose[i] = std.f32.from_bits(input[13 + i])
+            if !pose[i].is_finite() { return result }
+        }
+        if pose[5] == 0.0 { pose[5] = 64.0 }
+        result.pose = .Some(pose)
+    } else if flags & JUMP_VIEW != 0 && word(input, 8) < 11 {
+        result.view = .Some(input[8])
+    }
+    result
+}
+
+pub struct WalkState {
+    pub x: f32 = 0.0
+    pub y: f32 = 1.58
+    pub z: f32 = 0.0
+    pub vx: f32 = 0.0
+    pub vz: f32 = 0.0
+    // Actual YXZ orientation includes sway. Targets are the user's aim.
+    pub yaw: f32 = 0.0
+    pub pitch: f32 = 0.0
+    pub roll: f32 = 0.0
+    pub target_yaw: f32 = 0.0
+    pub target_pitch: f32 = 0.0
+    pub fov: f32 = 64.0
+    pub target_fov: f32 = 64.0
+    pub crouch_t: f32 = 0.0
+    pub gait_phase: f32 = 0.0
+    pub step_count: u64 = 0
+    pub sheltered: bool = false
+    pub under_parasol: bool = false
+    pub roof_y: f32 = 0.0
+    pub teleported: bool = false
+    pub footsteps: [raohe.core.Vec4; 5] = [raohe.core.Vec4 { z: -100.0 }; 5]
+    pub footstep_trigger: f32 = 0.0
+    pub move_active: bool = false
+    pub look_active: bool = false
+    pub stick: raohe.core.Vec2 = raohe.core.Vec2 {}
+    pub look_delta: raohe.core.Vec2 = raohe.core.Vec2 {}
+    pub width: u32 = 1280
+    pub height: u32 = 720
+    pub dpr: f32 = 1.0
+    priv eye: f32 = 1.58
+    priv pending_jump: bool = false
+}
+
+pub fn WalkState.new() -> WalkState {
+    let w = WalkState {}
+    w.jump(raohe.world.views()[0])
+    w
+}
+
+priv fn lens(w: WalkState) -> f32 {
+    let aspect = w.width.to_f32() / w.height.to_f32()
+    (w.target_fov + (1.0 - aspect).max(0.0) * 57.0).min(106.0)
+}
+
+pub fn WalkState.jump_pose(mut w: WalkState, x: f32, y: f32, z: f32, yaw: f32, pitch: f32, fov: f32) {
+    w.x = x
+    w.y = y
+    w.z = z
+    w.eye = y
+    w.vx = 0.0
+    w.vz = 0.0
+    w.target_yaw = yaw
+    w.target_pitch = pitch
+    w.yaw = yaw
+    w.pitch = pitch
+    w.roll = 0.0
+    w.target_fov = fov
+    w.fov = lens(w)
+    w.crouch_t = 0.0
+    w.footstep_trigger = 0.0
+    w.teleported = true
+    w.pending_jump = true
+}
+
+pub fn WalkState.jump(mut w: WalkState, view: raohe.world.Viewpoint) {
+    w.jump_pose(view.x, view.y, view.z, view.yaw, view.pitch, view.fov)
+}
+
+/// Camera-to-world in column-major order. Invert for the view matrix.
+pub fn WalkState.camera_matrix(w: WalkState) -> raohe.core.Mat4 {
+    let camera = raohe.core.from_euler_yxz(w.pitch, w.yaw, w.roll)
+    camera.m[12] = w.x
+    camera.m[13] = w.y
+    camera.m[14] = w.z
+    camera
+}
+
+priv fn pressed(keys: u32, mask: u32) -> f32 {
+    if keys & mask != 0 { 1.0 } else { 0.0 }
+}
+
+priv fn stick_limit(x: f32, z: f32) -> raohe.core.Vec2 {
+    let length = (x * x + z * z).sqrt().max(1.0)
+    raohe.core.v2(x / length, z / length)
+}
+
+priv fn collide(mut w: WalkState, blocks: [raohe.geometry.Block]) {
+    for b in blocks {
+        let dx = w.x - b.x
+        let dz = w.z - b.z
+        let ox = 0.21 + b.w * 0.5 - dx.abs()
+        let oz = 0.21 + b.d * 0.5 - dz.abs()
+        if ox > 0.0 && oz > 0.0 {
+            if ox < oz { w.x += if dx < 0.0 { -ox } else { ox } }
+            else { w.z += if dz < 0.0 { -oz } else { oz } }
+        }
+    }
+    w.x = if w.z > 1.0 { w.x.clamp(-15.0, 20.0) } else { w.x.clamp(-12.0, 12.0) }
+    w.z = w.z.clamp(-65.7, 16.84)
+}
+
+priv fn covers(roof: raohe.geometry.Roof, px: f32, pz: f32) -> bool {
+    let x = (roof.x - px).abs()
+    let z = (roof.z - pz).abs()
+    if roof.parasol {
+        x.max(z) + 0.41421356237 * x.min(z) < roof.w * 0.5
+    } else {
+        x < roof.w * 0.5 && z < roof.d * 0.5
+    }
+}
+
+priv fn check_cover(mut w: WalkState, roofs: [raohe.geometry.Roof]) {
+    w.sheltered = false
+    w.under_parasol = false
+    w.roof_y = 0.0
+    for roof in roofs {
+        if covers(roof, w.x, w.z) {
+            w.sheltered = true
+            w.under_parasol = roof.parasol
+            w.roof_y = roof.y
+            break
+        }
+    }
+}
+
+priv fn apply_input(mut w: WalkState, input: InputSnapshot, dt: f32) {
+    if input.width > 0 && input.height > 0 {
+        w.width = input.width
+        w.height = input.height
+        if w.pending_jump { w.fov = lens(w) }
+    }
+    if input.dpr > 0.0 { w.dpr = input.dpr }
+    if input.pose is .Some(p) {
+        w.jump_pose(p[0], p[1], p[2], p[3], p[4], p[5])
+    } else if input.view is .Some(view) {
+        if view < 11 { w.jump(raohe.world.views()[view.to_u64()]) }
+    }
+    // Direct jumps between ticks and slab jumps both reset history for one frame.
+    w.teleported = w.pending_jump
+    w.pending_jump = false
+    w.move_active = input.move_active || input.mx != 0.0 || input.my != 0.0
+    w.look_active = input.look_active || input.lx != 0.0 || input.ly != 0.0
+    w.stick = stick_limit(input.mx, input.my)
+    w.look_delta = raohe.core.v2(input.lx, input.ly)
+    let scale = 2.4 / w.height.to_f32()
+    w.target_yaw -= (input.dx + input.lx) * scale
+    w.target_yaw += dt * 1.47 * (pressed(input.keys, KEY_Q) - pressed(input.keys, KEY_E))
+    w.target_pitch = (w.target_pitch - (input.dy + input.ly) * scale).clamp(-1.42, 1.45)
+    if input.wheel != 0.0 { w.target_fov = (w.target_fov + input.wheel * 0.03).clamp(38.0, 82.0) }
+}
+
+/// Seconds. The host supplies the simulated clock and frame delta, capped at
+/// 90 ms on hardware or 230 ms in compact mode. A zero dt refreshes cover.
+pub fn WalkState.update(mut w: WalkState, input: InputSnapshot, time: f32, dt: f32,
+                        blocks: [raohe.geometry.Block], roofs: [raohe.geometry.Roof]) {
+    let delta = dt.clamp(0.0, 0.23)
+    apply_input(mut w, input, delta)
+    let x = pressed(input.keys, KEY_D | KEY_RIGHT) - pressed(input.keys, KEY_A | KEY_LEFT)
+    let z = pressed(input.keys, KEY_S | KEY_DOWN) - pressed(input.keys, KEY_W | KEY_UP)
+    let move_dir = stick_limit(x + w.stick.x, z + w.stick.y)
+    let (s, c) = w.target_yaw.sin_cos()
+    let speed: f32 = if input.keys & KEY_SHIFT != 0 { 2.75 } else { 1.5 }
+    let accel = 1.0 - (-delta * 9.25).exp()
+    w.vx += ((move_dir.x * c + move_dir.y * s) * speed - w.vx) * accel
+    w.vz += ((move_dir.y * c - move_dir.x * s) * speed - w.vz) * accel
+    let velocity = (w.vx * w.vx + w.vz * w.vz).sqrt()
+    if velocity > 0.002 {
+        // Subdivide only long strides so even a thin post cannot be crossed
+        // between collision tests. Resolve along the shallow axis to slide.
+        let n = (velocity * delta / 0.21).ceil().max(1.0)
+        for i in 0..n.to_u64() {
+            w.x += w.vx * (delta / n)
+            w.z += w.vz * (delta / n)
+            collide(mut w, blocks)
+        }
+        if move_dir.x != 0.0 || move_dir.y != 0.0 { w.eye = 1.58 }
+    }
+    check_cover(mut w, roofs)
+    w.footstep_trigger = 0.0
+    if velocity > 0.002 {
+        let right = w.gait_phase >= raohe.core.PI
+        w.gait_phase += velocity * delta * 4.38
+        if w.gait_phase >= raohe.core.TAU || (!right && w.gait_phase >= raohe.core.PI) {
+            let offset: f32 = if right { 0.112 } else { -0.112 }
+            let intensity: f32 = if w.sheltered { 0.52 } else { 1.0 }
+            w.footsteps[w.step_count % 5] = raohe.core.v4(w.x + c * offset, w.z - s * offset, time, intensity)
+            w.step_count = w.step_count.wrapping_add(1)
+            w.footstep_trigger = 1.0
+        }
+        if w.gait_phase >= raohe.core.TAU { w.gait_phase -= raohe.core.TAU }
+    }
+    let step = (velocity * 0.71).min(1.12)
+    let crouch = pressed(input.keys, KEY_C)
+    let damp = 1.0 - (-14.0 * delta).exp()
+    w.crouch_t += (crouch - w.crouch_t) * damp
+    let eye: f32 = if crouch > 0.0 { 0.63 } else { w.eye }
+    let phase = w.gait_phase
+    w.y += (eye + (time * 1.81).sin() * 0.005 + (phase * 2.0).sin() * step * 0.031 - w.y) * damp
+    w.pitch = w.target_pitch + 0.003 * (time * 1.71).sin() + step * 0.0035 * (2.0 * phase - 0.4).sin()
+    w.yaw = w.target_yaw + 0.0027 * (time * 1.48).cos() + step * 0.007 * phase.cos()
+    w.roll = step * 0.011 * phase.sin() + 0.0018 * (time * 1.11).sin()
+    w.fov += (lens(w) - w.fov) * (1.0 - (-8.0 * delta).exp())
+}

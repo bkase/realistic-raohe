@@ -1,0 +1,447 @@
+namespace raohe.sim
+
+priv fn close(a: f32, b: f32) -> bool { (a - b).abs() < 0.0001 }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn walk_frame(mut w: WalkState, input: InputSnapshot, time: f32) {
+    w.update(input, time, 1.0 / 60.0, [], [])
+}
+
+test "all eleven views, direct jumps, camera orientation and one-frame history reset" {
+    let w = WalkState.new()
+    let views = raohe.world.views()
+    assert w.teleported && w.x == views[0].x
+    let slab: [u32; 19] = [0; 19]
+    for i in 0..11 {
+        slab[8] = i.to_u32()
+        slab[12] = JUMP_VIEW
+        w.update(InputSnapshot.decode(slab), 0.0, 0.0, [], [])
+        assert w.teleported && w.vx == 0.0 && w.vz == 0.0
+        assert w.x == views[i].x && w.y == views[i].y && w.z == views[i].z
+        assert w.target_yaw == views[i].yaw && w.target_pitch == views[i].pitch && w.fov == views[i].fov
+        let camera = w.camera_matrix()
+        let expected = raohe.core.mul(raohe.core.translate(raohe.core.v3(w.x, w.y, w.z)),
+                       raohe.core.mul(raohe.core.rotate_y(w.yaw), raohe.core.rotate_x(w.pitch)))
+        for j in 0..16 { assert close(camera.m[j], expected.m[j]) }
+        walk_frame(mut w, InputSnapshot.decode([]), 0.01)
+        assert !w.teleported
+    }
+    assert close(w.x, 17.045)
+    w.jump(views[9])
+    assert w.teleported && w.fov == 51.0 && w.yaw == views[9].yaw
+    walk_frame(mut w, InputSnapshot {}, 1.0)
+    assert w.teleported
+    walk_frame(mut w, InputSnapshot {}, 2.0)
+    assert !w.teleported
+}
+
+test "slab decodes custom pose, resize, simultaneous touch and mouse input, and releases" {
+    let slab: [u32; 19] = [0; 19]
+    assert InputSnapshot.decode(slab).view.is_none()
+    slab[9] = 400
+    slab[10] = 800
+    slab[11] = 2.0f32.to_bits()
+    slab[12] = JUMP_POSE
+    let pose: [f32; 6] = [1.0, 1.3, 3.0, 0.0, 0.1, 64.0]
+    for i in 0..6 { slab[13 + i] = pose[i].to_bits() }
+    let w = WalkState.new()
+    w.update(InputSnapshot.decode(slab), 0.0, 0.0, [], [])
+    assert w.teleported && w.x == 1.0 && w.y == 1.3 && w.z == 3.0 && w.target_pitch == 0.1
+    assert w.width == 400 && w.height == 800 && w.dpr == 2.0 && w.fov == 92.5
+    slab[0] = KEY_Q
+    let deltas: [f32; 7] = [10.0, 2.0, 100.0, 3.0, -4.0, 30.0, 18.0]
+    for i in 0..7 { slab[1 + i] = deltas[i].to_bits() }
+    slab[12] = TOUCH_MOVE | TOUCH_LOOK
+    w.update(InputSnapshot.decode(slab), 0.05, 0.05, [], [])
+    assert w.move_active && w.look_active && close(w.stick.x, 0.6) && close(w.stick.y, -0.8)
+    assert w.look_delta.x == 30.0 && close(w.target_pitch, 0.04) && close(w.target_yaw, -0.0465)
+    assert w.target_fov == 67.0 && w.fov > 92.5 && w.fov < 95.5 && w.vx > 0.0 && w.vz < 0.0
+    walk_frame(mut w, InputSnapshot { dy: 10000.0, wheel: -10000.0 }, 0.1)
+    assert !w.move_active && !w.look_active && w.stick.x == 0.0 && w.stick.y == 0.0
+    assert w.target_pitch == -1.42 && w.target_fov == 38.0
+    slab[12] = JUMP_POSE
+    slab[13] = std.f32.NAN.to_bits()
+    assert InputSnapshot.decode(slab).pose.is_none() && InputSnapshot.decode(slab[..14]).pose.is_none()
+}
+
+test "normalized walking, step cadence, alternating five-track ring and sprint" {
+    let w = WalkState.new()
+    w.jump_pose(0.0, 1.58, 0.0, 0.0, 0.0, 64.0)
+    let falls: u64 = 0
+    for i in 0..240 {
+        let t = (i + 1).to_f32() / 60.0
+        walk_frame(mut w, InputSnapshot { keys: KEY_W | KEY_UP }, t)
+        if w.footstep_trigger > 0.0 {
+            let f = w.footsteps[falls % 5]
+            let offset: f32 = if falls % 2 == 0 { -0.112 } else { 0.112 }
+            assert close(f.x, offset) && f.y == w.z && f.z == t && f.w == 1.0
+            falls += 1
+        }
+    }
+    assert close(w.vz, -1.5) && close(w.x, 0.0) && w.z < -5.8 && w.z > -5.9
+    assert falls == 8 && w.step_count == 8 && w.footsteps[2].z > w.footsteps[1].z
+    assert w.footsteps[0].z > w.footsteps[4].z && w.footstep_trigger == 0.0
+    for i in 0..100 {
+        walk_frame(mut w, InputSnapshot { keys: KEY_SHIFT | KEY_D | KEY_W }, 4.0 + i.to_f32() / 60.0)
+    }
+    assert close((w.vx * w.vx + w.vz * w.vz).sqrt(), 2.75) && close(w.vx, -w.vz)
+    w.jump_pose(0.0, 1.58, 0.0, raohe.core.PI * 0.5, 0.0, 64.0)
+    walk_frame(mut w, InputSnapshot { keys: KEY_UP }, 7.0)
+    assert w.vx < 0.0 && close(w.vz, 0.0)
+}
+
+test "shallow-axis wall pushout, thin obstacles, sliding and street clamps" {
+    let w = WalkState.new()
+    let wall = raohe.geometry.Block { x: 0.0, z: 0.0, w: 5.0, d: 0.01 }
+    w.jump_pose(0.0, 1.58, 0.25, 0.0, 0.0, 64.0)
+    w.update(InputSnapshot { keys: KEY_SHIFT | KEY_W }, 0.23, 0.23, [wall], [])
+    assert close(w.z, 0.215)
+    w.update(InputSnapshot { keys: KEY_D | KEY_W }, 0.3, 0.07, [wall], [])
+    assert close(w.z, 0.215) && w.x > 0.0
+    w.jump_pose(11.99, 1.58, -65.69, 0.0, 0.0, 64.0)
+    w.update(InputSnapshot { keys: KEY_D | KEY_W }, 0.5, 0.1, [], [])
+    assert w.x == 12.0 && w.z == -65.7
+    w.jump_pose(-14.99, 1.58, 16.83, 0.0, 0.0, 64.0)
+    w.update(InputSnapshot { keys: KEY_A | KEY_S }, 0.6, 0.1, [], [])
+    assert w.x == -15.0 && w.z == 16.84
+}
+
+test "crouch follows exponential damping and preserves custom eye height until walking" {
+    let w = WalkState.new()
+    w.jump_pose(0.0, 1.23, 0.0, 0.0, 0.0, 64.0)
+    walk_frame(mut w, InputSnapshot { keys: KEY_C }, 0.0)
+    assert w.y < 1.23 && w.y > 0.63 && close(w.y, 1.23 - 0.6 * w.crouch_t)
+    for i in 0..60 { walk_frame(mut w, InputSnapshot { keys: KEY_C }, 0.0) }
+    assert close(w.crouch_t, 1.0) && close(w.y, 0.63)
+    for i in 0..60 { walk_frame(mut w, InputSnapshot {}, 0.0) }
+    assert close(w.crouch_t, 0.0) && close(w.y, 1.23)
+    for i in 0..120 { walk_frame(mut w, InputSnapshot { keys: KEY_W }, i.to_f32() / 60.0) }
+    assert (w.y - 1.58).abs() < 0.04
+}
+
+test "shelter uses first roof, strict rectangular bounds and octagonal cut corners" {
+    let w = WalkState.new()
+    let rect = raohe.geometry.Roof { x: 0.0, z: 0.0, w: 2.0, d: 4.0, y: 2.8 }
+    let umbrella = raohe.geometry.Roof { x: 0.0, z: 0.0, w: 2.0, d: 2.0, y: 2.1, parasol: true }
+    w.jump_pose(0.7, 1.58, 0.7, 0.0, 0.0, 64.0)
+    w.update(InputSnapshot {}, 0.0, 0.0, [], [rect, umbrella])
+    assert w.sheltered && !w.under_parasol && w.roof_y == 2.8
+    w.update(InputSnapshot {}, 0.0, 0.0, [], [umbrella])
+    assert w.sheltered && w.under_parasol && w.roof_y == 2.1
+    w.x = 0.72
+    w.update(InputSnapshot {}, 0.0, 0.0, [], [umbrella])
+    assert !w.sheltered && !w.under_parasol && w.roof_y == 0.0
+    w.x = 1.0
+    w.update(InputSnapshot {}, 0.0, 0.0, [], [rect])
+    assert !w.sheltered
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn sample_frame(mut q: QualityState, now: f64, ms: f64) -> bool {
+    q.record_sample(now, ms)
+}
+
+test "exerciseBudget traverses all five downgrades then recovers at display refresh" {
+    let q = QualityState.new(QualityOptions {})
+    let now: f64 = 30000.0
+    let events: u64 = 0
+    let levels: [u64; 10] = [1, 2, 3, 4, 5, 4, 3, 2, 1, 0]
+    let tiers: [u32; 6] = [0, 1, 2, 2, 3, 3]
+    let scales: [f32; 6] = [1.0, 1.0, 1.0, 0.86, 0.74, 0.64]
+    for frame in 0..235 {
+        let ms: f64 = if frame < 40 { 38.0 } else { 1000.0 / 60.0 }
+        for i in 0..10 {
+            now += ms
+            if sample_frame(mut q, now, ms) {
+                assert q.level == levels[events] && q.tier == tiers[q.level] && q.scale == scales[q.level]
+                assert (q.samples == 2) == (q.level <= 1)
+                events += 1
+                break
+            }
+        }
+        if frame == 39 { assert q.level == 5 && q.p95 == 38.0 && q.ssr_steps == 8 && q.rain_scale == 0.52 }
+    }
+    assert events == 10 && q.level == 0 && q.samples == 2 && close(q.p95, 16.666667)
+}
+
+test "failed upgrade waits 24 seconds while overload and p95 ignore invalid frames" {
+    let q = QualityState.new(QualityOptions {})
+    q.hidden = true
+    assert !q.record_sample(0.0, 40.0)
+    q.hidden = false
+    assert !q.record_sample(0.0, 251.0) && !q.record_sample(0.0, 0.0)
+    assert !q.record_sample(0.0, std.f64.NAN) && q.ms == 16.67
+    let now: f64 = 0.0
+    for i in 0..24 {
+        now += 38.0
+        let changed = q.record_sample(now, 38.0)
+        assert changed == (i == 23)
+    }
+    for i in 0..430 {
+        now += 16.0
+        if q.record_sample(now, 16.0) { break }
+    }
+    assert q.level == 0
+    for i in 0..55 {
+        now += 38.0
+        if q.record_sample(now, 38.0) { break }
+    }
+    assert q.level == 1
+    let failed_at = now
+    for i in 0..1530 {
+        now += 16.0
+        if q.record_sample(now, 16.0) {
+            assert now - failed_at >= 24000.0
+            break
+        }
+    }
+    assert q.level == 0
+}
+
+test "device floors, caps, profiling override, compact lock and HUD statistics" {
+    let desktop = QualityState.new(QualityOptions {})
+    let perf = QualityState.new(QualityOptions { performance: true })
+    let mobile = QualityState.new(QualityOptions { mobile: true })
+    let fast = QualityState.new(QualityOptions { performance: true, mobile: true })
+    let compact = QualityState.new(QualityOptions { performance: true, mobile: true, compact: true })
+    let fixed = QualityState.new(QualityOptions { scale: 0.1 })
+    assert desktop.max_size == 1850 && close(desktop.pixel_ratio(2000, 1000, 2.0), 0.925)
+    assert perf.max_size == 1440 && perf.level == 2 && perf.minimum == 2
+    assert mobile.max_size == 1180 && mobile.level == 2 && mobile.mirror_skip == 2
+    assert fast.minimum == 3 && fast.scale == 0.86 && fast.mirror_scale == 0.405
+    assert compact.max_size == 700 && compact.locked && compact.level == 0 && compact.samples == 0
+    assert fixed.locked && fixed.pixel_ratio(1920, 1080, 2.0) == 0.25
+    let meter = FrameMeter {}
+    for i in 0..125 {
+        let now = (i + 1).to_f64() * 20.0
+        assert !fixed.record_sample(now, 50.0) && !compact.record_sample(now, 50.0)
+        let _ = meter.record_sample(now, 20.0)
+    }
+    assert meter.size == 120 && meter.fps == 50 && meter.p95 == 20.0 && meter.slow == 0
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn animate_stalls(mut weather: WeatherState, time: f32) {
+    weather.animate(time)
+}
+
+test "weather seeds are 16-byte rows, layered, deterministic, and scale by prefix" {
+    let desktop = WeatherState.new(QualityOptions {}, [], [], 0)
+    let mobile = WeatherState.new(QualityOptions { mobile: true }, [], [], 0)
+    let compact = WeatherState.new(QualityOptions { mobile: true, compact: true }, [], [], 0)
+    assert desktop.rain.len() == 18000 * 4 && desktop.splashes.len() == 2600 * 4
+    assert mobile.rain.len() == 7000 * 4 && mobile.splashes.len() == 1100 * 4
+    assert compact.rain.len() == 4000 * 4 && compact.splashes.len() == 850 * 4
+    let rng = raohe.core.Rng.new(177)
+    for i in 0..compact.rain.len() {
+        assert desktop.rain[i] == rng.next_f32() && desktop.rain[i] == compact.rain[i]
+    }
+    assert RAIN_DEPTHS[0] == 7.0 && RAIN_DEPTHS[1] == 18.0 && RAIN_DEPTHS[2] == 42.0
+    let counts = desktop.rain_layers
+    assert counts[0] + counts[1] + counts[2] == 18000
+    assert counts[0] > 9300 && counts[1] > 4900 && counts[2] > 2200
+    let (rain, splashes) = desktop.draw_counts(0.52)
+    assert rain == 9360 && splashes == 1352
+    assert desktop.drips.is_empty() && desktop.plumes.is_empty()
+}
+
+test "edge drips, heat kind, short bowl wisps and independent animated stall phases" {
+    let awning = raohe.geometry.Roof { x: 3.0, z: 0.0, w: 2.0, d: 4.0, y: 2.6 }
+    let umbrella = raohe.geometry.Roof { x: -5.0, z: 0.0, w: 2.0, d: 2.0, y: 2.1, parasol: true }
+    let high = raohe.geometry.Roof { x: 0.0, z: 0.0, w: 12.0, d: 8.0, y: 5.0 }
+    let bowl = raohe.geometry.HeatSource { x: 0.0, y: 1.0, z: 0.0, radius: 0.06, strength: 0.1 }
+    let pot = raohe.geometry.HeatSource { x: 0.0, y: 1.0, z: 1.0 }
+    let grill = raohe.geometry.HeatSource { x: 0.0, y: 1.0, z: 2.0, kind: .Smoke }
+    let oil = raohe.geometry.HeatSource { x: 0.0, y: 1.0, z: 3.0, kind: .Oil }
+    let weather = WeatherState.new(QualityOptions { compact: true }, [awning, umbrella, high], [bowl, pot, grill, oil], 46)
+    assert weather.drips.len() == (55 + 44) * 8
+    for i in 0..55 {
+        assert (weather.drips[i * 8] - 1.955).abs() < 0.009 && weather.drips[i * 8 + 1] == 2.6
+        assert weather.drips[i * 8 + 4] == 2.6 && weather.drips[i * 8 + 5] > 0.0
+    }
+    assert close(weather.drips[55 * 8 + 1], 1.979)
+    assert weather.plumes.len() == (2 + 4 + 4 + 4) * 8
+    assert weather.plumes[4] < 0.5 && weather.plumes[4] < weather.plumes[2 * 8 + 4]
+    assert weather.plumes[3] < weather.plumes[2 * 8 + 3] && weather.plumes[5] < weather.plumes[2 * 8 + 5]
+    assert weather.plumes[6 * 8 + 6] == 1.0 && weather.plumes[10 * 8 + 6] == 0.32
+    assert std.mem.size_of<StallMotion>() == 16 && weather.motion.len() == 46
+    let before = weather.motion[1]
+    let rain = weather.rain[77]
+    animate_stalls(mut weather, 0.1)
+    let m = weather.motion[1]
+    assert close(m.fan_angle - before.fan_angle, 3.5)
+    assert m.bubble_phase != before.bubble_phase && m.bubble_phase < 1.0
+    assert m.flame_phase != before.flame_phase && m.charcoal_pulse != before.charcoal_pulse
+    assert m.fan_angle != weather.motion[2].fan_angle && weather.rain[77] == rain
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn spatial_controls(w: WalkState, stalls: [raohe.world.Stall], heat: [raohe.geometry.HeatSource],
+                         t: f32, muted: bool, mut out: [f32; 16]) {
+    raohe.audio.compute_audio_controls(w, stalls, heat, t, muted, mut out)
+}
+
+test "spatial controls select actual heat, rotate pan and carry shelter, step, mute and scooter progress" {
+    let w = WalkState.new()
+    w.jump_pose(0.0, 1.22, 0.0, 0.0, 0.0, 64.0)
+    let stall = raohe.world.Stall {
+        x: -2.0, z: 0.0, side: -1, w: 3.0, d: 2.0, menu: 4, center: false, index: 1, rot: 0.0
+    }
+    let griddle = raohe.geometry.HeatSource { x: 0.7, y: 1.22, z: 0.0, kind: .Oil, strength: 0.8 }
+    let pot = raohe.geometry.HeatSource { x: -3.0, y: 1.22, z: 0.0 }
+    let c: [f32; 16] = [0.0; 16]
+    spatial_controls(w, [stall], [pot, griddle], 8.75, false, mut c)
+    assert c[0] == 0.0 && c[1] == 1.22 && c[2] == 0.0 && c[3] == 0.0
+    assert c[4] == 0.0 && c[5] == 0.0 && c[6] == 1.0 && c[7] == 0.0 && c[8] == 0.0
+    assert close(c[9], 1.0) && close(c[10], 0.8) && close(c[11], -1.0) && c[12] > 0.0 && c[12] < 0.5
+    assert c[13] < 0.0 && c[14] > 0.0 && c[15] == 0.5
+    w.yaw = raohe.core.PI
+    w.footstep_trigger = 1.0
+    w.sheltered = true
+    w.under_parasol = true
+    spatial_controls(w, [stall], [pot, griddle], 0.0, true, mut c)
+    assert c[3] == w.yaw && c[4] == 1.0 && c[5] == 1.0 && c[7] == 1.0 && c[8] == 1.0
+    assert close(c[9], -1.0) && close(c[11], 1.0) && c[13] > 0.0 && c[15] == 0.0
+    w.x = 19.0
+    spatial_controls(w, [stall], [pot, griddle], 0.0, false, mut c)
+    assert c[10] == 0.0 && c[12] == 0.0 && c[14] == 0.0
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn warm_mix(mut audio: raohe.audio.AudioEngine, controls: [f32], mut l: [f32], mut r: [f32]) -> u32 {
+    audio.mix(controls, mut l, mut r)
+}
+
+test "48 kHz warm stereo mix stays bounded with zero heap and buffer copies across both loop boundaries" {
+    let audio = raohe.audio.AudioEngine.new(48000, 999)
+    let c: [f32; 16] = [0.0, 1.58, 11.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -0.8, 1.0, 0.75, 1.0, 0.65, 1.0, 0.5]
+    let l: [f32; 128] = [0.0; 128]
+    let r: [f32; 128] = [0.0; 128]
+    assert audio.mix(c, mut l, mut r) == raohe.STATUS_OK
+    let energy_l: f32 = 0.0
+    let energy_r: f32 = 0.0
+    let difference: f32 = 0.0
+    for block in 0..2100 {
+        c[4] = if block % 300 >= 100 { 1.0 } else { 0.0 }
+        c[5] = if block % 300 >= 200 { 1.0 } else { 0.0 }
+        c[8] = if block % 161 == 0 { 1.0 } else { 0.0 }
+        c[15] = block.to_f32() / 2100.0
+        assert warm_mix(mut audio, c, mut l, mut r) == raohe.STATUS_OK
+        for i in 0..128 {
+            assert l[i].is_finite() && r[i].is_finite() && l[i].abs() <= 0.98 && r[i].abs() <= 0.98
+            energy_l += l[i] * l[i]
+            energy_r += r[i] * r[i]
+            difference += (l[i] - r[i]).abs()
+        }
+    }
+    assert energy_l > 10.0 && energy_r > 10.0 && difference > 10.0
+    c[7] = 1.0
+    assert warm_mix(mut audio, c, mut l, mut r) == raohe.STATUS_OK
+    for i in 0..128 { assert l[i] == 0.0 && r[i] == 0.0 }
+    assert warm_mix(mut audio, c, mut l, mut r[..127]) == raohe.STATUS_ERROR
+    assert warm_mix(mut audio, [], mut l, mut r) == raohe.STATUS_OK
+    assert warm_mix(mut audio, c, mut l[..0], mut r[..0]) == raohe.STATUS_OK
+}
+
+test "identical sample streams with variable quantum sizes, held step pulse and deterministic seeds" {
+    let a = raohe.audio.AudioEngine.new(16000, 77)
+    let b = raohe.audio.AudioEngine.new(16000, 77)
+    let c: [f32; 16] = [0.0, 1.58, -9.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, -0.8, 1.0, 0.5, 0.9, -0.4, 1.0, 0.5]
+    let al: [f32; 513] = [0.0; 513]
+    let ar: [f32; 513] = [0.0; 513]
+    let bl: [f32; 513] = [0.0; 513]
+    let br: [f32; 513] = [0.0; 513]
+    for i in 0..12 {
+        c[4] = if i % 2 == 0 { 1.0 } else { 0.0 }
+        assert warm_mix(mut a, c, mut al, mut ar) == raohe.STATUS_OK
+        assert warm_mix(mut b, c, mut bl[..1], mut br[..1]) == raohe.STATUS_OK
+        assert warm_mix(mut b, c, mut bl[1..129], mut br[1..129]) == raohe.STATUS_OK
+        assert warm_mix(mut b, c, mut bl[129..], mut br[129..]) == raohe.STATUS_OK
+        for j in 0..513 { assert al[j] == bl[j] && ar[j] == br[j] }
+    }
+    c[3] = std.f32.NAN
+    c[6] = std.f32.from_bits(0x7f800000)
+    c[9] = -std.f32.MAX
+    c[14] = std.f32.MAX
+    assert warm_mix(mut b, c, mut bl, mut br) == raohe.STATUS_OK
+    for j in 0..513 { assert bl[j].abs() <= 0.98 && br[j].abs() <= 0.98 }
+}
+
+priv fn energy(data: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for x in data { sum += x * x }
+    sum
+}
+
+test "heel and delayed splash trigger immediately, decay once per pulse, and rearm on release" {
+    let audio = raohe.audio.AudioEngine.new(24000, 177)
+    let c: [f32; 16] = [0.0; 16]
+    c[2] = -50.0
+    let l: [f32; 128] = [0.0; 128]
+    let r: [f32; 128] = [0.0; 128]
+    let _ = warm_mix(mut audio, c, mut l, mut r)
+    let baseline = energy(l)
+    c[8] = 1.0
+    let _ = warm_mix(mut audio, c, mut l, mut r)
+    let first = energy(l)
+    assert first > 12.0 * baseline && first > 0.05
+    for i in 0..10 { let _ = warm_mix(mut audio, c, mut l, mut r) }
+    assert energy(l) > 8.0 * baseline
+    for i in 0..50 { let _ = warm_mix(mut audio, c, mut l, mut r) }
+    assert energy(l) < 0.01 * first
+    c[8] = 0.0
+    let _ = warm_mix(mut audio, c, mut l, mut r)
+    c[8] = 1.0
+    let _ = warm_mix(mut audio, c, mut l, mut r)
+    assert energy(l) > 0.05
+}
+
+priv fn brightness(mut a: raohe.audio.AudioEngine, c: [f32]) -> f32 {
+    let l: [f32; 257] = [0.0; 257]
+    let r: [f32; 257] = [0.0; 257]
+    let high: f32 = 0.0
+    let total: f32 = 0.0
+    for j in 0..48 {
+        let _ = warm_mix(mut a, c, mut l, mut r)
+        if j < 32 { continue }
+        total += energy(l)
+        for i in 1..257 {
+            let diff = l[i] - l[i - 1]
+            high += diff * diff
+        }
+    }
+    high / total
+}
+
+test "shelter suppresses high frequencies, parasols sound distinct and the filter recovers" {
+    let audio = raohe.audio.AudioEngine.new(24000, 512)
+    let c: [f32; 16] = [0.0; 16]
+    c[6] = 1.0
+    let open = brightness(mut audio, c)
+    c[4] = 1.0
+    let tarp = brightness(mut audio, c)
+    c[5] = 1.0
+    let parasol = brightness(mut audio, c)
+    c[4] = 0.0
+    c[5] = 0.0
+    let clear = brightness(mut audio, c)
+    assert tarp < open * 0.45 && parasol > tarp && parasol < open * 0.7 && clear > tarp * 2.0
+}
+
+test "a recurring missed refresh triggers the tail threshold despite a fast mean" {
+    let q = QualityState.new(QualityOptions {})
+    for i in 0..24 {
+        let ms: f64 = if i % 4 == 0 { 24.0 } else { 12.0 }
+        let changed = sample_frame(mut q, (i + 1).to_f64() * 15.0, ms)
+        assert changed == (i == 23)
+    }
+    assert q.level == 1 && q.ms < 17.9 && q.p95 == 24.0
+}
+
+test "first portrait resize immediately frames the gate and a jump clears momentum" {
+    let w = WalkState.new()
+    walk_frame(mut w, InputSnapshot { width: 360, height: 720, keys: KEY_W }, 0.0)
+    assert w.fov == 96.5 && w.vz < 0.0
+    walk_frame(mut w, InputSnapshot { view: .Some(10) }, 0.0)
+    assert w.teleported && w.fov == 82.5 && w.vz == 0.0 && w.vx == 0.0
+}

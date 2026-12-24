@@ -1,0 +1,194 @@
+namespace raohe.world
+
+// Reference values were recorded from src/architecture.js and src/service.js
+// running with the same seed.
+
+priv struct ArchScene {
+    s: raohe.geometry.SceneBuilder
+    p: raohe.geometry.PrototypeIds
+}
+
+priv fn empty_scene() -> ArchScene {
+    let s = raohe.geometry.SceneBuilder.new()
+    let p = raohe.geometry.register_prototypes(mut s)
+    ArchScene { s, p }
+}
+
+priv fn street() -> ArchScene {
+    let w = empty_scene()
+    build_architecture(mut w.s, w.p, ARCH_SEED)
+    build_street_furniture(mut w.s, w.p, ARCH_SEED)
+    w
+}
+
+priv fn near(a: f32, b: f32) -> bool { (a - b).abs() < 0.0006 }
+
+priv fn lamp_is(l: raohe.geometry.Lamp, x: f32, y: f32, z: f32, color: u32, power: f32, radius: f32) -> bool {
+    near(l.x, x) && near(l.y, y) && near(l.z, z) && l.color == color && near(l.power, power) && near(l.radius, radius)
+}
+
+priv fn block_is(b: raohe.geometry.Block, x: f32, z: f32, w: f32, d: f32) -> bool {
+    near(b.x, x) && near(b.z, z) && near(b.w, w) && near(b.d, d)
+}
+
+priv fn finite_box(b: raohe.core.Aabb) -> bool {
+    b.min.x.is_finite() && b.min.y.is_finite() && b.min.z.is_finite() && b.max.x.is_finite() && b.max.y.is_finite() && b.max.z.is_finite()
+        && b.min.x <= b.max.x && b.min.y <= b.max.y && b.min.z <= b.max.z
+}
+
+priv fn check_mesh(mesh: raohe.geometry.MeshChunk, materials: u64) {
+    let count = mesh.vertex_count()
+    assert count > 0 && mesh.indices.len() > 0 && mesh.indices.len() % 3 == 0 && finite_box(mesh.bounds)
+    for i in mesh.indices { assert i < count }
+    for i in 0..count.to_u64() {
+        let at = i * raohe.core.VERTEX_BYTES
+        for axis in 0..3 { assert std.f32.from_bits(std.bytes.load_u32_le(mesh.vertices, at + axis * 4)).is_finite() }
+        assert std.bytes.load_u16_le(mesh.vertices, at + 20).to_u64() < materials
+    }
+}
+
+test "skipping ahead lands where stepping does" {
+    let rng = raohe.core.Rng.new(ARCH_SEED)
+    for _ in 0..1000 { let _ = rng.next_f32() }
+    assert arch_skip(ARCH_SEED, 1000) == rng.seed
+    assert arch_skip(ARCH_SEED, 0) == ARCH_SEED
+}
+
+test "lots, lamps, shelter and collision match the original street" {
+    let w = empty_scene()
+    build_architecture(mut w.s, w.p, ARCH_SEED)
+    assert w.s.lamps.len() == 276 && w.s.blocks.len() == 61 && w.s.roofs.len() == 46 && w.s.contacts.len() == 61
+    assert lamp_is(w.s.lamps[0], -4.57, 2.72, 0.88, 7962367, 1.83, 5.0)
+    assert lamp_is(w.s.lamps[14], 1.89, 4.07136, 0.0, 16727305, 1.75, 5.5)
+    assert lamp_is(w.s.lamps[15], -6.00582, 2.134, -3.68685, 16760960, 2.65, 3.2)
+    assert lamp_is(w.s.lamps[100], 5.438639, 2.211, -26.25446, 16767420, 1.39, 4.1)
+    assert lamp_is(w.s.lamps[200], 6.91, 2.211, 18.396535, 12967679, 1.39, 4.1)
+    assert lamp_is(w.s.lamps[275], 38.648, 2.211, 16.522, 16762749, 1.39, 4.1)
+    assert block_is(w.s.blocks[2], -10.685736, -3.68685, 9.935471, 3.5697)
+    assert block_is(w.s.blocks[30], 11.949, -19.261, 12.266, 0.34)
+    assert block_is(w.s.blocks[60], 41.695, 14.157, 4.75, 9.46)
+    assert near(w.s.roofs[1].y, 19.012453) && near(w.s.roofs[45].y, 12.643002)
+    // The two street lamps and the eight alley doors throw shadows.
+    assert w.s.fixtures.len() == 10 && w.s.occluders.len() > 200 && w.s.chunks.len() > 60
+}
+
+test "27 scooters and the alley stock stand where the original parks them" {
+    let w = empty_scene()
+    build_street_furniture(mut w.s, w.p, ARCH_SEED)
+    assert w.s.lamps.len() == 4 && w.s.fixtures.len() == 4
+    assert lamp_is(w.s.lamps[3], 7.5, 2.32, -43.51, 16756311, 1.34, 5.0)
+    // 75 originals, then twelve gas bottles and eight bins.
+    assert w.s.blocks.len() == 95 && w.s.contacts.len() == 195
+    assert block_is(w.s.blocks[0], -6.59, -20.38, 0.980474, 1.530161)
+    assert block_is(w.s.blocks[74], 11.107, -43.257, 0.317013, 0.317013)
+    assert near(w.s.contacts[0].x, -6.33666) && near(w.s.contacts[0].z, -19.842734)
+    let placed: [(str, u64); 9] = [
+        ("arch_scooter_shell", 27), ("arch_scooter_trim", 27), ("arch_scooter_fork", 27), ("arch_helmet", 10), ("arch_trolley", 6),
+        ("arch_grate", 31), ("arch_manhole", 11), ("arch_gas_bottle", 12), ("arch_meter", 12)
+    ]
+    for want in placed {
+        let id = w.s.find_prototype(want.0) ?? std.u32.MAX
+        assert id != std.u32.MAX
+        assert w.s.prototypes[id.to_u64()].instance_bounds.len() == want.1
+    }
+}
+
+test "every mesh is finite, indexed and bound to a material" {
+    let w = street()
+    let rows = w.s.materials.rows.len()
+    assert rows < 400
+    let vertices: u64 = 0
+    for c in w.s.chunks {
+        check_mesh(c, rows)
+        vertices += c.vertex_count().to_u64()
+        let blended = c.key.render_bucket == raohe.geometry.BUCKET_BLEND
+        assert !blended || c.key.pass_mask & raohe.geometry.PASS_SHADOW == 0
+    }
+    assert vertices > 300000
+    for p in w.s.prototypes {
+        check_mesh(p.mesh, rows)
+        for b in p.instance_bounds { assert finite_box(b) }
+    }
+    for b in w.s.occluders { assert finite_box(b) }
+    assert w.s.prototypes[w.p.sphere_impostor_bulb.to_u64()].instance_bounds.len() > 2500
+}
+
+test "materials stay inside the frozen texture tables" {
+    let w = street()
+    let used: Set<u32> = []
+    for m in w.s.materials.rows {
+        assert m.roughness >= 0.0 && m.roughness <= 1.0 && m.metallic >= 0.0 && m.metallic <= 1.0
+        assert m.porosity >= 0.0 && m.porosity <= 1.0 && m.opacity > 0.0 && m.opacity <= 1.0
+        match m.tex_source {
+            0 => { assert m.tex_layer < 24 || m.tex_layer == ARCH_UNTEXTURED }
+            1 => {
+                assert m.tex_layer.to_u64() < w.s.sign_jobs.len()
+                let _ = used.insert(m.tex_layer)
+            }
+            // Page 2, produce, lends its veins to the potted leaves.
+            _ => { assert m.tex_source == 2 && (m.tex_layer == 4 || (m.tex_layer == 2 && m.shader_mode == 3)) }
+        }
+    }
+    assert used.len() == w.s.sign_jobs.len()
+}
+
+test "sign ids index their jobs and lettering stays on the plate" {
+    let w = street()
+    let n = w.s.sign_jobs.len()
+    // The surface shader reads layers of 255 and up as untextured.
+    assert n > 60 && n < 160
+    let marquee = false
+    let ticker = false
+    for i in 0..n {
+        let job = w.s.sign_jobs[i]
+        assert job.id == i.to_u32() && job.width >= 64 && job.height >= 40 && !job.glyphs.is_empty()
+        for g in job.glyphs {
+            assert g.x > 0.0 && g.x < job.width.to_f32() && g.y > 0.0 && g.y < job.height.to_f32() && g.size > 8.0 && !g.text.is_empty()
+            if g.text == "Raohe St. Night Market" { marquee = true }
+            if g.text == "歡迎光臨" { ticker = true }
+        }
+    }
+    assert marquee && ticker
+}
+
+test "no lamp is buried in an opaque irradiance voxel" {
+    let w = street()
+    let grids = [raohe.lighting.Grid.desktop(), raohe.lighting.Grid.mobile()]
+    for g in grids {
+        let field = raohe.lighting.voxelize(g, w.s.occluders, [])
+        let step = g.spacing()
+        let inside: u64 = 0
+        for l in w.s.lamps {
+            let x = ((l.x - g.origin.x) / step.x).floor()
+            let y = ((l.y - g.origin.y) / step.y).floor()
+            let z = ((l.z - g.origin.z) / step.z).floor()
+            if x < 0.0 || y < 0.0 || z < 0.0 || x >= g.width.to_f32() || y >= g.height.to_f32() || z >= g.depth.to_f32() { continue }
+            inside += 1
+            assert field.opacity[g.index(x.to_u64(), y.to_u64(), z.to_u64())] == 0
+        }
+        assert inside > 150
+    }
+}
+
+test "fixtures point at downward lamps and builders leave no state behind" {
+    let w = street()
+    for f in w.s.fixtures { assert w.s.lamps[f.lamp_index.to_u64()].fixture }
+    let flagged: u64 = 0
+    for l in w.s.lamps { if l.fixture { flagged += 1 } }
+    assert flagged == w.s.fixtures.len() && flagged == 14
+    assert w.s.ao == 255 && w.s.tint == 255
+    let m = w.s.current_mat()
+    assert m.m[0] == 1.0 && m.m[12] == 0.0 && m.m[13] == 0.0 && m.m[14] == 0.0
+}
+
+test "the same seed builds the same bytes" {
+    let a = street()
+    let b = street()
+    assert a.s.chunks.len() == b.s.chunks.len() && a.s.materials.rows.len() == b.s.materials.rows.len()
+    for i in 0..a.s.chunks.len() {
+        let one = a.s.chunks[i].vertices
+        let two = b.s.chunks[i].vertices
+        assert a.s.chunks[i].key == b.s.chunks[i].key && one.len() == two.len()
+        for w in 0..one.len() / 4 { assert std.bytes.load_u32_le(one, w * 4) == std.bytes.load_u32_le(two, w * 4) }
+    }
+}

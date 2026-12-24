@@ -1,0 +1,57 @@
+namespace raohe.audio
+
+test "noise and independent impact loops use device rate and exact bank durations" {
+    let audio = AudioEngine.new(44100, 19)
+    assert audio.sample_rate == 44100
+    assert audio.banks.noise.len() == 207270
+    assert audio.banks.tarp_l.len() == 242991 && audio.banks.tarp_r.len() == 242991
+    assert audio.banks.boil.len() == 242991 && audio.banks.griddle.len() == 242991
+    let decorrelation: f32 = 0.0
+    for i in 0..1024 {
+        decorrelation += (audio.banks.tarp_l[i] - audio.banks.tarp_r[i]).abs()
+    }
+    assert decorrelation > 1.0
+}
+
+test "cubic limiter is monotonic, symmetric and rejects invalid PCM" {
+    let last: f32 = 0.0
+    for i in 0..4096 {
+        let x = i.to_f32() * 0.001
+        let out = limited(x)
+        assert out >= last && out <= 0.98 && out == -limited(-x)
+        last = out
+    }
+    assert limited(std.f32.MAX) == 0.98 && limited(std.f32.NAN) == 0.0
+    assert limited(std.f32.from_bits(0x7f800000)) == 0.0
+}
+
+test "sizzle, boil, fan and passing scooter reach the panned speaker" {
+    let audio = AudioEngine.new(16000, 28)
+    let l: [f32; 128] = [0.0; 128]
+    let r: [f32; 128] = [0.0; 128]
+    for voice in 0..4 {
+        let c: [f32; 16] = [0.0; 16]
+        c[2] = -55.0
+        if voice == 3 {
+            c[0] = 2.5
+            c[1] = 1.0
+            c[2] = 11.7
+            c[15] = 0.5
+        } else {
+            c[9 + 2 * voice] = if voice == 1 { 1.0 } else { -1.0 }
+            c[10 + 2 * voice] = 1.0
+        }
+        let left: f32 = 0.0
+        let right: f32 = 0.0
+        for j in 0..56 {
+            assert audio.mix(c, mut l, mut r) == raohe.STATUS_OK
+            if j < 40 { continue }
+            for i in 0..128 {
+                left += l[i] * l[i]
+                right += r[i] * r[i]
+            }
+        }
+        if voice == 1 { assert right > 2.0 * left }
+        else { assert left > 2.0 * right }
+    }
+}

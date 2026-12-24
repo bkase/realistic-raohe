@@ -2,7 +2,7 @@
   "name": "nightmarket-play",
   "version": "1.0.0",
   "private": true,
-  "description": "A walk through Taipei’s Raohe night market in the rain, rendered with Three.js and WebGL 2.",
+  "description": "A walk through Taipei’s Raohe night market in the rain, rendered with Blood and WebGL 2.",
   "scripts": {
     "test": "node tools/check.mjs",
     "dev": "vite",
@@ -13,9 +13,6 @@
     "deploy": "alchemy deploy --profile ${ALCHEMY_PROFILE:-personal} --stage prod"
   },
   "type": "module",
-  "dependencies": {
-    "three": "^0.180.0"
-  },
   "devDependencies": {
     "@alchemy.run/cloudflare": "^2.0.0-beta.87",
     "@alchemy.run/frontend-frameworks": "^2.0.0-beta.87",

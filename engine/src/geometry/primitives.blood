@@ -1,0 +1,500 @@
+namespace raohe.geometry
+
+priv fn quad_indices(mut chunk: MeshChunk, surface: Surface, a: u32, b: u32, c: u32, d: u32) {
+    chunk.triangle(surface, a, b, c)
+    chunk.triangle(surface, a, c, d)
+}
+
+priv fn flat_quad(mut chunk: MeshChunk, surface: Surface, a: raohe.core.Vec3, b: raohe.core.Vec3,
+                  c: raohe.core.Vec3, d: raohe.core.Vec3) {
+    let normal = raohe.core.cross(b.sub(a), d.sub(a))
+    let first = chunk.vertex(surface, a, normal, raohe.core.v2(0.0, 0.0))
+    let _ = chunk.vertex(surface, b, normal, raohe.core.v2(1.0, 0.0))
+    let _ = chunk.vertex(surface, c, normal, raohe.core.v2(1.0, 1.0))
+    let _ = chunk.vertex(surface, d, normal, raohe.core.v2(0.0, 1.0))
+    quad_indices(mut chunk, surface, first, first + 1, first + 2, first + 3)
+}
+
+priv fn flat_triangle(mut chunk: MeshChunk, surface: Surface, a: raohe.core.Vec3, b: raohe.core.Vec3, c: raohe.core.Vec3) {
+    let normal = raohe.core.cross(b.sub(a), c.sub(a))
+    let first = chunk.vertex(surface, a, normal, raohe.core.v2(0.0, 0.0))
+    let _ = chunk.vertex(surface, b, normal, raohe.core.v2(1.0, 0.0))
+    let _ = chunk.vertex(surface, c, normal, raohe.core.v2(0.5, 1.0))
+    chunk.triangle(surface, first, first + 1, first + 2)
+}
+
+/// Counterclockwise from the visible side, UV origin at a.
+pub fn add_quad(mut scene: SceneBuilder, a: raohe.core.Vec3, b: raohe.core.Vec3,
+                c: raohe.core.Vec3, d: raohe.core.Vec3, mat_id: u16) {
+    let (i, surface) = scene.chunk_for(a.add(b).add(c).add(d).scaled(0.25), mat_id)
+    flat_quad(mut scene.chunks[i], surface, a, b, c, d)
+}
+
+/// Two triangles facing local +Z, with a full [0,1] UV square for the bulb
+/// shader. Supply camera right/up in the transform for a billboard.
+pub fn add_bulb_impostor(mut scene: SceneBuilder, center: raohe.core.Vec3, radius: f32, mat_id: u16) {
+    if radius <= 0.0 { return }
+    let u = raohe.core.v3(radius, 0.0, 0.0)
+    let v = raohe.core.v3(0.0, radius, 0.0)
+    add_quad(mut scene, center.sub(u).sub(v), center.add(u).sub(v), center.add(u).add(v), center.sub(u).add(v), mat_id)
+}
+
+/// XZ plane facing +Y. Adjacent cells share all non-seam vertices.
+pub fn add_plane_grid(mut scene: SceneBuilder, center: raohe.core.Vec3, size: raohe.core.Vec2,
+                      cols: u32, rows: u32, mat_id: u16) {
+    if cols == 0 || rows == 0 || size.x <= 0.0 || size.y <= 0.0 { return }
+    let (i, surface) = scene.chunk_for(center, mat_id)
+    let normal = raohe.core.v3(0.0, 1.0, 0.0)
+    for y in 0..=rows.to_u64() {
+        let v = y.to_f32() / rows.to_f32()
+        for x in 0..=cols.to_u64() {
+            let u = x.to_f32() / cols.to_f32()
+            let pos = center.add(raohe.core.v3((u - 0.5) * size.x, 0.0, (0.5 - v) * size.y))
+            let d = scene.chunks[i].vertex(surface, pos, normal, raohe.core.v2(u, v))
+            if x > 0 && y > 0 {
+                quad_indices(mut scene.chunks[i], surface, d - cols - 2, d - cols - 1, d, d - 1)
+            }
+        }
+    }
+}
+
+pub fn add_box(mut scene: SceneBuilder, center: raohe.core.Vec3, size: raohe.core.Vec3, mat_id: u16) {
+    add_chamfer_box(mut scene, center, size, 0.0, mat_id)
+}
+
+/// Cut six inset faces, twelve 45-degree strips and eight triangular corners.
+/// Dimensions and bevel are in meters, typically 0.003–0.006 for a countertop.
+pub fn add_chamfer_box(mut scene: SceneBuilder, center: raohe.core.Vec3, size: raohe.core.Vec3,
+                       bevel: f32, mat_id: u16) {
+    let smallest = size.x.min(size.y).min(size.z)
+    if smallest <= 0.0 { return }
+    let radius = if scene.reduced && bevel < 0.012 { 0.0 } else { bevel.max(0.0).min(smallest * 0.499) }
+    let (index, surface) = scene.chunk_for(center, mat_id)
+    let axis = [raohe.core.v3(1.0, 0.0, 0.0), raohe.core.v3(0.0, 1.0, 0.0), raohe.core.v3(0.0, 0.0, 1.0)]
+    let half = [size.x * 0.5, size.y * 0.5, size.z * 0.5]
+    let inset = [half[0] - radius, half[1] - radius, half[2] - radius]
+    let signs: [f32; 2] = [-1.0, 1.0]
+    for i in 0..3 {
+        let j = (i + 1) % 3
+        let k = (i + 2) % 3
+        for si in signs {
+            let face = center.add(axis[i].scaled(half[i] * si))
+            let u = axis[j].scaled(inset[j])
+            let v = axis[k].scaled(inset[k] * si)
+            flat_quad(mut scene.chunks[index], surface, face.sub(u).sub(v), face.add(u).sub(v),
+                      face.add(u).add(v), face.sub(u).add(v))
+            if radius == 0.0 { continue }
+            for sj in signs {
+                // Reuse the face coordinates exactly, even far from the origin.
+                let a = face.add(axis[j].scaled(inset[j] * sj))
+                let b = center.add(axis[i].scaled(inset[i] * si)).add(axis[j].scaled(half[j] * sj))
+                let along = axis[k].scaled(inset[k] * si * sj)
+                flat_quad(mut scene.chunks[index], surface, a.sub(along), b.sub(along), b.add(along), a.add(along))
+            }
+        }
+    }
+    if radius == 0.0 { return }
+    for sx in signs {
+        for sy in signs {
+            for sz in signs {
+                let a = center.add(raohe.core.v3(half[0] * sx, inset[1] * sy, inset[2] * sz))
+                let b = center.add(raohe.core.v3(inset[0] * sx, half[1] * sy, inset[2] * sz))
+                let c = center.add(raohe.core.v3(inset[0] * sx, inset[1] * sy, half[2] * sz))
+                if sx * sy * sz > 0.0 {
+                    flat_triangle(mut scene.chunks[index], surface, a, b, c)
+                } else {
+                    flat_triangle(mut scene.chunks[index], surface, a, c, b)
+                }
+            }
+        }
+    }
+}
+
+// Duplicate the seam for UV interpolation but make both positions bit-identical.
+priv fn ring_angle(i: u64, segments: u32) -> (f32, f32) {
+    if i == segments { return (0.0, 1.0) }
+    (raohe.core.TAU * i.to_f32() / segments.to_f32()).sin_cos()
+}
+
+// Profile is (radius, height). Its outward normal in the radial plane is
+// (dy, -dr). Each ring references the previous one without a scratch mesh.
+priv fn lathe_ring(mut mesh: MeshChunk, surface: Surface, center: raohe.core.Vec3,
+                   point: raohe.core.Vec2, normal: raohe.core.Vec2, v: f32, segments: u32,
+                   connect: bool, previous_radius: f32) {
+    let first = mesh.vertex_count()
+    for j in 0..=segments.to_u64() {
+        let (s, c) = ring_angle(j, segments)
+        let pos = center.add(raohe.core.v3(point.x * c, point.y, point.x * s))
+        let n = raohe.core.v3(normal.x * c, normal.y, normal.x * s)
+        let _ = mesh.vertex(surface, pos, n, raohe.core.v2(j.to_f32() / segments.to_f32(), v))
+    }
+    if !connect { return }
+    for j in 0..segments.to_u64() {
+        let upper = first + j.to_u32()
+        let lower = upper - segments - 1
+        // A pole contributes one triangle per sector.
+        if point.x > 0.0 { mesh.triangle(surface, lower, upper, upper + 1) }
+        if previous_radius > 0.0 { mesh.triangle(surface, lower, upper + 1, lower + 1) }
+    }
+}
+
+/// Revolve (radius, height) about local Y, tracing the outside from bottom
+/// to top. Repeat a point for a sharp crease or return down the inside of
+/// the profile for a hollow vessel. Zero radius closes a cap.
+pub fn add_lathe(mut scene: SceneBuilder, center: raohe.core.Vec3, profile: [raohe.core.Vec2],
+                 segments: u32, mat_id: u16) {
+    if profile.len() < 2 || segments < 3 { return }
+    let (index, surface) = scene.chunk_for(center, mat_id)
+    let last = profile.len() - 1
+    for i in 0..profile.len() {
+        let p = profile[i]
+        let prev = if i > 0 { profile[i - 1] } else { p }
+        let next = if i < last { profile[i + 1] } else { p }
+        let normal = raohe.core.v2(next.y - prev.y, prev.x - next.x)
+        let join = p.x != prev.x || p.y != prev.y
+        lathe_ring(mut scene.chunks[index], surface, center, p, normal, i.to_f32() / last.to_f32(), segments, join, prev.x)
+    }
+}
+
+// Caps have radial UVs and a sharp rim. Share one center and one vertex
+// per sector, keeping the full vertical texture range for the side wall.
+priv fn disc(mut mesh: MeshChunk, surface: Surface, center: raohe.core.Vec3, radius: f32,
+             segments: u32, top: bool) {
+    let normal = raohe.core.v3(0.0, if top { 1.0 } else { -1.0 }, 0.0)
+    let first = mesh.vertex(surface, center, normal, raohe.core.v2(0.5, 0.5))
+    for j in 0..segments.to_u64() {
+        let (s, c) = ring_angle(j, segments)
+        let p = center.add(raohe.core.v3(radius * c, 0.0, radius * s))
+        let uv = raohe.core.v2(0.5 + 0.5 * c, 0.5 - 0.5 * normal.y * s)
+        let _ = mesh.vertex(surface, p, normal, uv)
+    }
+    for j in 0..segments.to_u64() {
+        let a = first + 1 + j.to_u32()
+        let b = first + 1 + (j.to_u32() + 1) % segments
+        if top { mesh.triangle(surface, first, b, a) } else { mesh.triangle(surface, first, a, b) }
+    }
+}
+
+priv fn tapered_body(mut scene: SceneBuilder, center: raohe.core.Vec3, radius: f32, upper: f32,
+                     height: f32, segments: u32, mat_id: u16) {
+    if radius <= 0.0 || height <= 0.0 || segments < 3 { return }
+    let (index, surface) = scene.chunk_for(center, mat_id)
+    let base = raohe.core.v2(radius, -0.5 * height)
+    let top = raohe.core.v2(upper, 0.5 * height)
+    let normal = raohe.core.v2(height, radius - upper)
+    disc(mut scene.chunks[index], surface, center.add(raohe.core.v3(0.0, base.y, 0.0)), radius, segments, false)
+    lathe_ring(mut scene.chunks[index], surface, center, base, normal, 0.0, segments, false, 0.0)
+    lathe_ring(mut scene.chunks[index], surface, center, top, normal, 1.0, segments, true, radius)
+    if upper > 0.0 {
+        disc(mut scene.chunks[index], surface, center.add(raohe.core.v3(0.0, top.y, 0.0)), upper, segments, true)
+    }
+}
+
+pub fn add_cylinder(mut scene: SceneBuilder, center: raohe.core.Vec3, radius: f32, height: f32,
+                    segments: u32, mat_id: u16) {
+    tapered_body(mut scene, center, radius, radius, height, segments, mat_id)
+}
+
+pub fn add_cone(mut scene: SceneBuilder, center: raohe.core.Vec3, radius: f32, height: f32,
+                segments: u32, mat_id: u16) {
+    tapered_body(mut scene, center, radius, 0.0, height, segments, mat_id)
+}
+
+pub fn add_sphere(mut scene: SceneBuilder, center: raohe.core.Vec3, radius: f32,
+                  segments: u32, rings: u32, mat_id: u16) {
+    if radius <= 0.0 || segments < 3 || rings < 2 { return }
+    let (index, surface) = scene.chunk_for(center, mat_id)
+    let previous_radius: f32 = 0.0
+    for i in 0..=rings.to_u64() {
+        let v = i.to_f32() / rings.to_f32()
+        let (s, c) = ((v - 0.5) * raohe.core.PI).sin_cos()
+        let r: f32 = if i == 0 || i == rings { 0.0 } else { c }
+        let point = raohe.core.v2(radius * r, radius * s)
+        lathe_ring(mut scene.chunks[index], surface, center, point, raohe.core.v2(r, s), v,
+                   segments, i != 0, previous_radius)
+        previous_radius = point.x
+    }
+}
+
+priv fn path_sample(path: [raohe.core.Vec3], sample: u64, steps: u64) -> raohe.core.Vec3 {
+    let i = sample / steps
+    let b = path[i]
+    if sample % steps == 0 { return b }
+    let a = if i == 0 { b } else { path[i - 1] }
+    let c = path[i + 1]
+    let d = if i + 2 < path.len() { path[i + 2] } else { c }
+    let t = (sample % steps).to_f32() / steps.to_f32()
+    // Uniform Catmull-Rom in Horner form.
+    let cubic = b.sub(c).scaled(3.0).add(d.sub(a))
+    let quadratic = a.scaled(2.0).sub(b.scaled(5.0)).add(c.scaled(4.0)).sub(d)
+    b.add(cubic.scaled(t).add(quadratic).scaled(t).add(c.sub(a)).scaled(0.5 * t))
+}
+
+priv fn initial_axis(tangent: raohe.core.Vec3) -> raohe.core.Vec3 {
+    let ref_axis = if tangent.y.abs() < 0.9 { raohe.core.v3(0.0, 1.0, 0.0) } else { raohe.core.v3(1.0, 0.0, 0.0) }
+    raohe.core.normalize(raohe.core.cross(ref_axis, tangent))
+}
+
+// Rotate by the shortest arc between successive tangents. This keeps a
+// stable seam through vertical runs and inflection points.
+priv fn transport(axis: raohe.core.Vec3, prev: raohe.core.Vec3, next: raohe.core.Vec3) -> raohe.core.Vec3 {
+    let cosine = raohe.core.dot(prev, next)
+    let u = axis
+    if cosine > -0.99999 {
+        let v = raohe.core.cross(prev, next)
+        let vx = raohe.core.cross(v, axis)
+        u = axis.add(vx).add(raohe.core.cross(v, vx).scaled(1.0 / (1.0 + cosine)))
+    }
+    raohe.core.normalize(u.sub(next.scaled(raohe.core.dot(u, next))))
+}
+
+/// Open tube. Use one step per span for a polyline, more for Catmull-Rom.
+/// Only the current frame is retained. Coincident samples produce no rings.
+pub fn add_tube(mut scene: SceneBuilder, path: [raohe.core.Vec3], radius: f32, segments: u32,
+                steps_per_span: u32, mat_id: u16) {
+    if path.len() < 2 || segments < 3 || radius <= 0.0 { return }
+    let steps = std.num.max(steps_per_span, 1).to_u64()
+    let last = (path.len() - 1) * steps
+    let bounds = raohe.core.Aabb.empty()
+    for p in path { bounds.include(p) }
+    let center = bounds.max.add(bounds.min).scaled(0.5)
+    if raohe.core.len(bounds.max.sub(bounds.min)) == 0.0 { return }
+    let (index, surface) = scene.chunk_for(center, mat_id)
+    let prev = path[0]
+    let tangent = raohe.core.Vec3 {}
+    let axis = raohe.core.Vec3 {}
+    let i: u64 = 0
+    while i <= last {
+        let point = path_sample(path, i, steps)
+        let next = i + 1
+        let delta = raohe.core.Vec3 {}
+        while next <= last {
+            delta = path_sample(path, next, steps).sub(point)
+            if raohe.core.dot(delta, delta) > 0.0 { break }
+            next += 1
+        }
+        let forward = raohe.core.normalize(delta)
+        let incoming = raohe.core.normalize(point.sub(prev))
+        let direction = raohe.core.normalize(incoming.add(forward))
+        if raohe.core.dot(direction, direction) == 0.0 { direction = forward }
+        axis = if i == 0 { initial_axis(direction) } else { transport(axis, tangent, direction) }
+        tangent = direction
+        let across = raohe.core.cross(tangent, axis)
+        let first = scene.chunks[index].vertex_count()
+        for j in 0..=segments.to_u64() {
+            let (sn, cs) = ring_angle(j, segments)
+            let normal = axis.scaled(cs).add(across.scaled(sn))
+            let position = point.add(normal.scaled(radius))
+            let uv = raohe.core.v2(j.to_f32() / segments.to_f32(), i.to_f32() / last.to_f32())
+            let _ = scene.chunks[index].vertex(surface, position, normal, uv)
+        }
+        if i != 0 {
+            for j in 0..segments.to_u64() {
+                let b = first + j.to_u32()
+                let a = b - segments - 1
+                quad_indices(mut scene.chunks[index], surface, a, a + 1, b + 1, b)
+            }
+        }
+        prev = point
+        i = next
+    }
+}
+
+/// Pull a point of the unit cube onto a rounded box. The higher the power the
+/// tighter its corners; 2 is a sphere.
+pub fn rounded(p: raohe.core.Vec3, power: f32) -> raohe.core.Vec3 {
+    p.scaled((p.x.abs().pow(power) + p.y.abs().pow(power) + p.z.abs().pow(power)).max(1e-9).pow(-1.0 / power))
+}
+
+/// A closed body from six grids. `shape` moves a point of the unit cube's skin
+/// and must accept points a little beyond an edge: normals are measured across
+/// it, so the seams stay smooth. Each side shows its own window of the texture,
+/// `zoom` of its width; above 1 a food photograph repeats mirrored. Only +Y
+/// uses `top`.
+pub fn add_solid(mut scene: SceneBuilder, center: raohe.core.Vec3, top: u16, side: u16, cuts: u64, zoom: f32, seed: f32,
+                 shape: (raohe.core.Vec3) -> raohe.core.Vec3) {
+    let n = if scene.reduced { std.num.max(cuts / 2, 2) } else { cuts }
+    let e: f32 = 0.5 / n.to_f32()
+    for f in 0..6 {
+        let x = raohe.core.v3(1.0, 0.0, 0.0)
+        let y = raohe.core.v3(0.0, 1.0, 0.0)
+        let z = raohe.core.v3(0.0, 0.0, 1.0)
+        // Out, right and up, with right cross up = out.
+        let (w, a, b) = match f {
+            0 => (x, z.scaled(-1.0), y)
+            1 => (x.scaled(-1.0), z, y)
+            2 => (y, x, z.scaled(-1.0))
+            3 => (y.scaled(-1.0), x, z)
+            4 => (z, x, y)
+            _ => (z.scaled(-1.0), x.scaled(-1.0), y)
+        }
+        let slide = seed * 0.618 + f.to_f32() * 0.387
+        let u0 = (slide - slide.floor()) * (if zoom < 1.0 { 1.0 - zoom } else { 1.0 })
+        let drop = slide * 2.71
+        let v0 = (drop - drop.floor()) * (if zoom < 1.0 { 1.0 - zoom } else { 1.0 })
+        let (index, surface) = scene.chunk_for(center, if f == 2 { top } else { side })
+        for j in 0..=n {
+            for i in 0..=n {
+                let s = i.to_f32() / n.to_f32()
+                let t = j.to_f32() / n.to_f32()
+                let p = w.add(a.scaled(2.0 * s - 1.0)).add(b.scaled(2.0 * t - 1.0))
+                let du = shape(p.add(a.scaled(e))).sub(shape(p.sub(a.scaled(e))))
+                let dv = shape(p.add(b.scaled(e))).sub(shape(p.sub(b.scaled(e))))
+                let c = scene.chunks[index].vertex(surface, center.add(shape(p)), raohe.core.cross(du, dv),
+                    raohe.core.v2(u0 + zoom * s, v0 + zoom * t))
+                if i == 0 || j == 0 { continue }
+                let d = c - n.to_u32() - 2
+                quad_indices(mut scene.chunks[index], surface, d, d + 1, c, c - 1)
+            }
+        }
+    }
+}
+
+@derive(Copy)
+pub struct PrototypeIds {
+    pub box_id: u32
+    pub sphere_impostor_bulb: u32
+    pub cylinder: u32
+    pub icosahedron: u32
+    pub octahedron: u32
+    pub stool: u32
+    pub lantern: u32
+    pub bottle: u32
+    pub bowl: u32
+    pub bun: u32
+    /// Smooth grain, drop or seed, one unit across.
+    pub pebble: u32
+    /// Slice of a hollow stalk around local Y.
+    pub ring: u32
+    /// Swollen, uneven cube for bites of fried food.
+    pub morsel: u32
+}
+
+priv fn prototype(mut scene: SceneBuilder, move name: str, emit: (mut SceneBuilder) -> ()) -> u32 {
+    if scene.find_prototype(name) is .Some(existing) { return existing }
+    let model = SceneBuilder.new()
+    model.reduced = scene.reduced
+    model.key.zone_z_bucket = 0
+    emit(mut model)
+    assert model.chunks.len() == 1
+    let mesh = model.chunks.pop() ?? MeshChunk.new(model.key)
+    scene.register_prototype(move name, move mesh)
+}
+
+priv fn ico(mut model: SceneBuilder) {
+    let a: f32 = 0.26286556
+    let b: f32 = 0.4253254
+    let points = [
+        raohe.core.v3(-a, b, 0.0), raohe.core.v3(a, b, 0.0), raohe.core.v3(-a, -b, 0.0), raohe.core.v3(a, -b, 0.0),
+        raohe.core.v3(0.0, -a, b), raohe.core.v3(0.0, a, b), raohe.core.v3(0.0, -a, -b), raohe.core.v3(0.0, a, -b),
+        raohe.core.v3(b, 0.0, -a), raohe.core.v3(b, 0.0, a), raohe.core.v3(-b, 0.0, -a), raohe.core.v3(-b, 0.0, a)
+    ]
+    let faces: [[u64; 3]; 20] = [
+        [0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11],
+        [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8],
+        [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9],
+        [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1]
+    ]
+    let (i, material) = model.chunk_for(raohe.core.Vec3 {}, 0)
+    for face in faces {
+        flat_triangle(mut model.chunks[i], material, points[face[0]], points[face[1]], points[face[2]])
+    }
+}
+
+priv fn octa(mut model: SceneBuilder) {
+    let corners = [raohe.core.v3(0.5, 0.0, 0.0), raohe.core.v3(0.0, 0.0, 0.5),
+                   raohe.core.v3(-0.5, 0.0, 0.0), raohe.core.v3(0.0, 0.0, -0.5)]
+    let (i, material) = model.chunk_for(raohe.core.Vec3 {}, 0)
+    for j in 0..4 {
+        let a = corners[j]
+        let b = corners[(j + 1) % 4]
+        flat_triangle(mut model.chunks[i], material, raohe.core.v3(0.0, 0.5, 0.0), b, a)
+        flat_triangle(mut model.chunks[i], material, raohe.core.v3(0.0, -0.5, 0.0), a, b)
+    }
+}
+
+/// Reusable local-space meshes with the instance material supplied by aInstMeta.
+/// Box and cylinder use unit dimensions. The bulb shader takes a radius
+/// from the X column length. Props are centered around local Y.
+pub fn register_prototypes(mut scene: SceneBuilder) -> PrototypeIds {
+    let origin = raohe.core.Vec3 {}
+    let box_id = prototype(mut scene, "box") { model =>
+        add_box(mut model, origin, raohe.core.v3(1.0, 1.0, 1.0), 0)
+    }
+    let sphere_impostor_bulb = prototype(mut scene, "sphere_impostor_bulb") { model =>
+        add_bulb_impostor(mut model, origin, 1.0, 0)
+    }
+    scene.prototypes[sphere_impostor_bulb.to_u64()].billboard = true
+    let cylinder = prototype(mut scene, "cylinder") { model =>
+        add_cylinder(mut model, origin, 0.5, 1.0, 12, 0)
+    }
+    let icosahedron = prototype(mut scene, "icosahedron", ico)
+    let octahedron = prototype(mut scene, "octahedron", octa)
+    let stool = prototype(mut scene, "stool") { model =>
+        add_chamfer_box(mut model, raohe.core.v3(0.0, 0.44, 0.0), raohe.core.v3(0.86, 0.12, 0.86), 0.025, 0)
+        let offsets: [f32; 2] = [-0.32, 0.32]
+        for x in offsets {
+            for z in offsets {
+                add_box(mut model, raohe.core.v3(x, -0.06, z), raohe.core.v3(0.1, 0.88, 0.1), 0)
+            }
+        }
+    }
+    let lantern = prototype(mut scene, "lantern") { model =>
+        add_lathe(mut model, origin, [
+            raohe.core.v2(0.0, -0.5), raohe.core.v2(0.2, -0.5), raohe.core.v2(0.21, -0.42),
+            raohe.core.v2(0.37, -0.33), raohe.core.v2(0.47, -0.18), raohe.core.v2(0.5, 0.0),
+            raohe.core.v2(0.47, 0.18), raohe.core.v2(0.37, 0.33), raohe.core.v2(0.21, 0.42),
+            raohe.core.v2(0.2, 0.5), raohe.core.v2(0.0, 0.5)
+        ], 16, 0)
+    }
+    let bottle = prototype(mut scene, "bottle") { model =>
+        add_lathe(mut model, origin, [
+            raohe.core.v2(0.0, -0.5), raohe.core.v2(0.13, -0.5), raohe.core.v2(0.15, -0.46),
+            raohe.core.v2(0.15, 0.09), raohe.core.v2(0.14, 0.16), raohe.core.v2(0.065, 0.25),
+            raohe.core.v2(0.055, 0.42), raohe.core.v2(0.065, 0.44), raohe.core.v2(0.065, 0.5),
+            raohe.core.v2(0.0, 0.5)
+        ], 12, 0)
+    }
+    let bowl = prototype(mut scene, "bowl") { model =>
+        add_lathe(mut model, origin, [
+            raohe.core.v2(0.0, -0.25), raohe.core.v2(0.21, -0.25), raohe.core.v2(0.24, -0.2),
+            raohe.core.v2(0.39, -0.11), raohe.core.v2(0.49, 0.1), raohe.core.v2(0.5, 0.21),
+            raohe.core.v2(0.49, 0.23), raohe.core.v2(0.47, 0.21), raohe.core.v2(0.45, 0.1),
+            raohe.core.v2(0.35, -0.09), raohe.core.v2(0.18, -0.18), raohe.core.v2(0.0, -0.18)
+        ], 16, 0)
+    }
+    let bun = prototype(mut scene, "bun") { model =>
+        add_lathe(mut model, origin, [
+            raohe.core.v2(0.0, -0.31), raohe.core.v2(0.34, -0.31), raohe.core.v2(0.47, -0.19),
+            raohe.core.v2(0.5, -0.06), raohe.core.v2(0.45, 0.12), raohe.core.v2(0.29, 0.26),
+            raohe.core.v2(0.12, 0.32), raohe.core.v2(0.0, 0.3)
+        ], 12, 0)
+    }
+    let pebble = prototype(mut scene, "pebble") { model =>
+        add_solid(mut model, origin, 0, 0, 2, 1.0, 0.0) { c => rounded(c, 2.0).scaled(0.5) }
+    }
+    let ring = prototype(mut scene, "ring") { model =>
+        add_lathe(mut model, origin, [
+            raohe.core.v2(0.31, 0.0), raohe.core.v2(0.33, -0.42), raohe.core.v2(0.41, -0.5), raohe.core.v2(0.49, -0.42),
+            raohe.core.v2(0.5, 0.0), raohe.core.v2(0.49, 0.42), raohe.core.v2(0.41, 0.5), raohe.core.v2(0.33, 0.42),
+            raohe.core.v2(0.31, 0.0)
+        ], 12, 0)
+    }
+    let morsel = prototype(mut scene, "morsel") { model =>
+        add_solid(mut model, origin, 0, 0, 5, 0.7, 0.3) { c =>
+            let d = rounded(c, 4.6)
+            let swell = 0.5 + 0.035 * (d.x * 3.1 + 1.7 * (d.y * 2.3).sin()).sin() * (d.z * 3.4 + 0.6).cos()
+            d.scaled(swell)
+        }
+    }
+    // Food and place settings are centimetres across. Keep the silhouette
+    // of furniture and luminous lanterns visible beyond the counter.
+    for id in [box_id, cylinder, bottle, bowl, bun, morsel] {
+        scene.prototypes[id.to_u64()].mesh.key.lod_tier = 2
+    }
+    for id in [icosahedron, octahedron, pebble, ring] {
+        scene.prototypes[id.to_u64()].mesh.key.lod_tier = 3
+    }
+    scene.prototypes[stool.to_u64()].mesh.key.lod_tier = 1
+    PrototypeIds { box_id, sphere_impostor_bulb, cylinder, icosahedron, octahedron, stool, lantern, bottle, bowl, bun, pebble, ring, morsel }
+}

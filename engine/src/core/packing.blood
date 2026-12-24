@@ -1,0 +1,65 @@
+namespace raohe.core
+
+pub const VERTEX_BYTES: u64 = 24
+pub const INSTANCE_BYTES: u64 = 64
+
+/// Binary16 with round-to-nearest, ties-to-even. Keep this integer-only
+/// because the freestanding wasm32 runtime has no __truncsfhf2.
+pub fn f32_to_f16(value: f32) -> u16 {
+    let bits = value.to_bits()
+    let sign = ((bits >> 16) & 0x8000).to_u16()
+    let mag = bits & 0x7fffffff
+    if mag > 0x7f800000 { return sign | 0x7e00 }
+    if mag >= 0x47800000 { return sign | 0x7c00 }
+    if mag >= 0x38800000 {
+        let rounded = mag - 0x38000000 + 0xfff + ((mag >> 13) & 1)
+        return sign | (rounded >> 13).to_u16()
+    }
+    if mag <= 0x33000000 { return sign }
+    let shift = 126 - (mag >> 23)
+    let mantissa = (mag & 0x7fffff) | 0x800000
+    let bias = (1u32 << (shift - 1)) - 1 + ((mantissa >> shift) & 1)
+    sign | ((mantissa + bias) >> shift).to_u16()
+}
+
+priv fn sign_nonzero(x: f32) -> f32 { if x < 0.0 { -1.0 } else { 1.0 } }
+
+pub fn oct_encode_snorm16(n: Vec3) -> (i16, i16) {
+    let sum = n.x.abs() + n.y.abs() + n.z.abs()
+    if sum == 0.0 { return (0, 0) }
+    let x = n.x / sum
+    let y = n.y / sum
+    if n.z < 0.0 {
+        let old_x = x
+        x = (1.0 - y.abs()) * sign_nonzero(x)
+        y = (1.0 - old_x.abs()) * sign_nonzero(y)
+    }
+    ((x * 32767.0).round().to_i16(), (y * 32767.0).round().to_i16())
+}
+
+pub fn pack_u8_norm(x: f32) -> u8 { (clamp(x, 0.0, 1.0) * 255.0).round().to_u8() }
+
+pub fn pack_vertex_24(pos: Vec3, norm: Vec3, uv: Vec2, mat_id: u16, ao: u8, tint: u8, mut out: std.bytes.Bytes) {
+    let (nx, ny) = oct_encode_snorm16(norm)
+    out.push_u32_le(pos.x.to_bits())
+    out.push_u32_le(pos.y.to_bits())
+    out.push_u32_le(pos.z.to_bits())
+    out.push_u16_le(nx.to_u16())
+    out.push_u16_le(ny.to_u16())
+    out.push_u16_le(f32_to_f16(uv.x))
+    out.push_u16_le(f32_to_f16(uv.y))
+    out.push_u16_le(mat_id)
+    out.push_byte(ao)
+    out.push_byte(tint)
+}
+
+/// The shader uses dot(row, vec4(position, 1)) and reads numeric metadata.
+pub fn pack_instance_64(m: Mat4, mat_id: u16, tint: f32, emissive_scale: f32, flags: u32, mut out: std.bytes.Bytes) {
+    for row in 0..3 {
+        for col in 0..4 { out.push_u32_le(m.m[col * 4 + row].to_bits()) }
+    }
+    out.push_u32_le(mat_id.to_f32().to_bits())
+    out.push_u32_le(tint.to_bits())
+    out.push_u32_le(emissive_scale.to_bits())
+    out.push_u32_le(flags.to_f32().to_bits())
+}

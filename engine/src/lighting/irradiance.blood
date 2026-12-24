@@ -1,0 +1,465 @@
+namespace raohe.lighting
+
+/// X-major GPU volumes. Per channel, the shader consumes (2*L1x, 2*L1y,
+/// 2*L1z, L0) in binary16, where L0 is mean incident radiance. light_table
+/// has lamps.len()+1 columns, row 0 = xyz/radius, row 1 = linear RGB/power.
+/// Column zero and light ID zero are empty. ShadowAtlas owns dynamic slots.
+pub struct Irradiance {
+    pub grid: Grid
+    pub sh_r: Vec<u16>
+    pub sh_g: Vec<u16>
+    pub sh_b: Vec<u16>
+    pub sky: Vec<u8>
+    pub light_ids: Vec<u16>
+    pub light_table: Vec<f32>
+}
+
+// Each colour is four contiguous scalar planes in L0, X, Y, Z order.
+// Surface cells temporarily store total incident energy and its direction.
+priv struct Channels {
+    r: Vec<f32>
+    g: Vec<f32>
+    b: Vec<f32>
+}
+
+priv struct Emitter {
+    cell: raohe.core.Vec3
+    energy: raohe.core.Vec3
+    brightness: f32
+    radius2: f32
+    x0: u64
+    x1: u64
+    y0: u64
+    y1: u64
+    z0: u64
+    z1: u64
+}
+
+// Pendants and tubes already have a high source luminance. The remaining
+// lamps stand in for emissive signs and lanterns, five times brighter in
+// secondary passes. Match the shader's per-channel HDR ceiling.
+priv fn gi_energy(lamp: raohe.geometry.Lamp, rgb: raohe.core.Vec3) -> raohe.core.Vec3 {
+    let p = lamp.power.max(0.0) * (if lamp.fixture { 1.57 } else { 5.0 })
+    raohe.core.v3((rgb.x * p).min(24.0), (rgb.y * p).min(24.0), (rgb.z * p).min(24.0))
+}
+
+priv fn prepare_lights(g: Grid, lamps: [raohe.geometry.Lamp], mut table: [f32]) -> Vec<Emitter> {
+    let emitters = Vec.with_capacity<Emitter>(lamps.len())
+    let step = g.spacing()
+    for i in 0..lamps.len() {
+        let l = lamps[i]
+        let rgb = raohe.core.hex_to_linear_rgb(l.color)
+        let p = 4 * (i + 1)
+        let c = 4 * (lamps.len() + 1) + p
+        table[p] = l.x
+        table[p + 1] = l.y
+        table[p + 2] = l.z
+        table[p + 3] = l.radius
+        table[c] = rgb.x
+        table[c + 1] = rgb.y
+        table[c + 2] = rgb.z
+        table[c + 3] = l.power
+        let pos = raohe.core.v3((l.x - g.origin.x) / step.x, (l.y - g.origin.y) / step.y, (l.z - g.origin.z) / step.z)
+        let r = l.radius.clamp(0.0, 11.0)
+        let (x0, x1) = interval(pos.x - r / step.x, pos.x + r / step.x, g.width)
+        let (y0, y1) = interval(pos.y - r / step.y, pos.y + r / step.y, g.height)
+        let (z0, z1) = interval(pos.z - r / step.z, pos.z + r / step.z, g.depth)
+        let power = l.power * (if l.fixture { 1.57 } else { 1.0 })
+        emitters.push(Emitter {
+            cell: pos, energy: gi_energy(l, rgb),
+            brightness: power * (0.3 * rgb.x + 0.5 * rgb.y + 0.2 * rgb.z),
+            radius2: r * r, x0, x1, y0, y1, z0, z1
+        })
+    }
+    emitters
+}
+
+// Traverse voxel boundaries in ray order. Neither endpoint occludes itself.
+// At an edge/corner, advance all tied axes together. This visits a partially
+// transparent canopy just once even on a shallow ray.
+priv fn transmission(g: Grid, opacity: [u8], x: u64, y: u64, z: u64, delta: raohe.core.Vec3,
+                     target: raohe.core.Vec3) -> f32 {
+    let width = g.width.to_i32()
+    let height = g.height.to_i32()
+    let depth = g.depth.to_i32()
+    let ix = x.to_i32()
+    let iy = y.to_i32()
+    let iz = z.to_i32()
+    let ex = target.x.floor().to_i32()
+    let ey = target.y.floor().to_i32()
+    let ez = target.z.floor().to_i32()
+    let sx: i32 = if delta.x < 0.0 { -1 } else { 1 }
+    let sy: i32 = if delta.y < 0.0 { -1 } else { 1 }
+    let sz: i32 = if delta.z < 0.0 { -1 } else { 1 }
+    let dx = 1.0 / delta.x.abs().max(0.0000001)
+    let dy = 1.0 / delta.y.abs().max(0.0000001)
+    let dz = 1.0 / delta.z.abs().max(0.0000001)
+    let tx = dx * 0.5
+    let ty = dy * 0.5
+    let tz = dz * 0.5
+    let visibility: f32 = 1.0
+    loop {
+        let next = tx.min(ty).min(tz)
+        if next >= 1.0 { break }
+        if tx == next {
+            ix += sx
+            tx += dx
+        }
+        if ty == next {
+            iy += sy
+            ty += dy
+        }
+        if tz == next {
+            iz += sz
+            tz += dz
+        }
+        if ix == ex && iy == ey && iz == ez { break }
+        if ix < 0 || iy < 0 || iz < 0 || ix >= width || iy >= height || iz >= depth { break }
+        // Use one 32-bit address expression in this inner loop. Even
+        // the desktop grid has only 1,009,184 cells.
+        let a = opacity[((iz * height + iy) * width + ix).to_u64()]
+        if a != 0 {
+            if a == 255 { return 0.0 }
+            visibility *= 1.0 - a.to_f32() / 255.0
+        }
+    }
+    visibility
+}
+
+@inline
+priv fn attenuation(visibility: f32, distance2: f32, radius2: f32) -> f32 {
+    let window = 1.0 - distance2 / radius2
+    visibility * window * window / (distance2 + 0.26)
+}
+
+@derive(Copy)
+priv struct Hit {
+    id: u16 = 0
+    score: f32 = 0.0
+    gain: f32 = 0.0
+}
+
+// Stable ties prefer earlier lamp IDs. The return value is exactly the
+// contribution leaving the four-light set, including a displaced old winner.
+priv fn rank_light(mut hits: [Hit], base: u64, hit: Hit) -> Hit {
+    let last = hits[base + 3]
+    if hit.score <= 0.009 || hit.score <= last.score { return hit }
+    let j = base + 3
+    while j > base && hit.score > hits[j - 1].score {
+        hits[j] = hits[j - 1]
+        j -= 1
+    }
+    hits[j] = hit
+    last
+}
+
+@inline
+priv fn add_sh(mut plane: [f32], n: u64, i: u64, e: f32, dir: raohe.core.Vec3) {
+    plane[i] += e
+    plane[n + i] += e * dir.x
+    plane[2 * n + i] += e * dir.y
+    plane[3 * n + i] += e * dir.z
+}
+
+priv fn splat(field: Voxels, emitters: [Emitter], mut ids: [u16], mut sh: Channels) {
+    let g = field.grid
+    let n = g.cells()
+    let step = g.spacing()
+    let size = g.width * g.height
+    // One depth slice of ranking state. No per-voxel list of all lights.
+    let hits = Vec.filled<Hit>(4 * size, Hit {})
+    for z in 0..g.depth {
+        for j in 0..emitters.len() {
+            let e = emitters[j]
+            if z < e.z0 || z >= e.z1 || e.brightness <= 0.0 || e.radius2 == 0.0 { continue }
+            let dz = e.cell.z - (z.to_f32() + 0.5)
+            let wz = dz * step.z
+            for y in e.y0..e.y1 {
+                let dy = e.cell.y - (y.to_f32() + 0.5)
+                let wy = dy * step.y
+                let yz2 = wy * wy + wz * wz
+                if yz2 >= e.radius2 { continue }
+                for x in e.x0..e.x1 {
+                    let dx = e.cell.x - (x.to_f32() + 0.5)
+                    let wx = dx * step.x
+                    let d2 = wx * wx + yz2
+                    if d2 >= e.radius2 { continue }
+                    let vis = transmission(g, field.opacity, x, y, z, raohe.core.v3(dx, dy, dz), e.cell)
+                    if vis == 0.0 { continue }
+                    let gain = attenuation(vis, d2, e.radius2)
+                    let k = y * g.width + x
+                    let i = z * size + k
+                    // Keep light filtered by fabric in the residual. The
+                    // direct shader has no per-voxel transmission term.
+                    let hit = Hit { id: (j + 1).to_u16(), score: if vis == 1.0 { gain * e.brightness } else { 0.0 }, gain }
+                    let spill = rank_light(mut hits, 4 * k, hit)
+                    if field.opacity[i] != 0 {
+                        // All lamps drive bounce one, including the exact four.
+                        let dir = raohe.core.normalize(raohe.core.v3(wx, wy, wz))
+                        add_sh(mut sh.r, n, i, gain * e.energy.x, dir)
+                        add_sh(mut sh.g, n, i, gain * e.energy.y, dir)
+                        add_sh(mut sh.b, n, i, gain * e.energy.z, dir)
+                    } else if spill.id != 0 {
+                        let src = emitters[spill.id.to_u64() - 1]
+                        let dir = raohe.core.normalize(raohe.core.v3(
+                            (src.cell.x - x.to_f32() - 0.5) * step.x,
+                            (src.cell.y - y.to_f32() - 0.5) * step.y,
+                            (src.cell.z - z.to_f32() - 0.5) * step.z))
+                        add_sh(mut sh.r, n, i, spill.gain * src.energy.x, dir)
+                        add_sh(mut sh.g, n, i, spill.gain * src.energy.y, dir)
+                        add_sh(mut sh.b, n, i, spill.gain * src.energy.z, dir)
+                    }
+                }
+            }
+        }
+        for j in 0..4 * size {
+            ids[z * 4 * size + j] = hits[j].id
+            hits[j] = Hit {}
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Sweep {
+    length: u64
+    stride: u64
+    pitch: u64
+    moment: u64
+}
+
+// Y and Z use contiguous SIMD loads. X gathers four independent rows.
+// No lane ever reads a value just written by a neighbouring lane.
+@inline
+priv fn read4(a: [f32], i: u64, pitch: u64) -> simd<f32, 4> {
+    if pitch == 1 { return std.simd.f32x4.load_slice(a, i) }
+    std.simd.f32x4.from_array([a[i], a[i + pitch], a[i + 2 * pitch], a[i + 3 * pitch]])
+}
+
+@inline
+priv fn write4(mut a: [f32], i: u64, pitch: u64, v: simd<f32, 4>) {
+    if pitch == 1 {
+        std.simd.f32x4.store_slice(v, mut a, i)
+        return
+    }
+    let lanes = std.simd.f32x4.to_array(v)
+    a[i] = lanes[0]
+    a[i + pitch] = lanes[1]
+    a[i + 2 * pitch] = lanes[2]
+    a[i + 3 * pitch] = lanes[3]
+}
+
+priv fn scan4(mut sh: [f32], flux: [f32], trans: [f32], s: Sweep, base: u64, reverse: bool) {
+    let zero = std.simd.f32x4.splat(0.0)
+    let carry = zero
+    let previous = zero
+    // Incident directions point back at the source.
+    let sign = std.simd.f32x4.splat(if reverse { 1.0 } else { -1.0 })
+    for j in 0..s.length {
+        let step = if reverse { s.length - 1 - j } else { j }
+        let i = base + step * s.stride
+        let t = read4(trans, i, s.pitch)
+        // Adjacent opaque cells share no exposed face. Letting them exchange
+        // light would conduct a second bounce through the inside of a wall.
+        carry = std.simd.f32x4.select(std.simd.f32x4.max(previous, t) > zero, carry, zero)
+        previous = t
+        let l0 = read4(sh, i, s.pitch) + carry
+        let l1 = read4(sh, i + s.moment, s.pitch) + carry * sign
+        write4(mut sh, i, s.pitch, l0)
+        write4(mut sh, i + s.moment, s.pitch, l1)
+        let outgoing = read4(flux, i, s.pitch) - sign * read4(flux, i + trans.len(), s.pitch)
+        carry = carry * t + outgoing
+    }
+}
+
+// Also used as an independent scalar reference for the complete solve.
+priv fn scan1(mut sh: [f32], flux: [f32], trans: [f32], s: Sweep, base: u64, reverse: bool) {
+    let carry: f32 = 0.0
+    let previous: f32 = 0.0
+    let sign: f32 = if reverse { 1.0 } else { -1.0 }
+    for j in 0..s.length {
+        let step = if reverse { s.length - 1 - j } else { j }
+        let i = base + step * s.stride
+        if previous == 0.0 && trans[i] == 0.0 { carry = 0.0 }
+        previous = trans[i]
+        sh[i] += carry
+        sh[i + s.moment] += carry * sign
+        let outgoing = flux[i] - sign * flux[i + trans.len()]
+        carry = carry * trans[i] + outgoing
+    }
+}
+
+priv fn sweep_lines(mut sh: [f32], flux: [f32], trans: [f32], s: Sweep, base: u64, count: u64, vectorized: bool) {
+    let line: u64 = 0
+    if vectorized {
+        while line + 4 <= count {
+            let start = base + line * s.pitch
+            scan4(mut sh, flux, trans, s, start, false)
+            scan4(mut sh, flux, trans, s, start, true)
+            line += 4
+        }
+    }
+    while line < count {
+        let start = base + line * s.pitch
+        scan1(mut sh, flux, trans, s, start, false)
+        scan1(mut sh, flux, trans, s, start, true)
+        line += 1
+    }
+}
+
+// Only surfaces re-emit diffuse light. Freeze outgoing flux before the
+// first sweep so all six directions see the same previous bounce.
+priv fn bounce(field: Voxels, mut sh: [f32], mut flux: [f32], trans: [f32], vectorized: bool) {
+    let g = field.grid
+    let n = g.cells()
+    for i in 0..n {
+        if field.opacity[i] == 0 { continue }
+        // Split the reflected power across three opposing pairs. The first
+        // moment biases each pair toward the lit side of the surface, so a
+        // lamp normal to a thin wall does not also illuminate its back.
+        let energy = sh[i]
+        let reflected = energy.min(6.0) * field.albedo[i] * (field.opacity[i].to_f32() / 255.0)
+        flux[i] = reflected / 6.0
+        let factor = flux[i] / energy.max(0.0000001)
+        for axis in 1..4 { sh[axis * n + i] *= factor }
+        sh[i] = 0.0
+    }
+    let plane = g.width * g.height
+    let axes = [
+        Sweep { length: g.width, stride: 1, pitch: g.width, moment: n },
+        Sweep { length: g.height, stride: g.width, pitch: 1, moment: 2 * n },
+        Sweep { length: g.depth, stride: plane, pitch: 1, moment: 3 * n }
+    ]
+    for axis in 0..3 {
+        let s = axes[axis]
+        // The second scratch plane holds only the active axis. Release
+        // that moment in sh for this bounce's new incident light.
+        for i in 0..n {
+            if field.opacity[i] == 0 { continue }
+            flux[n + i] = sh[s.moment + i].clamp(-flux[i], flux[i])
+            sh[s.moment + i] = 0.0
+        }
+        if axis == 2 {
+            sweep_lines(mut sh, flux, trans, s, 0, plane, vectorized)
+        } else {
+            let count = if axis == 0 { g.height } else { g.width }
+            for k in 0..g.depth { sweep_lines(mut sh, flux, trans, s, k * plane, count, vectorized) }
+        }
+    }
+}
+
+priv struct Clusters {
+    ids: Vec<u16>
+    emitters: Vec<Emitter>
+}
+
+// A residual at a neighbouring cell can be a winner here (e.g. beneath
+// translucent fabric). Remove just that direct contribution, leaving both
+// bounces intact. Retrace only mismatched IDs to avoid a second full volume.
+priv fn remove_direct(field: Voxels, e: Emitter, i: u64, channel: u64, mut v: [f32; 4]) {
+    let g = field.grid
+    let x = i % g.width
+    let y = (i / g.width) % g.height
+    let z = i / (g.width * g.height)
+    let step = g.spacing()
+    let delta = e.cell.sub(raohe.core.v3(x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5))
+    let d = raohe.core.v3(delta.x * step.x, delta.y * step.y, delta.z * step.z)
+    let d2 = d.x * d.x + (d.y * d.y + d.z * d.z)
+    if d2 >= e.radius2 { return }
+    let vis = transmission(g, field.opacity, x, y, z, delta, e.cell)
+    if vis == 0.0 { return }
+    let gain = attenuation(vis, d2, e.radius2)
+    let energy = if channel == 0 { e.energy.x } else if channel == 1 { e.energy.y } else { e.energy.z }
+    let dir = raohe.core.normalize(d)
+    v[0] -= gain * energy
+    v[1] -= gain * energy * dir.x
+    v[2] -= gain * energy * dir.y
+    v[3] -= gain * energy * dir.z
+}
+
+// Pull from open neighbours only. This is one dilation, independent of
+// traversal order. The interior of a thick wall stays dark.
+priv fn dilated(field: Voxels, clusters: Clusters, sh: [f32], channel: u64, i: u64) -> [f32; 4] {
+    let g = field.grid
+    let n = g.cells()
+    let plane = g.width * g.height
+    let x = i % g.width
+    let y = (i / g.width) % g.height
+    let adjacent = [i; 6]
+    if x > 0 { adjacent[0] = i - 1 }
+    if x + 1 < g.width { adjacent[1] = i + 1 }
+    if y > 0 { adjacent[2] = i - g.width }
+    if y + 1 < g.height { adjacent[3] = i + g.width }
+    if i >= plane { adjacent[4] = i - plane }
+    if i + plane < n { adjacent[5] = i + plane }
+    let sum: [f32; 4] = [0.0; 4]
+    let count: u64 = 0
+    for cell in adjacent {
+        if field.opacity[cell] != 0 { continue }
+        count += 1
+        if sh[cell] == 0.0 { continue }
+        let v = [sh[cell], sh[n + cell], sh[2 * n + cell], sh[3 * n + cell]]
+        let k = cell * 4
+        for j in 0..4 {
+            let id = clusters.ids[4 * i + j]
+            if id == 0 { break }
+            if clusters.ids[k] == id || clusters.ids[k + 1] == id
+                || clusters.ids[k + 2] == id || clusters.ids[k + 3] == id { continue }
+            remove_direct(field, clusters.emitters[id.to_u64() - 1], cell, channel, mut v)
+        }
+        if v[0] > 0.0 {
+            for j in 0..4 { sum[j] += v[j] }
+        }
+    }
+    if count > 1 {
+        let inv = 1.0 / count.to_f32()
+        for j in 0..4 { sum[j] *= inv }
+    }
+    sum
+}
+
+priv fn finish_channel(field: Voxels, clusters: Clusters, channel: u64, move sh: Vec<f32>,
+                       mut flux: [f32], trans: [f32], vectorized: bool) -> Vec<u16> {
+    let n = field.grid.cells()
+    for pass in 0..2 { bounce(field, mut sh, mut flux, trans, vectorized) }
+    let packed = Vec.with_capacity<u16>(4 * n)
+    let mean: f32 = 0.25 * std.f32.INV_PI
+    for i in 0..n {
+        let v = if field.opacity[i] == 0 {
+            [sh[i], sh[n + i], sh[2 * n + i], sh[3 * n + i]]
+        } else {
+            dilated(field, clusters, sh, channel, i)
+        }
+        packed.push(raohe.core.f32_to_f16(v[1] * (2.0 * mean)))
+        packed.push(raohe.core.f32_to_f16(v[2] * (2.0 * mean)))
+        packed.push(raohe.core.f32_to_f16(v[3] * (2.0 * mean)))
+        packed.push(raohe.core.f32_to_f16(v[0] * mean))
+    }
+    packed
+}
+
+priv fn solve_field(move field: Voxels, lamps: [raohe.geometry.Lamp], vectorized: bool) -> Irradiance {
+    assert lamps.len() <= 65535
+    let grid = field.grid
+    let n = grid.cells()
+    assert n <= std.i32.MAX.to_u64()
+    let ids = Vec.filled<u16>(4 * n, 0)
+    let table = Vec.filled<f32>(8 * (lamps.len() + 1), 0.0)
+    let emitters = prepare_lights(grid, lamps, mut table)
+    let sh = Channels { r: Vec.filled(4 * n, 0.0), g: Vec.filled(4 * n, 0.0), b: Vec.filled(4 * n, 0.0) }
+    splat(field, emitters, mut ids, mut sh)
+    let clusters = Clusters { ids, emitters }
+    // Reuse the same scratch planes across all six sweeps, both
+    // bounces and all colours. Release each f32 channel as it is packed.
+    let flux = Vec.filled<f32>(2 * n, 0.0)
+    let trans = Vec.with_capacity<f32>(n)
+    for a in field.opacity { trans.push(0.8 * (1.0 - a.to_f32() / 255.0)) }
+    let sh_r = finish_channel(field, clusters, 0, move sh.r, mut flux, trans, vectorized)
+    let sh_g = finish_channel(field, clusters, 1, move sh.g, mut flux, trans, vectorized)
+    let sh_b = finish_channel(field, clusters, 2, move sh.b, mut flux, trans, vectorized)
+    Irradiance { grid, sh_r, sh_g, sh_b, sky: field.sky, light_ids: clusters.ids, light_table: table }
+}
+
+pub fn solve_irradiance(grid: Grid, occluders: [raohe.core.Aabb], roofs: [raohe.geometry.Roof],
+                        lamps: [raohe.geometry.Lamp]) -> Irradiance {
+    solve_field(move voxelize(grid, occluders, roofs), lamps, true)
+}

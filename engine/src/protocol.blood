@@ -1,0 +1,206 @@
+namespace raohe
+
+/// All offsets and sizes on the wire are little-endian byte counts relative
+/// to word zero. Command and audio counts are records and floats respectively.
+@derive(Copy)
+pub struct PacketHeader {
+    pub sequence: u32
+    pub status: u32 = STATUS_OK
+    pub packet_bytes: u32 = HEADER_BYTES
+    pub flags: u32
+    pub command_offset: u32 = HEADER_BYTES
+    pub command_count: u32 = 0
+    pub blob_offset: u32 = 0
+    pub blob_bytes: u32 = 0
+    pub metrics_offset: u32 = 0
+    pub metrics_bytes: u32 = 0
+    pub audio_offset: u32 = 0
+    pub audio_count: u32 = 0
+    pub requested_resource: u32 = 0
+    pub required_capacity: u32 = 0
+}
+
+pub fn PacketHeader.write(h: PacketHeader, mut out: [u32]) -> bool {
+    if out.len() < HEADER_WORDS { return false }
+    out[0] = PACKET_MAGIC
+    out[1] = ABI_VERSION
+    out[2] = h.sequence
+    out[3] = h.status
+    out[4] = h.packet_bytes
+    out[5] = h.flags
+    out[6] = h.command_offset
+    out[7] = h.command_count
+    out[8] = h.blob_offset
+    out[9] = h.blob_bytes
+    out[10] = h.metrics_offset
+    out[11] = h.metrics_bytes
+    out[12] = h.audio_offset
+    out[13] = h.audio_count
+    out[14] = h.requested_resource
+    out[15] = h.required_capacity
+    true
+}
+
+priv fn fits_span(offset: u32, bytes: u64, limit: u32) -> bool {
+    if bytes == 0 && offset == 0 { return true }
+    offset >= HEADER_BYTES && offset % 4 == 0 && offset.to_u64() + bytes <= limit
+}
+
+// Metrics and audio may be subranges of a blob. None of those payloads
+// may alias the command records or escape the packet.
+priv fn payload_fits(src: [u32], offset: u32, bytes: u64) -> bool {
+    if !fits_span(offset, bytes, src[4]) { return false }
+    if bytes == 0 || src[7] == 0 { return true }
+    let end_commands = src[6].to_u64() + src[7].to_u64() * COMMAND_BYTES.to_u64()
+    offset >= end_commands || offset.to_u64() + bytes <= src[6]
+}
+
+pub fn read_header(src: [u32]) -> Option<PacketHeader> {
+    if src.len() < HEADER_WORDS || src[0] != PACKET_MAGIC || src[1] != ABI_VERSION { return .None }
+    let size = src[4]
+    let commands = src[7].to_u64() * COMMAND_BYTES.to_u64()
+    if src[3] > STATUS_ERROR || size < HEADER_BYTES || size % 4 != 0 || size.to_u64() > src.len() * 4
+        || !fits_span(src[6], commands, size)
+        || !payload_fits(src, src[8], src[9].to_u64())
+        || !payload_fits(src, src[10], src[11].to_u64())
+        || !payload_fits(src, src[12], src[13].to_u64() * 4) { return .None }
+    .Some(PacketHeader {
+        sequence: src[2], status: src[3], packet_bytes: size, flags: src[5],
+        command_offset: src[6], command_count: src[7], blob_offset: src[8], blob_bytes: src[9],
+        metrics_offset: src[10], metrics_bytes: src[11], audio_offset: src[12], audio_count: src[13],
+        requested_resource: src[14], required_capacity: src[15]
+    })
+}
+
+pub fn read_command(src: [u32], index: u32) -> Option<[u32; 8]> {
+    let .Some(h) = read_header(src) else { return .None }
+    if index >= h.command_count { return .None }
+    let i = h.command_offset.to_u64() / 4 + index.to_u64() * COMMAND_WORDS
+    if src[i] == 0 || src[i] > CMD_AUDIO_EVENT { return .None }
+    .Some([src[i], src[i + 1], src[i + 2], src[i + 3], src[i + 4], src[i + 5], src[i + 6], src[i + 7]])
+}
+
+/// Cursor only, with no ownership of the host slab. Reserve the maximum
+/// number of interleaved commands ahead of the first blob. A command-only
+/// packet needs no reservation. Supply the same slab to every operation.
+pub struct CommandWriter {
+    priv header: PacketHeader
+    priv slots: u64
+    priv end_word: u64
+    priv invalid: bool = false
+}
+
+pub fn CommandWriter.new(sequence: u32, flags: u32, command_slots: u32) -> CommandWriter {
+    CommandWriter {
+        header: PacketHeader { sequence, flags }, slots: command_slots.to_u64(), end_word: HEADER_WORDS
+    }
+}
+
+/// Draw arguments: pass, pipeline, VAO, index count, EBO byte offset,
+/// instance count, instance base. Record 0 is always the opcode.
+pub fn CommandWriter.push(mut w: CommandWriter, mut out: [u32], record: [u32; 8]) {
+    let n = w.header.command_count.to_u64()
+    let start = HEADER_WORDS + n * COMMAND_WORDS
+    if (w.header.blob_offset != 0 && n >= w.slots) || record[0] == 0 || record[0] > CMD_AUDIO_EVENT {
+        w.invalid = true
+        return
+    }
+    w.header.command_count += 1
+    w.end_word = std.num.max(w.end_word, start + COMMAND_WORDS)
+    if start + COMMAND_WORDS > out.len() { return }
+    for i in 0..COMMAND_WORDS { out[start + i] = record[i] }
+}
+
+// Keep counting through overflow so a retry can allocate the full packet.
+// The writer publishes an empty packet on overflow, never a partial draw list.
+priv fn reserve_blob(mut w: CommandWriter, words: u64, capacity: u64) -> u64 {
+    if words == 0 { return 0 }
+    if w.header.blob_offset == 0 {
+        w.slots = std.num.max(w.slots, w.header.command_count.to_u64())
+        w.end_word = HEADER_WORDS + w.slots * COMMAND_WORDS
+        w.header.blob_offset = (w.end_word * 4).to_u32()
+    }
+    let start = w.end_word
+    w.end_word += words
+    if w.end_word > capacity || w.end_word > std.u32.MAX / 4 { return 0 }
+    w.header.blob_bytes = (w.end_word * 4).to_u32() - w.header.blob_offset
+    start
+}
+
+pub fn CommandWriter.write_words(mut w: CommandWriter, mut out: [u32], src: [u32]) -> u32 {
+    let start = reserve_blob(mut w, src.len(), out.len())
+    if start == 0 { return 0 }
+    for i in 0..src.len() { out[start + i] = src[i] }
+    (start * 4).to_u32()
+}
+
+pub fn CommandWriter.write_f32(mut w: CommandWriter, mut out: [u32], src: [f32]) -> u32 {
+    let start = reserve_blob(mut w, src.len(), out.len())
+    if start == 0 { return 0 }
+    for i in 0..src.len() { out[start + i] = src[i].to_bits() }
+    (start * 4).to_u32()
+}
+
+/// Append a byte payload, zero-padding the last word. The corresponding
+/// command carries its unpadded byte count.
+pub fn CommandWriter.write_bytes(mut w: CommandWriter, mut out: [u32], src: [u8]) -> u32 {
+    let start = reserve_blob(mut w, (src.len() + 3) / 4, out.len())
+    if start == 0 { return 0 }
+    let n = src.len() / 4
+    for i in 0..n { out[start + i] = std.bytes.load_u32_le(src, i * 4) }
+    if src.len() % 4 != 0 {
+        let tail: u32 = 0
+        for j in 0..src.len() % 4 { tail |= src[n * 4 + j].to_u32() << (j * 8).to_u32() }
+        out[start + n] = tail
+    }
+    (start * 4).to_u32()
+}
+
+pub fn CommandWriter.write_frame(mut w: CommandWriter, mut out: [u32], frame: FrameUbo) -> u32 {
+    let start = reserve_blob(mut w, FRAME_UBO_WORDS, out.len())
+    if start == 0 { return 0 }
+    frame.pack_words(mut out[start..start + FRAME_UBO_WORDS])
+    (start * 4).to_u32()
+}
+
+pub fn CommandWriter.metrics(mut w: CommandWriter, mut out: [u32], values: [u32]) {
+    let offset = w.write_words(mut out, values)
+    w.header.metrics_offset = offset
+    w.header.metrics_bytes = (values.len() * 4).to_u32()
+}
+
+pub fn CommandWriter.audio(mut w: CommandWriter, mut out: [u32], values: [f32]) {
+    let offset = w.write_f32(mut out, values)
+    w.header.audio_offset = offset
+    w.header.audio_count = values.len().to_u32()
+}
+
+pub fn CommandWriter.request(mut w: CommandWriter, id: u32) { w.header.requested_resource = id }
+
+pub fn CommandWriter.finish(w: CommandWriter, mut out: [u32], status: u32) -> u32 {
+    if out.len() < HEADER_WORDS { return STATUS_OVERFLOW }
+    let h = w.header
+    if w.invalid || w.end_word > std.u32.MAX / 4 {
+        h = PacketHeader { sequence: h.sequence, flags: h.flags, status: STATUS_ERROR }
+    } else if w.end_word > out.len() {
+        h = PacketHeader {
+            sequence: h.sequence, flags: h.flags, status: STATUS_OVERFLOW,
+            required_capacity: (w.end_word * 4).to_u32()
+        }
+    } else {
+        h.packet_bytes = (w.end_word * 4).to_u32()
+        h.status = status
+    }
+    let _ = h.write(mut out)
+    h.status
+}
+
+pub fn CommandWriter.write_u16(mut w: CommandWriter, mut out: [u32], src: [u16]) -> u32 {
+    let start = reserve_blob(mut w, (src.len() + 1) / 2, out.len())
+    if start == 0 { return 0 }
+    for i in 0..src.len() / 2 {
+        out[start + i] = src[2 * i].to_u32() | (src[2 * i + 1].to_u32() << 16)
+    }
+    if src.len() % 2 != 0 { out[start + src.len() / 2] = src[src.len() - 1].to_u32() }
+    (start * 4).to_u32()
+}
