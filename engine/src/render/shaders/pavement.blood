@@ -115,10 +115,28 @@ void main(){
 
   vec3 spec=vec3(0.);
   if(full){
-    vec3 T=normalize(cross(vec3(0,0,1),Nw)),B=cross(Nw,T),v=vec3(dot(V,T),dot(V,B),max(dot(V,Nw),.02));int n=uParams.z<.5?2:1;
-    for(int i=0;i<n;i++){vec3 hv=vndf(v,ca,blueR2(gl_FragCoord.xy,float(i)+1.)),R=reflect(-v,hv);vec3 W=T*R.x+B*R.y+Nw*R.z;W.y=max(W.y,.012);W=normalize(W);
-      vec3 L=trace(vP,W,dist,ca);spec+=L*F_water(sat(dot(v,hv)));}
-    spec*=coat/float(n);
+    // Deterministic prefiltered mirror cone tracing with anisotropic vertical
+    // stretching on rough damp film: crisp in puddles, silky streaks on rough
+    // asphalt, zero stochastic single-ray firefly noise on mobile or desktop.
+    vec3 R0=reflect(-V,Nw);R0.y=max(R0.y,.012);R0=normalize(R0);
+    float Fspec=F_water(max(dot(Nw,V),.02));
+    if(ca<.025){
+      spec=trace(vP,R0,dist,ca)*Fspec;
+    }else{
+      vec3 Hdir=normalize(vec3(V.x,0.,V.z)+vec3(1e-5,0.,0.));
+      float tilt=min(ca*.42,.18);
+      vec3 N1=normalize(Nw+Hdir*tilt),N2=normalize(Nw-Hdir*tilt);
+      vec3 R1=reflect(-V,N1),R2=reflect(-V,N2);
+      R1.y=max(R1.y,.012);R2.y=max(R2.y,.012);
+      R1=normalize(R1);R2=normalize(R2);
+      float aCone=ca*.75;
+      if(uParams.z<.5){
+        spec=(trace(vP,R0,dist,aCone)*.44+trace(vP,R1,dist,aCone)*.28+trace(vP,R2,dist,aCone)*.28)*Fspec;
+      }else{
+        spec=(trace(vP,R1,dist,aCone)*.5+trace(vP,R2,dist,aCone)*.5)*Fspec;
+      }
+    }
+    spec*=coat;
   }else spec=gi.E*Fv*coat;
   // Bases of poles and carts sit in their own reflection; fade it there.
   spec*=mix(1.,.25,sat(roof.g*1.2));

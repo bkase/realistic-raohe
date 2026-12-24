@@ -3,7 +3,6 @@ namespace raohe
 // Packed pipeline state for the draw commands: LEQUAL, EQUAL, depth write,
 // premultiplied over, replace RGB, air, and negative determinant.
 priv const TEST: u32 = 1
-priv const EQUAL: u32 = 2
 priv const WRITE: u32 = 4
 priv const OVER: u32 = 8
 priv const REPLACE: u32 = 16
@@ -363,12 +362,12 @@ priv fn forward(mut s: EngineState, mut w: CommandWriter, mut out: [u32], eye: r
     w.single(mut out, AO_RAW, hx, hy, raohe.shaders.PROG_GTAO)
     w.single(mut out, AO, hx, hy, raohe.shaders.PROG_GTAO_BLUR)
 
-    w.begin(mut out, SCENE, x, y, 1)
+    w.begin(mut out, SCENE, x, y, 3)
     w.bind(mut out, 15, AO)
     for mesh in mut s.geometry { mesh.cull(main) }
     solids(s, mut w, mut out, eye, TEST | WRITE, raohe.shaders.PROG_SURFACE)
     w.bind(mut out, 15, MIRROR)
-    street(mut w, mut out, EQUAL, raohe.shaders.PROG_PAVEMENT)
+    street(mut w, mut out, TEST | WRITE, raohe.shaders.PROG_PAVEMENT)
     sky_and_bulbs(s, mut w, mut out)
 
     if s.small {

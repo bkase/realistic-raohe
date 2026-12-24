@@ -64,14 +64,14 @@ vec3 localLights(Surf s,vec3 Ng,vec2 rnd,float contact,float dist){
   // Large differences in lamp visibility across a canopy can overwhelm
   // temporal filtering. Interpolate the four enclosing tetrahedron vertices
   // up close, merging repeated IDs so each lamp is only shaded once.
-  if(full&&dist<10.&&uGridInvExtent.w>0.){
+  if(full&&dist<(uParams.z>1.5?6.5:10.)&&(uParams.z>1.5||uGridInvExtent.w>0.)){
     ivec3 lo=ivec3(floor(p-.5));vec3 f=fract(p-.5),ge=step(f.yzx,f);
     float hi=max(f.x,max(f.y,f.z)),low=min(f.x,min(f.y,f.z)),mid=f.x+f.y+f.z-hi-low;
     weights=max(vec4(1.-hi,hi-mid,mid-low,low),0.);
     ids0=cellLights(lo,size);ids1=cellLights(lo+ivec3(min(ge,1.-ge.zxy)),size);
     ids2=cellLights(lo+ivec3(max(ge,1.-ge.zxy)),size);ids3=cellLights(lo+1,size);
     n=16;
-  }else ids0=cellLights(ivec3(p+(full?vec3(rnd,fract(rnd.x+rnd.y))-.5:vec3(0.))),size);
+  }else ids0=cellLights(ivec3(p),size);
   uint todo=liveLights(ids0)&((1u<<uint(n))-1u);
   if(n>4){
     uvec4 b=withoutIds(ids1,ids0),c=withoutIds(withoutIds(ids2,ids0),ids1);
