@@ -42,9 +42,9 @@ void main(){
     vec4 a=texelFetch(uLightTable,ivec2(0,id),0),b=texelFetch(uLightTable,ivec2(1,id),0),c=texelFetch(uLightTable,ivec2(2,id),0);float cone=texelFetch(uLightTable,ivec2(3,id),0).x;
     s+=airlight(ro,rd,T,a,b.rgb,cone,c.w+.4*length(c.xyz),ext);}
   // Everything further off, and the bounce, from the volume.
-  float j=ignT(gl_FragCoord.xy);vec3 amb=vec3(0.);
-  for(int i=0;i<3;i++){float d=(float(i)+j)/3.*min(T,34.);vec3 u=gridUvw(ro+rd*d);if(any(greaterThan(abs(u-.5),vec3(.5))))continue;
-    amb+=shBacklight(textureLod(uGiShR,u,0.),textureLod(uGiShG,u,0.),textureLod(uGiShB,u,0.),-rd)*exp(-ext*d)*(min(T,34.)/3.);}
+  float j=ign(gl_FragCoord.xy);vec3 amb=vec3(0.);
+  for(int i=0;i<4;i++){float d=(float(i)+j)/4.*min(T,34.);vec3 u=gridUvw(ro+rd*d);if(any(greaterThan(abs(u-.5),vec3(.5))))continue;
+    amb+=shBacklight(textureLod(uGiShR,u,0.),textureLod(uGiShG,u,0.),textureLod(uGiShB,u,0.),-rd)*exp(-ext*d)*(min(T,34.)/4.);}
   float drift=.72+.56*vn3((ro+rd*min(T,7.))*vec3(.35,.5,.35)+vec3(uTime*.12,-uTime*.05,0.));
   float tr=exp(-ext*T);
   oAir=vec4((s*sig*drift+amb*sig*.55)*mist+vec3(.026,.023,.033)*(1.-tr),tr);

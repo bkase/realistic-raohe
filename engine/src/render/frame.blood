@@ -218,11 +218,11 @@ priv fn street(mut w: CommandWriter, mut out: [u32], flags: u32, program: u32) {
 }
 
 priv fn sky_and_bulbs(s: EngineState, mut w: CommandWriter, mut out: [u32]) {
+    w.full(mut out, raohe.shaders.PROG_SKY, TEST)
     let i = s.ids.sphere_impostor_bulb.to_u64() * 2
     for j in i..i + 2 {
-        w.instances(mut out, TEST | WRITE, raohe.shaders.PROG_BULB, PROTOTYPE + j.to_u32(), 6, s.visible[j].total)
+        w.instances(mut out, TEST | OVER, raohe.shaders.PROG_BULB, PROTOTYPE + j.to_u32(), 6, s.visible[j].total)
     }
-    w.full(mut out, raohe.shaders.PROG_SKY, TEST)
 }
 
 priv fn shadow_tiles(mut s: EngineState, mut w: CommandWriter, mut out: [u32], eye: raohe.core.Vec3) -> u32 {
@@ -326,8 +326,9 @@ priv fn capture_cube(mut s: EngineState, mut w: CommandWriter, mut out: [u32], e
     if !s.small { crossfade(mut s, mut w, mut out, changed) }
 }
 
-priv fn reflection(mut s: EngineState, mut w: CommandWriter, mut out: [u32], eye: raohe.core.Vec3, mx: u32, my: u32) {
-    if s.mirror.update(s.frame.u_view, s.frame.u_proj, mx, my, s.quality.tier, s.walk.footstep_trigger > 0.0) {
+priv fn reflection(mut s: EngineState, mut w: CommandWriter, mut out: [u32], eye: raohe.core.Vec3,
+                   proj: raohe.core.Mat4, mx: u32, my: u32) {
+    if s.mirror.update(s.frame.u_view, proj, mx, my, s.quality.tier, s.walk.footstep_trigger > 0.0) {
         let f = s.frame
         f.u_view = s.mirror.view
         f.u_proj = s.mirror.proj
@@ -476,7 +477,8 @@ pub fn render_frame(mut s: EngineState, dt: f32, mut w: CommandWriter, mut out: 
     let eye = raohe.core.v3(s.walk.x, s.walk.y, s.walk.z)
     let f = FrameUbo.new()
     f.u_view = raohe.core.invert(s.walk.camera_matrix())
-    f.u_proj = raohe.core.perspective(raohe.core.deg_to_rad(s.walk.fov), x.to_f32() / y.to_f32(), 0.045, 120.0)
+    let base_proj = raohe.core.perspective(raohe.core.deg_to_rad(s.walk.fov), x.to_f32() / y.to_f32(), 0.045, 120.0)
+    f.u_proj = base_proj
     let idx = (s.frame_id % 16) + 1
     let jx = halton(idx, 2)
     let jy = halton(idx, 3)
@@ -498,7 +500,7 @@ pub fn render_frame(mut s: EngineState, dt: f32, mut w: CommandWriter, mut out: 
     let tiles = shadow_tiles(mut s, mut w, mut out, eye)
     w.bind(mut out, 15, AO)
     capture(mut s, mut w, mut out, eye, dt, tiles > 1)
-    reflection(mut s, mut w, mut out, eye, mx, my)
+    reflection(mut s, mut w, mut out, eye, base_proj, mx, my)
     forward(mut s, mut w, mut out, eye)
     atmosphere(mut s, mut w, mut out, eye)
     let parity = s.frame_id % 2
