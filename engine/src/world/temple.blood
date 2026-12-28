@@ -1012,12 +1012,19 @@ priv fn temple_fret(mut scene: raohe.geometry.SceneBuilder, k: TempleKit, zone: 
 priv fn temple_door(mut scene: raohe.geometry.SceneBuilder, k: TempleKit, zone: i32, w: f32, h: f32, z: f32) {
     let field = w * 0.835
     temple_detail(mut scene, zone, 1)
+    let no_mirror = scene.key.pass_mask & ~raohe.geometry.PASS_MIRROR
+    // Exclude 17-18 mm gold door borders from the reduced-res planar mirror
+    // so they never subpixel-strobe while turning at the guardians.
+    scene.key.pass_mask = no_mirror
     temple_border(mut scene, tv3(0.0, 0.0, z + 0.004), w * 0.97, h * 0.985, 0.017, 0.016, k.gold)
     for (y, tall) in TEMPLE_FIELDS {
         let cy = y * h
         let fh = tall * h
+        temple_detail(mut scene, zone, 1)
         raohe.geometry.add_box(mut scene, tv3(0.0, cy, z), tv3(field, fh, 0.008), k.dark)
+        scene.key.pass_mask = no_mirror
         temple_border(mut scene, tv3(0.0, cy, z + 0.008), field, fh, 0.018, 0.026, k.gold)
+        temple_detail(mut scene, zone, 1)
         if tall < 0.3 {
             let r = (0.40 * fh).min(0.19 * field)
             temple_rosette(mut scene, tv3(0.0, cy, z + 0.005), r, 8, 0.030, k.gold)
