@@ -16,9 +16,9 @@ priv fn canopy(a: Tarp, u: f32, t: f32) -> raohe.core.Vec3 {
 }
 
 priv fn hem_point(a: Tarp, u: f32, t: f32, along: f32, drop: f32) -> raohe.core.Vec3 {
-    let wave = (u * 124.0 + (1.0 - drop) * 1.7 + a.phase).sin() + 0.46 * (u * 81.0 - (1.0 - drop) * 2.0).cos()
-    canopy(a, u, t).add(v(0.0, -drop * (a.hem + 0.035 * (along * PI).sin() + 0.013 * (17.0 * u + a.phase).sin()),
-        drop * (0.017 * wave + 0.024 * (u * 32.0).sin())))
+    let wave = (u * 40.0 + (1.0 - drop) * 1.7 + a.phase).sin() + 0.42 * (u * 25.0 - (1.0 - drop) * 2.0).cos()
+    canopy(a, u, t).add(v(0.0, -drop * (a.hem + 0.035 * (along * PI).sin() + 0.011 * (17.0 * u + a.phase).sin()),
+        drop * (0.015 * wave + 0.018 * (u * 20.0).sin())))
 }
 
 priv fn tarp_mesh(mut s: raohe.geometry.SceneBuilder, k: Kit, a: Tarp, tint: u16, stripe: bool, water: u16) {
@@ -31,7 +31,7 @@ priv fn tarp_mesh(mut s: raohe.geometry.SceneBuilder, k: Kit, a: Tarp, tint: u16
         patch(mut s, m, 4, 10, true, start, span) { u, t => canopy(a, start + u * span, t) }
         for t in [0.0f32, 1.0f32] {
             if !a.center && t == 0.0 { continue }
-            patch(mut s, m, 8, 3, t > 0.0, start, span) { u, drop =>
+            patch(mut s, m, 10, 3, t > 0.0, start, span) { u, drop =>
                 hem_point(a, start + u * span, t, u, drop)
             }
             s.key.lod_tier = 2

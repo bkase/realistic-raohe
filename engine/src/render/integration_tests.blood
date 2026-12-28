@@ -288,7 +288,7 @@ test "render ticks reuse scratch, filter six startup faces, and keep precipitati
     assert out[out[10].to_u64() / 4 + 11] == 1 && out[13] == 16
     let order = [raohe.shaders.PROG_PREPASS_INSTANCED, raohe.shaders.PROG_HALFZ,
         raohe.shaders.PROG_GTAO, raohe.shaders.PROG_GTAO_BLUR, raohe.shaders.PROG_SURFACE_INSTANCED,
-        raohe.shaders.PROG_PAVEMENT, raohe.shaders.PROG_PVC, raohe.shaders.PROG_STEAM,
+        raohe.shaders.PROG_PAVEMENT, raohe.shaders.PROG_STEAM, raohe.shaders.PROG_PVC,
         raohe.shaders.PROG_AIR, raohe.shaders.PROG_AIR_APPLY,
         raohe.shaders.PROG_TAA, raohe.shaders.PROG_RAIN, raohe.shaders.PROG_SPLASH,
         raohe.shaders.PROG_BLOOM_DOWN_FIRST, raohe.shaders.PROG_BLOOM_UP,

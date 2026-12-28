@@ -1158,6 +1158,10 @@ priv fn temple_prayer_wall(mut scene: raohe.geometry.SceneBuilder, k: TempleKit,
     let ch = h / rows.to_f32()
     temple_detail(mut scene, zone, 1)
     raohe.geometry.add_box(mut scene, c, tv3(w, h, 0.02), k.deep)
+    // Exclude 10-12 mm gold lattice bars and 15 mm flames from the reduced-res
+    // planar mirror so they never subpixel-strobe while turning at the guardians.
+    let no_mirror = scene.key.pass_mask & ~raohe.geometry.PASS_MIRROR
+    scene.key.pass_mask = no_mirror
     for j in 0..=rows { raohe.geometry.add_box(mut scene, c.add(tv3(0.0, j.to_f32() * ch - 0.5 * h, 0.045)), tv3(w, 0.012, 0.07), k.gold) }
     for i in 0..=cols { raohe.geometry.add_box(mut scene, c.add(tv3(i.to_f32() * cw - 0.5 * w, 0.0, 0.042)), tv3(0.010, h, 0.06), k.gold) }
     for j in 0..rows {
@@ -1173,9 +1177,11 @@ priv fn temple_prayer_wall(mut scene: raohe.geometry.SceneBuilder, k: TempleKit,
                 TempleVertex { p: foot.add(tv3(r * s, 0.100 * v, 0.9 * r * co)), u, v, ao: 0.70 + 0.30 * v }
             }
             temple_detail(mut scene, zone, 1)
+            scene.key.pass_mask = no_mirror
             temple_face(mut scene, foot.add(tv3(0.0, 0.016, 0.041)), 0.015, 0.022, k.flame)
         }
     }
+    temple_detail(mut scene, zone, 1)
 }
 
 priv const TEMPLE_BUDDHA: [f32; 6] = [0.036, 0.031, 0.022, 0.012, 0.018, 0.0]

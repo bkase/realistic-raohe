@@ -860,11 +860,6 @@ priv fn ArchKit.roundel(mut k: ArchKit, mat: u16, x: f32, y: f32, z: f32, size: 
 }
 
 priv const ARCH_GREETING: [str; 4] = ["歡", "迎", "光", "臨"]
-priv const ARCH_RAINBOW: [u32; 7] = [0xec5369, 0x7969e1, 0x55b4f9, 0x6689ff, 0xb084c8, 0xef5780, 0xee7352]
-
-priv fn arch_mix_hex(a: u32, b: u32, t: f32) -> raohe.core.Vec3 {
-    raohe.core.hex_to_linear_rgb(a).scaled(1.0 - t).add(raohe.core.hex_to_linear_rgb(b).scaled(t))
-}
 
 /// Pier with pedestal reliefs and rainbow light panels.
 priv fn ArchKit.pier(mut k: ArchKit, s: f32) {
@@ -885,16 +880,8 @@ priv fn ArchKit.pier(mut k: ArchKit, s: f32) {
         let z: f32 = if i % 2 == 0 { 0.5 } else { 0.55 }
         k.skirt(0.907, z + 0.008)
         k.eased(m.black, 0.0, 3.18, z, 0.957, 3.43, 0.082, 0.008)
-        let bands: u64 = 18
-        for j in 0..bands {
-            let at = (j.to_f32() + 0.5) / bands.to_f32() * 6.0
-            let n = std.num.min(at.to_u64(), 5)
-            let c = arch_mix_hex(ARCH_RAINBOW[n], ARCH_RAINBOW[n + 1], at - n.to_f32())
-            let glow = k.mat(raohe.MaterialDef { base_color: c.scaled(0.4), emissive: c.scaled(1.35), ..arch_glow(0xffffff, 1.0, 5.0) })
-            let h = 3.25 / bands.to_f32()
-            // Keep v off the ends so the light box shading spans the stack.
-            k.panel_uv(glow, 0.0, 1.555 + h * (j.to_f32() + 0.5), z + 0.045, 0.827, h, 0.0, 0.3, 1.0, 0.7)
-        }
+        let glow = k.mat(raohe.MaterialDef { base_color: raohe.core.v3(0.35, 0.25, 0.35), emissive: raohe.core.v3(1.35, 1.35, 1.35), extra_param: -1.0, ..arch_glow(0xffffff, 1.0, 5.0) })
+        k.panel_uv(glow, 0.0, 3.18, z + 0.045, 0.827, 3.25, 0.0, 0.0, 1.0, 1.0)
         for u in ARCH_SIDES {
             k.eased(m.stainless, u * 0.444, 3.18, z + 0.046, 0.049, 3.31, 0.038, 0.006)
             k.eased(m.stainless, 0.0, 3.18 + u * 1.65, z + 0.046, 0.919, 0.05, 0.038, 0.006)

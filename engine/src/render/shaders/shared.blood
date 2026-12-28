@@ -369,8 +369,8 @@ vec4 blueNoise(vec2 px){return texelFetch(uProcNormRM,ivec3(ivec2(px)&(textureSi
 pub const GLSL_RIPPLES: str = r#"
 vec3 ring(vec2 p,float t,float sc,float fp){float cyc=fp*sc*17.5,keep=1.-smoothstep(.10,.38,cyc);if(keep<=0.)return vec3(0.);p*=sc;vec2 i=floor(p),f=fract(p)-.5;float r=h21(i+3.1),T=t*(.8+.5*r)+r*17.,a=fract(T);i+=floor(T)*7.73;
   vec2 v=f-.5*(vec2(h21(i),h21(i+9.2))-.5);float l=length(v)+1e-4,x=l-(.23*sqrt(a)+.02);
-  float env=exp(-x*x*900.)*(1.-a)*(1.-a)*(1.-smoothstep(.42,.5,max(abs(f.x),abs(f.y))));
-  return vec3(v/l*cos(x*110.)*env,(1.-smoothstep(0.,.05,l))*(1.-smoothstep(0.,.10,a)))*keep;}
+  float env=exp(-x*x*900.)*smoothstep(0.,.10,a)*(1.-a)*(1.-a)*(1.-smoothstep(.42,.5,max(abs(f.x),abs(f.y))));
+  return vec3(v/l*cos(x*110.)*env,(1.-smoothstep(0.,.05,l))*smoothstep(0.,.02,a)*(1.-smoothstep(.02,.10,a)))*keep;}
 "#
 
 /// The full-screen triangle vertex shader every post pass shares.

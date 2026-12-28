@@ -362,6 +362,11 @@ priv fn forward(mut s: EngineState, mut w: CommandWriter, mut out: [u32], eye: r
     street(mut w, mut out, TEST | WRITE, raohe.shaders.PROG_PAVEMENT)
     sky_and_bulbs(s, mut w, mut out)
 
+    // Draw steam before the opaque blit and curtains so plumes behind clear
+    // PVC sheets test against opaque depth and refract through the beaded film.
+    w.begin(mut out, NO_DEPTH, x, y)
+    w.bind(mut out, 15, STEAM_NOISE)
+    w.instances(mut out, OVER, raohe.shaders.PROG_STEAM, PLUME, 6, s.weather.plume_count)
     if s.small {
         w.cmd(mut out, CMD_BLIT, SCENE, OPAQUE, x, y, hx, hy)
     } else {
@@ -372,10 +377,6 @@ priv fn forward(mut s: EngineState, mut w: CommandWriter, mut out: [u32], eye: r
     w.bind(mut out, 15, OPAQUE)
     ranges(s, mut w, mut out, TEST | OVER, raohe.shaders.PROG_SURFACE_BLEND, raohe.geometry.BUCKET_BLEND)
     ranges(s, mut w, mut out, TEST | WRITE | REPLACE, raohe.shaders.PROG_PVC, raohe.geometry.BUCKET_REFRACT)
-    // Steam reads full-resolution depth, including the nearest curtain.
-    w.begin(mut out, NO_DEPTH, x, y)
-    w.bind(mut out, 15, STEAM_NOISE)
-    w.instances(mut out, OVER, raohe.shaders.PROG_STEAM, PLUME, 6, s.weather.plume_count)
 }
 
 // Short, descending insertion list of the strongest nearby scatterers.

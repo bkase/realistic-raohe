@@ -113,8 +113,8 @@ layout(location=0) out vec4 oColor;
 void main(){
   if(linearZ(texelFetch(uSceneDepth,ivec2(gl_FragCoord.xy),0).r)<vK.z-.015)discard;
   float a;
-  if(vK.x<.5){float y=vQ.y*.5+.5,x=vQ.x,wall=1.-smoothstep(.02,.34,abs(abs(x)-(.55+.35*y))),spikes=.62+.38*sin(x*17.+vK.y*5.);
-    a=wall*(1.-smoothstep(.55,1.,y/spikes))+.5*(1.-smoothstep(0.,.12,abs(y-.12-.05*x*x)))*(1.-smoothstep(.6,.8,abs(x)));a*=.55*(1.-vK.y)*(1.-vK.y*.4);
+  if(vK.x<.5){float y=vQ.y*.5+.5,x=vQ.x,d2=x*x*1.65+sq(y*1.35-.32);
+    a=exp(-d2*4.2)*(1.-smoothstep(.65,1.,y))*(.72+.28*sin(x*12.+vK.y*5.))*.48*(1.-vK.y)*(1.-vK.y*.35);
   }else{float r2=dot(vQ,vQ);if(r2>1.)discard;a=(1.-r2)*.35+(1.-smoothstep(.05,.30,length(vQ-vec2(.25,.35))))*.9;a*=1.-smoothstep(.45,.62,vK.y);}
   oColor=vec4(vC.rgb*a*vC.a,a*vC.a*.22);
 }

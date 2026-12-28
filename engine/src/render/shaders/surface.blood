@@ -231,9 +231,15 @@ void main(){
     if(full&&dist<5.){vec3 c=floor(vP*620.);float r=h31(c);s.facet=normalize(N+(vec3(r,h31(c+7.),h31(c+13.))-.5)*1.5);s.glint=step(.965,r)*(1.-smoothstep(2.,5.,dist))*(1.-smoothstep(.4,1.4,max(length(px),length(py))*620.))*(1.-.6*film);}
   }else if(m.mode==6){
     vec2 e=min(vUv,1.-vUv);float n=floor(m.extra+.5),band=n>.5?mix(.62,1.06,exp(-sq((fract(vUv.y*n)-.5)*2.6))):1.;
+    if(m.extra<-.5){
+      // Smooth 7-stop rainbow gradient for the East Entrance LED pillars.
+      vec3 stops[7]=vec3[7](vec3(.840,.086,.141),vec3(.191,.141,.759),vec3(.091,.456,.950),vec3(.133,.250,1.),vec3(.434,.231,.578),vec3(.863,.095,.216),vec3(.855,.171,.084));
+      float at=sat(vUv.y)*6.;int si=min(int(floor(at)),5);vec3 rc=mix(stops[si],stops[si+1],at-float(si));
+      alb=rc*.4;emit=twoLuminance(rc*1.35,m.mirrorScale);
+    }
     // Calibrate surface luminance before the mirror boost. Sphere impostors
     // take their full ~16 tungsten intensity through the separate bulb pass.
-    float ceiling=m.src==1?.91:(min(m.emit.g,m.emit.b)<.14*peak(m.emit)?1.05:3.35);
+    float ceiling=m.src==1?.74:(min(m.emit.g,m.emit.b)<.14*peak(m.emit)?1.05:3.35);
     emit*=min(1.,ceiling/max(peak(m.emit),.001))*band*(.8+.2*smoothstep(0.,.09,min(e.x,e.y)));coat=max(coat,.75);ca=mix(.006,ca,film);cf0=.04;
   }
   s.f0=wetF0(mix(vec3(.04),alb,metal),film,metal);
@@ -284,7 +290,7 @@ void main(){
 /// and half a pixel of reconstruction filter. Wide enough that the samples of
 /// any sub-pixel phase add up to the same light.
 priv const GLSL_BULB: str = r#"
-#define BULB_SIGMA(rho) sqrt(.25*(rho)*(rho)+.32)
+#define BULB_SIGMA(rho) sqrt(.25*(rho)*(rho)+.20)
 "#
 
 priv const BULB_FS: str = r#"

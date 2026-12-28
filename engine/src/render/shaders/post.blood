@@ -127,12 +127,14 @@ void main(){
     // by itself. Never pull it below the pixel: a lamp is one bright texel in
     // nine, and makes a poor average.
     float rest=1.-sat(speed*3.),g=2.;vec3 a=min(max(lo,m-sd*g),cur),b=max(min(hi,m+sd*g),cur),
-      K=clamp(H,a,b),d=abs(H-K);float gap=max(d.x,max(d.y,d.z))/(.06+cur.x+H.x);H=mix(K,H,rest);
+      K=clamp(H,a,b),d=abs(H-K);float gap=max(d.x,max(d.y,d.z))/(.06+cur.x+H.x),bigChange=smoothstep(.26,.65,gap);
+    H=mix(K,H,rest*(1.-bigChange));
     // Five frames of memory, so that steam, rain and lamps do not lag. A change
     // no larger than the detail around the pixel is only the jitter, though, and
-    // is averaged out for longer. Moving pixels that disagree start over.
+    // is averaged out for longer. Large out-of-neighbourhood jumps (like the
+    // scrolling LED marquee or moving pixels that disagree) drop history fast.
     d=abs(cur-H)/(sd+.004);float calm=1.-smoothstep(.8,2.2,max(d.x,max(d.y,d.z)));
-    ok*=mix(.79,.93,calm)-.40*(1.-rest)*smoothstep(.25,.75,gap);}
+    ok*=max(mix(.79,.93,calm)*(1.-.82*bigChange)-.30*(1.-rest)*smoothstep(.20,.65,gap),0.);}
   oColor=vec4(storable(unsquash(iY(mix(cur,H,ok)))),C.a);
 }
 "#
