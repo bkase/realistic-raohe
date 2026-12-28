@@ -24,8 +24,8 @@ flat in uint vMat;
 flat in uint vFlags;
 layout(location=0) out vec2 oNormal;
 void main(){
-  Mat m=fetchMat(vMat,vFlags);
-  if((m.flags&F_TEST)!=0u&&alphaAt(m,vUv)<.5)discard;
+  Mat m=fetchMat(vMat,vFlags);vec2 du=dFdx(vUv),dv=dFdy(vUv);
+  if((m.flags&F_TEST)!=0u&&alphaAt(m,vUv,du,dv)<.5)discard;
   vec3 N=normalize(vN);
   if((m.flags&F_DOUBLE)!=0u&&dot(N,eyePos()-vP)<0.)N=-N;
   oNormal=octE(N);
@@ -42,9 +42,9 @@ priv const SHADOW_FS: str = r#"
 in vec2 vUv;
 flat in uint vMat;
 void main(){
-  Mat m=fetchMat(vMat,0u);
+  Mat m=fetchMat(vMat,0u);vec2 du=dFdx(vUv),dv=dFdy(vUv);
   if((m.flags&F_BLEND)!=0u)discard;
-  if((m.flags&F_TEST)!=0u&&alphaAt(m,vUv)<.5)discard;
+  if((m.flags&F_TEST)!=0u&&alphaAt(m,vUv,du,dv)<.5)discard;
 }
 "#
 

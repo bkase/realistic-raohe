@@ -5,8 +5,13 @@
 //   blended    (ONE, ONE_MINUS_SRC_ALPHA, ZERO, ONE), no depth write
 //
 // uScreenAux (unit 15) is the blurred GTAO target for the opaque variant:
-// rg = octahedral world bent normal, b = visibility, a = contact shadow.
+// bent normal, visibility, contact shadow and depth, see GLSL_AO_PACK.
 // Cutouts sample AO before the blended pass repurposes the same unit.
+//
+// The mirror has an ordinary near plane, so whatever lies below the street is
+// cut here. Blended surfaces and bulbs discard it. The opaque program moves
+// those vertices up to the street instead: a discard anywhere in it would turn
+// off hidden-surface removal on phones, in every pass.
 //
 // `extraParam` (column 5, w) by shader mode:
 //   1 lantern     number of bamboo hoops, 0 means 9
@@ -29,7 +34,7 @@ out vec2 vUv;
 out vec3 vAux;
 flat out uint vMat;
 flat out uint vFlags;
-void main(){Vtx v=fetchVtx();vP=v.P;vN=v.N;vUv=aUv;vAux=v.aux.xyz;vMat=v.mat;vFlags=uint(v.aux.w+.5);gl_Position=uViewProj*vec4(v.P,1.);}
+void main(){Vtx v=fetchVtx();if(MIRROR_PASS)v.P.y=max(v.P.y,-.01);vP=v.P;vN=v.N;vUv=aUv;vAux=v.aux.xyz;vMat=v.mat;vFlags=uint(v.aux.w+.5);gl_Position=uViewProj*vec4(v.P,1.);}
 "#
 
 /// Exact evaluation of the four brightest lamps of a cell. Needs MATH, BRDF,
@@ -44,12 +49,12 @@ vec3 shade(Surf s,vec3 L,vec3 E,float grow){
   vec3 o=s.alb/PI*sat((nl+w)/((1.+w)*(1.+w)))+s.trans/PI*sat((.2-nl)/1.44);
   float sl=sat(nl),nh=sat(dot(s.N,H)),vh=sat(dot(s.V,H)),wl=sat(dot(s.Nw,L)),wh=sat(dot(s.Nw,H));
   if(sl>0.){float dv=s.at>0.?D_aniso(nh,dot(s.T,H),dot(s.B,H),s.at+grow,s.ab+grow)*V_aniso(sl,nv,dot(s.T,L),dot(s.B,L),dot(s.T,s.V),dot(s.B,s.V),s.at,s.ab):D_ggx(nh,sat(s.a2+grow))*V_smith(sl,nv,sat(s.a2+grow));
-    o+=min(dv,64.)*sl*F_schlick(s.f0,vh);}
-  if(s.glint>0.)o+=s.f0*s.glint*pow(sat(dot(s.facet,H)),700.)*sat(nl)*90.;
+    o+=min(dv,28.)*sl*F_schlick(s.f0,vh);}
+  if(s.glint>0.)o+=s.f0*s.glint*pow(sat(dot(s.facet,H)),700.)*sat(nl)*28.;
   if(s.coat<=0.)return E*o;
-  float ka=1.-s.cf0,f=s.cf0+ka*pow(1.-vh,5.);
-  o*=(1.-s.coat*(s.cf0+ka*pow(1.-sat(wl),5.)))*(1.-s.coat*(s.cf0+ka*pow(1.-wv,5.)));
-  return E*(o+min(D_ggx(wh,sat(s.ca2+grow))*V_smith(wl,wv,sat(s.ca2+grow))*f*s.coat,48.)*wl);}
+  float ka=1.-s.cf0,f=s.cf0+ka*pow(max(1.-vh,0.),5.);
+  o*=(1.-s.coat*(s.cf0+ka*pow(max(1.-wl,0.),5.)))*(1.-s.coat*(s.cf0+ka*pow(max(1.-wv,0.),5.)));
+  return E*(o+min(D_ggx(wh,sat(s.ca2+grow))*V_smith(wl,wv,sat(s.ca2+grow))*f*s.coat,28.)*wl);}
 uvec4 cellLights(ivec3 p,ivec3 n){return texelFetch(uLightIds,clamp(p,ivec3(0),n-1),0);}
 // Zero repeated IDs before entering the costly shadow/BRDF loop. Each
 // cell contains distinct nonzero IDs. Retain the first occurrence and its
@@ -63,11 +68,15 @@ vec3 localLights(Surf s,vec3 Ng,vec2 rnd,float contact,float dist){
   uvec4 ids0,ids1=uvec4(0),ids2=uvec4(0),ids3=uvec4(0);vec4 weights=vec4(1,0,0,0);
   // Large differences in lamp visibility across a canopy can overwhelm
   // temporal filtering. Interpolate the four enclosing tetrahedron vertices
-  // up close, merging repeated IDs so each lamp is only shaded once.
-  if(full&&dist<(uParams.z>1.5?6.5:10.)&&(uParams.z>1.5||uGridInvExtent.w>0.)){
+  // up close, merging repeated IDs so each lamp is only shaded once. Over the
+  // last two metres the weights slide onto the nearest cell, which is always
+  // one of the four, so nothing changes where the single lookup takes over.
+  float reach=uParams.z>1.5?6.5:10.,away=smoothstep(reach-2.,reach,dist);
+  if(full&&dist<reach&&(uParams.z>1.5||uGridInvExtent.w>0.)){
     ivec3 lo=ivec3(floor(p-.5));vec3 f=fract(p-.5),ge=step(f.yzx,f);
     float hi=max(f.x,max(f.y,f.z)),low=min(f.x,min(f.y,f.z)),mid=f.x+f.y+f.z-hi-low;
     weights=max(vec4(1.-hi,hi-mid,mid-low,low),0.);
+    float order=dot(step(.5,f),vec3(1.));weights=mix(weights,vec4(equal(vec4(order),vec4(0.,1.,2.,3.))),away);
     ids0=cellLights(lo,size);ids1=cellLights(lo+ivec3(min(ge,1.-ge.zxy)),size);
     ids2=cellLights(lo+ivec3(max(ge,1.-ge.zxy)),size);ids3=cellLights(lo+1,size);
     n=16;
@@ -92,6 +101,8 @@ vec3 localLights(Surf s,vec3 Ng,vec2 rnd,float contact,float dist){
       bvec4 found=bvec4(any(equal(ids0,k)),any(equal(ids1,k)),any(equal(ids2,k)),any(equal(ids3,k)));
       vec4 first=vec4(equal(uvec4(ids0.x,ids1.x,ids2.x,ids3.x),k));
       weight=dot(weights,vec4(found)-(1.-contact)*first);
+      // Phones drop each cell's fourth lamp further out: fade it, too.
+      if(uParams.z>1.5)weight-=away*dot(weights,vec4(equal(uvec4(ids0.w,ids1.w,ids2.w,ids3.w),k)));
       if(weight<.001)continue;
     }
     vec4 a=texelFetch(uLightTable,ivec2(0,id),0),b=texelFetch(uLightTable,ivec2(1,id),0),c=texelFetch(uLightTable,ivec2(2,id),0);
@@ -102,9 +113,14 @@ vec3 localLights(Surf s,vec3 Ng,vec2 rnd,float contact,float dist){
     if(opaque&&dot(d,s.N)<=0.&&(s.coat<=0.||dot(d,s.Nw)<=0.))continue;
     vec3 L=d*inversesqrt(d2+1e-6);
     float srcR=max(c.w,.03),win=sq(1.-d2/(a.w*a.w)),sh=1.;
-    if(full&&dist<14.&&b.a>.5&&d.y>=.12){bool pcss=uParams.z<1.5&&dist<9.;vec2 sRnd=blueNoise(gl_FragCoord.xy).rg;sh=shadowPCSS(d,Ng,b.a,max(srcR,.04),fract(sRnd+float(j)*vec2(.7549,.5698)),pcss?(uParams.z<.5?5:4):0,pcss?(uParams.z<.5?8:5):8);sh=mix(sh,1.,smoothstep(11.,14.,dist));}
+    if(full&&dist<14.&&b.a>.5&&d.y>=.12){bool pcss=uParams.z<1.5&&dist<9.;
+      // Turn the kernel by lamp, not by slot: a lamp changes slots between cells.
+      vec2 turn=fract(rnd+float(id&63)*vec2(.7549,.5698));
+      sh=shadowPCSS(d,Ng,b.a,max(srcR,.04),turn,pcss?(uParams.z<.5?5:4):0,uParams.z>.5&&uParams.z<1.5&&pcss?5:8,1.-smoothstep(7.,9.,dist));
+      sh=mix(sh,1.,max(smoothstep(11.,14.,dist),1.-smoothstep(.12,.30,d.y)));}
     sh*=weight;
-    if(sh>0.)o+=shade(s,L,b.rgb*win/(d2+.02)*sh,min(.25*srcR*srcR/(d2+.01),.2));}
+    // A lamp has a size: its light stops rising within arm's reach of it.
+    if(sh>0.)o+=shade(s,L,b.rgb*win/(d2+.14)*sh,min(.25*srcR*srcR/(d2+.01),.2));}
   return o;}
 "#
 
@@ -118,35 +134,42 @@ flat in uint vFlags;
 uniform sampler2D uScreenAux;
 layout(location=0) out vec4 oColor;
 
-// Half-res occlusion, upsampled by agreement with this pixel's own normal.
-void readAO(vec3 N,out vec3 bent,out float ao,out float contact){
-  vec2 q=gl_FragCoord.xy*uViewport.zw*vec2(textureSize(uScreenAux,0))-.5;ivec2 b=ivec2(floor(q)),m=textureSize(uScreenAux,0)-1;vec2 f=q-vec2(b);
-  vec3 s=vec3(0.);vec2 v=vec2(0.);float W=0.;
-  for(int i=0;i<4;i++){ivec2 o=ivec2(i&1,i>>1);vec4 a=texelFetch(uScreenAux,clamp(b+o,ivec2(0),m),0);vec3 n=octD(a.rg);
-    float w=mix(1.-f.x,f.x,float(o.x))*mix(1.-f.y,f.y,float(o.y))*pow(sat(.5+.5*dot(n,N)),6.)+1e-5;s+=n*w;v+=a.ba*w;W+=w;}
-  bent=normalize(s+N*1e-3);ao=v.x/W;contact=v.y/W;}
+// Half-res occlusion, upsampled from the neighbours on this very surface: near
+// this pixel's own plane and facing its way. `zz` is the view depth and its
+// screen derivatives. What the prepass never drew has no such neighbour, and
+// eases out to open sky instead of borrowing a halo from what lies behind it.
+void readAO(vec3 N,vec3 zz,out vec3 bent,out float ao,out float contact){
+  ivec2 m=textureSize(uScreenAux,0)-1;vec2 q=gl_FragCoord.xy*uViewport.zw*vec2(m+1)-.5,f=fract(q);ivec2 b=ivec2(floor(q));
+  vec3 s=vec3(0.);vec2 v=vec2(0.);float W=0.,tol=.04+.05*zz.x;vec2 slope=clamp(zz.yz,-2.*tol,2.*tol);
+  for(int i=0;i<4;i++){ivec2 o=ivec2(i&1,i>>1),p=clamp(b+o,ivec2(0),m);vec2 e,k;float hz;unpackAo(texelFetch(uScreenAux,p,0),e,k,hz);vec3 n=octD(e);
+    float off=abs(hz-min(zz.x,45.)-dot(vec2(p)*2.+.5-gl_FragCoord.xy,slope));
+    float w=mix(1.-f.x,f.x,float(o.x))*mix(1.-f.y,f.y,float(o.y))*pow(max(.5+.5*dot(n,N),0.),6.)*(1.-smoothstep(.7*tol,1.5*tol,off));s+=n*w;v+=k*w;W+=w;}
+  bent=normalize(s+N*.02);v=(v+.02)/(W+.02);ao=v.x;contact=v.y;}
 
 // Dyed silk over bamboo. Light scattered once in the cloth gives a broad glow
 // in the dye's own colour. Light that crosses it between the threads keeps the
 // filament's colour: a small amber heart, seen only along the line of sight.
 // Where the cloth is seen edge-on its path is longer and the red deepens.
-vec3 lantern(vec3 N,vec3 V,vec3 dye,float hoops,float h){
+vec3 lantern(vec3 N,vec3 V,vec3 dye,float hoops,float h,float fw){
   float y=vUv.y*2.-1.;vec3 p=vec3(normalize(N.xz+1e-5)*sqrt(max(1.-y*y,0.)),y).xzy,d=p-vec3(0.,-.12,0.);
   float r2=dot(d,d);vec3 l=d/sqrt(r2);float E=max(dot(l,N),0.)/r2,c=max(dot(l,V),0.),s=vUv.y*hoops,w=abs(fract(s)-.5);
-  float px=fwidth(s),near=smoothstep(.6,.15,px),wire=mix(.88,mix(.045,1.,smoothstep(.022,.080+px,.5-w)),near),pleat=mix(.86,.70+.30*cos(s*2.*PI),near);
+  float px=fw*hoops,near=1.-smoothstep(.15,.6,px),wire=mix(.88,mix(.045,1.,smoothstep(.022,.080+px,.5-w)),near),pleat=mix(.86,.70+.30*cos(s*2.*PI),near);
   float seam=1.-.35*smoothstep(.985,1.,cos(atan(p.z,p.x)*8.)),lit=E*pleat*wire*(.80+.40*h),edge=1.-sat(dot(N,V));
   vec3 cloth=.84*dye*mix(vec3(1.),vec3(.42,.20,.18),edge*edge);
-  return (cloth*lit+vec3(1.,.40,.070)*peak(dye)*(1.70*pow(c,60.)+.34*pow(c,10.))*wire)*seam*smoothstep(1.,.93,abs(y));}
+  return (cloth*lit+vec3(1.,.40,.070)*peak(dye)*(1.70*pow(c,60.)+.34*pow(c,10.))*wire)*seam*(1.-smoothstep(.93,1.,abs(y)));}
 
 void main(){
   Mat m=fetchMat(vMat,vFlags);
-  // The oblique mirror projection clips below the pavement. The solid
-  // shader stays discard-free so the GPU can reject occluded work early.
-  vec3 px=dFdx(vP),py=dFdy(vP),V=eyePos()-vP;float dist=length(V);V/=dist;
+  // Take every derivative first, while all pixels of a quad still agree.
+  vec3 px=dFdx(vP),py=dFdy(vP),V=eyePos()-vP,zz=vec3(1./gl_FragCoord.w);zz.y=dFdx(zz.x);zz.z=dFdy(zz.x);
+  vec2 du=dFdx(vUv),dv=dFdy(vUv);float edgeVar=normalVar(dFdx(vN),dFdy(vN)),dist=length(V);V/=dist;
+#ifdef BLENDED
+  if(MIRROR_PASS&&vP.y<-.01)discard;
+#endif
   vec3 Ng=normalize(vN);if((m.flags&F_DOUBLE)!=0u&&dot(Ng,V)<0.)Ng=-Ng;
   // The silk layer is drawn with eight hoops a tile: stretch it to this lamp's.
   float hoops=m.extra>.5?m.extra:9.;if(m.mode==1&&m.src==0)m.uvS.y*=hoops/8.;
-  Tex t=sampleTex(m,vUv,vP,Ng,px,py);
+  Tex t=sampleTex(m,vUv,vP,Ng,px,py,du,dv);
   float alpha=m.opacity*t.a;
 #ifdef BLENDED
   if((m.flags&F_TEST)!=0u&&alpha<.5)discard;
@@ -157,14 +180,14 @@ void main(){
   bool full=MAIN_PASS;
   float ao=vAux.x,contact=1.;vec3 bent=t.N,emit=twoLuminance(m.emit*vAux.z,m.mirrorScale);
   if(m.src==1||m.src==2)emit*=t.alb;
-  if(full&&!blend){float g;readAO(Ng,bent,g,contact);ao=min(ao,g)*mix(1.,max(ao,g),.5);bent=normalize(bent+(t.N-Ng)*.8);}
+  if(full&&!blend){float g;readAO(Ng,zz,bent,g,contact);ao=min(ao,g)*mix(1.,max(ao,g),.5);bent=normalize(bent+(t.N-Ng)*.8);}
   float outA=MIRROR_PASS?dist:1./gl_FragCoord.w;
   if((m.flags&F_UNLIT)!=0u){
     if(blend){outA=alpha;emit*=alpha;}
     oColor=vec4(emit,outA);return;}
 
   vec3 alb=t.alb*m.base*vAux.y;
-  vec2 rnd=full?blueR2(gl_FragCoord.xy,0.):vec2(.5);
+  vec2 rnd=full?blueNoise(gl_FragCoord.xy).rg:vec2(.5);
 
   // Where water goes: flat tops hold a film, walls carry threads below open
   // sky, and the lowest 25 cm catches splash-back from the street.
@@ -179,7 +202,7 @@ void main(){
   film=sat(film)*sat(m.coat);
   float beady=1.-smoothstep(.08,.3,m.por);vec3 N=t.N,Nw=normalize(mix(t.N,Ng,.65*film)),drop=vec3(0.);
   vec3 b1=Ng.y>.6||Ng.y<-.6?vec3(1,0,0):side,b2=Ng.y>.6||Ng.y<-.6?vec3(0,0,1):vec3(0,1,0);
-  if(full&&beady*film>.02&&m.mode!=3){vec2 q=vec2(dot(vP,b1),dot(vP,b2));float k=1.-smoothstep(.12,.36,length(fwidth(q))*74.);if(k>0.){drop=beads(q,uTime);drop.z*=k*beady*smoothstep(.02,.3,film);}}
+  if(full&&beady*film>.02&&m.mode!=3){vec2 q=vec2(dot(vP,b1),dot(vP,b2));float k=1.-smoothstep(.12,.36,length(abs(vec2(dot(px,b1),dot(px,b2)))+abs(vec2(dot(py,b1),dot(py,b2))))*74.);if(k>0.){drop=beads(q,uTime);drop.z*=k*beady*smoothstep(.02,.3,film);}}
   Nw=normalize(Nw+(b1*drop.x+b2*drop.y)*drop.z*.9+side*st.y*.35);
   float coat=film*mix(mix(.55,1.,sat(Ng.y)),max(drop.z,.35*film+st.x*.6),beady),cr=.10+.25*m.por*m.por,ca=mix(cr*cr,.012,max(drop.z,st.x*.7)),cf0=.02;
 
@@ -187,25 +210,25 @@ void main(){
   float rough=clamp(t.rough,.045,1.),metal=t.metal;
 
   if(m.mode==1){
-    emit=lantern(Ng,V,emit,hoops,t.h);s.trans=alb*.35;alb*=.6;rough=max(rough,.46);
+    emit=lantern(Ng,V,emit,hoops,t.h,abs(du.y)+abs(dv.y));s.trans=alb*.35;alb*=.6;rough=max(rough,.46);
   }else if(m.mode==2){
     s.trans=m.sss*(m.extra>0.?m.extra:.5)*(.7+.6*t.h)*(1.+.35*film);
   }else if(m.mode==3){
     s.sss=m.sss*.6;s.trans=m.sss*.16;coat=m.coat;cf0=.034;ca=.016;
     if(m.extra>0.){
-      vec2 d=vUv*2.-1.;float r=length(d);mat3 F=cotangent(Ng,px,py,dFdx(vUv),dFdy(vUv));vec2 o=vec2(0.);float disc=0.,rim=0.;
-      for(int i=0;i<3;i++){float k=6.+float(i)*(5.+4.*float(i));vec2 c=vUv*k+uTime*.01*float(i+1),e=h22(floor(c)+k),v=fract(c)-.5-(e-.5)*.5;float R=.05+.27*e.x*e.x,l=length(v)/R;if(e.y>.42&&l<1.){disc=smoothstep(1.,.9,l);rim=smoothstep(.62,.88,l)*disc;o=v/R*smoothstep(.6,1.,l);}}
+      vec2 d=vUv*2.-1.;float r=length(d);mat3 F=cotangent(Ng,px,py,du,dv);vec2 o=vec2(0.);float disc=0.,rim=0.;
+      for(int i=0;i<3;i++){float k=6.+float(i)*(5.+4.*float(i));vec2 c=vUv*k+uTime*.01*float(i+1),e=h22(floor(c)+k),v=fract(c)-.5-(e-.5)*.5;float R=.05+.27*e.x*e.x,l=length(v)/R;if(e.y>.42&&l<1.){disc=1.-smoothstep(.9,1.,l);rim=smoothstep(.62,.88,l)*disc;o=v/R*smoothstep(.6,1.,l);}}
       N=normalize(mix(N,Ng,.85));Nw=normalize(Ng+F[0]*o.x*.35+F[1]*o.y*.35-(F[0]*d.x+F[1]*d.y)/max(r,.01)*smoothstep(.84,1.,r)*m.extra);
       alb=mix(alb,m.sss*.8,.07*disc+.30*rim);cf0=mix(.02,.036,disc);coat=1.;ca=.0025;
     }else{coat*=smoothstep(.12,.5,vn(vP.xz*170.+vP.y*90.).x+.35*(1.-t.h));}
   }else if(m.mode==4){
-    mat3 F=cotangent(Ng,px,py,dFdx(vUv),dFdy(vUv));vec3 T0=F[0]*cos(m.extra)+F[1]*sin(m.extra);
+    mat3 F=cotangent(Ng,px,py,du,dv);vec3 T0=F[0]*cos(m.extra)+F[1]*sin(m.extra);
     s.T=normalize(T0-N*dot(T0,N)+vec3(1e-6));s.B=cross(N,s.T);s.at=max(rough*rough,.004);s.ab=clamp(sqrt(rough)*.45,.03,.6);
   }else if(m.mode==5){
     float cav=sat(vAux.x*mix(.55,1.15,t.h));alb*=mix(vec3(.36,.35,.28),vec3(1.),smoothstep(.18,.8,cav));
     film=sat(film*(.75+.7*(1.-cav)));// Spray keeps carved stone wet even under the eaves: a broken skin of water.
     float skin=max(film,uParams.w*smoothstep(.30,.62,vn(vP.xz*7.+vP.y*3.1).x+.25*Ng.y)*.62);coat=max(coat,skin*(.6+.4*(1.-cav)));ca=mix(.030,.010,skin);rough=mix(rough,rough*.75,skin);
-    if(full&&dist<5.){vec3 c=floor(vP*620.);float r=h31(c);s.facet=normalize(N+(vec3(r,h31(c+7.),h31(c+13.))-.5)*1.5);s.glint=step(.965,r)*(1.-smoothstep(2.,5.,dist))*(1.-.6*film);}
+    if(full&&dist<5.){vec3 c=floor(vP*620.);float r=h31(c);s.facet=normalize(N+(vec3(r,h31(c+7.),h31(c+13.))-.5)*1.5);s.glint=step(.965,r)*(1.-smoothstep(2.,5.,dist))*(1.-smoothstep(.4,1.4,max(length(px),length(py))*620.))*(1.-.6*film);}
   }else if(m.mode==6){
     vec2 e=min(vUv,1.-vUv);float n=floor(m.extra+.5),band=n>.5?mix(.62,1.06,exp(-sq((fract(vUv.y*n)-.5)*2.6))):1.;
     // Calibrate surface luminance before the mirror boost. Sphere impostors
@@ -215,10 +238,10 @@ void main(){
   }
   s.f0=wetF0(mix(vec3(.04),alb,metal),film,metal);
   alb=wetAlbedo(alb,film,m.por)*(1.-metal);
-  s.N=N;s.Nw=Nw;s.alb=alb;s.coat=coat;s.cf0=cf0;s.ca2=specAA(Nw,ca*ca);s.a2=specAA(N,sq(rough*rough));
+  s.N=N;s.Nw=Nw;s.alb=alb;s.coat=coat;s.cf0=cf0;s.ca2=sat(ca*ca+edgeVar);s.a2=sat(sq(rough*rough)+edgeVar);
 
   GI gi=gather(vP,Ng,bent);
-  float nv=max(dot(N,V),.02),wv=max(dot(Nw,V),.02),Fc=(cf0+(1.-cf0)*pow(1.-wv,5.))*coat;
+  float nv=max(dot(N,V),.02),wv=max(dot(Nw,V),.02),Fc=(cf0+(1.-cf0)*pow(max(1.-wv,0.),5.))*coat;
   vec3 fe=envBRDF(s.f0,rough,nv),diffuse=(alb*gi.E*aoMultiBounce(ao,alb)*(1.-fe)+s.trans*gi.back*.8+s.sss*alb*gi.back*.35)*(1.-Fc),spec=vec3(0.);
   if(full){
     float loc=envLocal(gi,Ng);vec3 R=reflect(-V,N),Rw=reflect(-V,Nw);R+=Ng*max(0.,-dot(R,Ng));Rw+=Ng*max(0.,-dot(Rw,Ng));
@@ -236,8 +259,7 @@ void main(){
   vec3 lamps=localLights(s,Ng,rnd,contact,dist);
   vec3 c=diffuse+spec+lamps+emit;
   if(blend){c=(diffuse+lamps+emit)*alpha+spec;outA=alpha;}
-  if(!(c.r+c.g+c.b<1e4))c=vec3(0.);
-  oColor=vec4(min(c,vec3(64.)),outA);
+  oColor=vec4(storable(c),outA);
 }
 "#
 
@@ -249,15 +271,20 @@ flat out vec3 vSide;
 flat out vec4 vBall;
 flat out uint vMat;
 void main(){
-  vec3 C=vec3(aRow0.w,aRow1.w,aRow2.w),X=vec3(aRow0.x,aRow1.x,aRow2.x),Y=vec3(aRow0.y,aRow1.y,aRow2.y),w=C-eyePos();float d=max(length(w),1e-3),R=length(X);w/=d;
-  // A far bulb is smaller than a pixel. Hold it at 1.05 px with a soft AA skirt
-  // so Halton jitter preserves integrated energy instead of strobing 4x per frame.
-  float pxW=2.*d/(uProj[1][1]*uViewport.y);
-  float r=max(R,1.05*pxW),rQuad=min(r+.85*pxW,d*.72);r=min(r,d*.7);
+  vec3 C=vec3(aRow0.w,aRow1.w,aRow2.w),X=vec3(aRow0.x,aRow1.x,aRow2.x),Y=vec3(aRow0.y,aRow1.y,aRow2.y),w=C-eyePos();float d=max(length(w),1e-3),R=min(length(X),d*.7);w/=d;
+  // Room for the soft edge of a large bulb and for the whole of a tiny one.
+  float pxW=2.*d/(uProj[1][1]*uViewport.y),rQuad=min(max(R+1.1*pxW,BULB_SIGMA(R/pxW)*3.2*pxW),d*.72);
   vec3 a=abs(w.y)>.95?vec3(1,0,0):vec3(0,1,0),e0=normalize(cross(w,a)),e1=cross(e0,w);vec2 q=(aUv*2.-1.)*rQuad*d/sqrt(max(d*d-rQuad*rQuad,1e-4))*1.02;
-  vP=C+e0*q.x+e1*q.y;vC=C;vAxis=normalize(Y+vec3(0.,1e-6,0.));vSide=normalize(X+vec3(1e-6,0.,0.));vBall=vec4(r,sq(R/r),aInstMeta.y,aInstMeta.z);
+  vP=C+e0*q.x+e1*q.y;vC=C;vAxis=normalize(Y+vec3(0.,1e-6,0.));vSide=normalize(X+vec3(1e-6,0.,0.));vBall=vec4(R,pxW,aInstMeta.y,aInstMeta.z);
   vMat=aInstMeta.x>=65534.5?aMatId:uint(aInstMeta.x+.5);gl_Position=uViewProj*vec4(vP,1.);
 }
+"#
+
+/// Standard deviation in pixels of a bulb `rho` pixels in radius: its own disc
+/// and half a pixel of reconstruction filter. Wide enough that the samples of
+/// any sub-pixel phase add up to the same light.
+priv const GLSL_BULB: str = r#"
+#define BULB_SIGMA(rho) sqrt(.25*(rho)*(rho)+.32)
 "#
 
 priv const BULB_FS: str = r#"
@@ -270,30 +297,36 @@ flat in uint vMat;
 layout(location=0) out vec4 oColor;
 float wireDist(vec3 ro,vec3 rd,vec3 a,vec3 b){vec3 e=b-a,o=ro-a;float ee=dot(e,e),er=dot(e,rd),t=sat((dot(e,o)-er*dot(rd,o))/max(ee-er*er,1e-9));vec3 q=a+e*t-ro;return length(q-rd*dot(q,rd));}
 void main(){
-  if(MIRROR_PASS&&vC.y<0.)discard;
+  if(MIRROR_PASS&&min(vP.y,vC.y)<-.01)discard;
   Mat m=fetchMat(vMat,0u);
-  vec3 eye=eyePos(),rd=normalize(vP-eye),oc=eye-vC;float r=vBall.x,b=dot(oc,rd);vec3 near=oc-rd*b;
-  float distC=length(near),pxW=max(-b,.05)*2./(uProj[1][1]*uViewport.y);
-  float cov=smoothstep(0.,1.,(r-distC)/max(pxW,1e-4)+.5);
-  if(cov<=.002)discard;
-  float h=max(r*r-distC*distC,0.);
-  vec3 p=near-rd*sqrt(h),N=normalize(p+vec3(1e-6));float nv=sat(dot(N,-rd)),cap=dot(N,vAxis);
-  vec3 emit=twoLuminance(m.emit*vBall.w,m.mirrorScale),hot=mix(emit,vec3(1.,.80,.52)*peak(emit),.45);
-  float pxR=r/max(pxW*.5,1e-4),clear=(1.-sat(m.extra))*smoothstep(4.,10.,pxR);
+  vec3 eye=eyePos(),rd=normalize(vP-eye),oc=eye-vC,emit=twoLuminance(m.emit*vBall.w,m.mirrorScale);if(MAIN_PASS)emit*=.86;
+  float r=vBall.x,b=dot(oc,rd),pxW=vBall.y,rho=r/pxW;vec3 near=oc-rd*b;float distC=length(near);
+  // Under about 2.5 pixels there is no sphere to see, only light to conserve.
+  // The Gaussian integrates to the disc's own area whatever the sub-pixel
+  // phase; .74 is the mean of the limb darkening and Fresnel loss below.
+  float sphere=smoothstep(1.8,3.4,rho),sigma=BULB_SIGMA(rho),glow=.5*sq(rho/sigma)*exp(-.5*sq(distC/(pxW*sigma)));
+  vec4 dot4=vec4(emit*.74,1.)*glow;
+  if(sphere<=0.){if(glow<.002)discard;oColor=vec4(storable(dot4.rgb),sat(dot4.a));return;}
+  float cov=smoothstep(0.,1.,(r-distC)/pxW+.5);
+  // The antialiased skirt lies outside the sphere. Shade it like the limb just
+  // inside, or a grazing Fresnel term would ring the bulb in black.
+  vec3 q=near*min(1.,.97*r/max(distC,1e-6)),p=q-rd*sqrt(max(r*r-dot(q,q),0.)),N=normalize(p);float nv=sat(dot(N,-rd)),cap=dot(N,vAxis);
+  vec3 hot=mix(emit,vec3(1.,.80,.52)*peak(emit),.45);
+  float pxR=2.*rho,clear=(1.-sat(m.extra))*smoothstep(4.,10.,pxR);
   // Frosted: a soft ball, limb-darkened. Clear: an incandescent M of wire.
   vec3 c=emit*(.38+.62*pow(nv,.8));
   if(clear>0.){vec3 o=near/r;float d=1e3;vec2 w[5]=vec2[5](vec2(-.42,-.16),vec2(-.21,.2),vec2(0.,-.12),vec2(.21,.2),vec2(.42,-.16));
     for(int i=0;i<4;i++)d=min(d,wireDist(o,rd,vSide*w[i].x+vAxis*w[i].y,vSide*w[i+1].x+vAxis*w[i+1].y));
     float px=1./pxR,wd=max(.022,px*.7);
     c=mix(c,hot*(1.7*exp(-sq(d/wd))*.022/wd+.55*exp(-d*7.))+emit*(.10+.22*nv),clear);}
-  float F=.04+.96*pow(1.-nv,5.);
+  float F=.04+.96*pow(max(1.-nv,0.),5.);
   GI gi=gather(vC-rd*r*2.,-rd,-rd);
   vec3 env=MAIN_PASS?envSpec(vC,reflect(rd,N),.08)*envLocal(gi,-rd):gi.E;
   c=c*(1.-F)*mix(1.,.72+.28*smoothstep(0.,.35,nv),clear)+env*F;
   float sock=smoothstep(.76,.80,cap)*smoothstep(3.,7.,pxR);vec3 brass=vec3(.42,.31,.16)*(gi.E*.6+env*.5+emit*.012)*(.6+.4*sin(cap*90.));
-  c=mix(c,brass,sock)*vBall.y;
-  if(!(c.r+c.g+c.b<1e4))c=vec3(0.);
-  oColor=vec4(min(c,vec3(64.))*cov,cov);
+  vec4 ball=vec4(mix(c,brass,sock),1.)*cov,o=mix(dot4,ball,sphere);
+  if(o.a<.002)discard;
+  oColor=vec4(storable(o.rgb),sat(o.a));
 }
 "#
 
@@ -322,6 +355,7 @@ pub fn surface_fs(blended: bool) -> str {
     s.push(GLSL_PROBE_BOX)
     s.push(GLSL_ENV)
     s.push(GLSL_LIGHTS)
+    s.push(GLSL_AO_PACK)
     s.push(SURFACE_FS)
     s
 }
@@ -329,6 +363,7 @@ pub fn surface_fs(blended: bool) -> str {
 /// Sphere-impostor bulb, vertex stage (instanced only).
 pub fn bulb_vs() -> str {
     let s = vertex_stage(true)
+    s.push(GLSL_BULB)
     s.push(BULB_VS)
     s
 }
@@ -340,6 +375,7 @@ pub fn bulb_fs() -> str {
     s.push(GLSL_GI)
     s.push(GLSL_PROBE_BOX)
     s.push(GLSL_ENV)
+    s.push(GLSL_BULB)
     s.push(BULB_FS)
     s
 }

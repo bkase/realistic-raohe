@@ -10,9 +10,13 @@ export function device(gl,memory,photos,debug,gather) {
   if (!gl.getExtension('EXT_color_buffer_float')) throw Error('HDR render targets are required')
   const parallel=gl.getExtension('KHR_parallel_shader_compile')
   const multi=gl.getExtension('WEBGL_multi_draw')
+  const aniso=gl.getExtension('EXT_texture_filter_anisotropic')
+  const anisotropy=aniso && Math.min(8,gl.getParameter(aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT))
   const counts=new Int32Array(2048), offsets=new Int32Array(2048)
   const programs=[], pending=[], buffers=[], vaos=[null], textures=[], fbos=[null]
   const targets=[gl.TEXTURE_2D,gl.TEXTURE_2D_ARRAY,gl.TEXTURE_3D,gl.TEXTURE_CUBE_MAP]
+  const colors=[], depths=[], bindings=targets.map(()=>Array(31).fill(null))
+  let drawColor,drawDepth,editTarget
   const stats={draws:0,triangles:0,geometry:0,texture:0,programs:0,signs:0}
   const decoder=new TextDecoder()
   let u,f,bytes,shorts,base,atlas,page,names
@@ -107,11 +111,15 @@ export function device(gl,memory,photos,debug,gather) {
   function edit(t) {
     // No program samples the edit unit.
     gl.activeTexture(gl.TEXTURE0+31)
-    gl.bindTexture(t.target,t.obj)
+    gl.bindTexture(editTarget=t.target,t.obj)
   }
   function texture(id,type,format,x,y,layers,flags) {
     const old=textures[id]
     if (old) {
+      // Deletion also clears GL bindings. The resize packet reissues
+      // persistent bindings after it finishes replacing the targets.
+      const slots=bindings[old.type]
+      for (let i=0;i<slots.length;i++) if (slots[i]===old) slots[i]=null
       gl.deleteTexture(old.obj)
       stats.texture-=old.size
     }
@@ -128,10 +136,11 @@ export function device(gl,memory,photos,debug,gather) {
     const filter=flags&1 ? gl.LINEAR:gl.NEAREST
     gl.texParameteri(target,gl.TEXTURE_MAG_FILTER,filter)
     gl.texParameteri(target,gl.TEXTURE_MIN_FILTER,levels>1?gl.LINEAR_MIPMAP_LINEAR:filter)
+    if (aniso && (flags&8)) gl.texParameterf(target,aniso.TEXTURE_MAX_ANISOTROPY_EXT,anisotropy)
     for(const axis of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T,gl.TEXTURE_WRAP_R])
       gl.texParameteri(target,axis,flags&4?gl.REPEAT:gl.CLAMP_TO_EDGE)
   }
-  function upload(id,p,layer) {
+  function upload(id,p,layer,column,width) {
     const t=textures[id], {target,x,y,layers,format}=t
     edit(t)
     if (!p) {
@@ -152,11 +161,46 @@ export function device(gl,memory,photos,debug,gather) {
     const offset=p/data.BYTES_PER_ELEMENT
     if (t.type) gl.texSubImage3D(target,0,0,0,layer,x,y,t.type===1?1:layers,
       uint?gl.RGBA_INTEGER:format===gl.R8?gl.RED:gl.RGBA,type,data,offset)
+    // A nonzero width updates a span of one table row.
+    else if (width) gl.texSubImage2D(target,0,column,layer,width,1,gl.RGBA,type,data,offset)
     else gl.texSubImage2D(target,0,0,0,x,y,gl.RGBA,type,data,offset)
+  }
+  // Keep the requested bindings even when a render pass temporarily
+  // suspends one. A unit can hold multiple targets (e.g. pavement arrays
+  // and 2D bloom inputs), and a texture can occupy several units.
+  function bind(unit,t,enabled) {
+    gl.activeTexture(gl.TEXTURE0+unit)
+    gl.bindTexture(t.target,enabled?t.obj:null)
+  }
+  function setSampling(t,enabled) {
+    if (!t) return
+    const slots=bindings[t.type]
+    for (let i=0;i<slots.length;i++) if (slots[i]===t) bind(i,t,enabled)
+  }
+  function suspend(color,depth) {
+    if (color!==drawColor) setSampling(color,false)
+    if (depth!==drawDepth) setSampling(depth,false)
+  }
+  function restore(color,depth) {
+    if (color!==drawColor) setSampling(drawColor,true)
+    if (depth!==drawDepth) setSampling(drawDepth,true)
+    drawColor=color
+    drawDepth=depth
+  }
+  function drawTo(id,target=gl.FRAMEBUFFER) {
+    suspend(colors[id],depths[id])
+    gl.bindFramebuffer(target,fbos[id])
+    restore(colors[id],depths[id])
   }
   const triple=[gl.COLOR_ATTACHMENT0,gl.COLOR_ATTACHMENT1,gl.COLOR_ATTACHMENT2]
   function fbo(id,color,depth,face,level,attachments) {
-    gl.bindFramebuffer(gl.FRAMEBUFFER,fbos[id]??=gl.createFramebuffer())
+    fbos[id]??=gl.createFramebuffer()
+    // A reused filter FBO still holds the last cube until all three
+    // attachments have been replaced. Keep both cubes off sampler units.
+    drawTo(id)
+    colors[id]=textures[color]
+    depths[id]=textures[depth]
+    suspend(colors[id],depths[id])
     if (color) {
       const t=textures[color]
       // A separate FBO for cube filtering keeps the capture FBO single-target.
@@ -168,6 +212,7 @@ export function device(gl,memory,photos,debug,gather) {
       gl.readBuffer(gl.NONE)
     }
     gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.TEXTURE_2D,depth?textures[depth].obj:null,0)
+    restore(colors[id],depths[id])
     if (debug && gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE) throw Error('Incomplete framebuffer '+id)
   }
   let pipeline=-1, shader=-1, array=-1
@@ -224,11 +269,11 @@ export function device(gl,memory,photos,debug,gather) {
         }
         case 3: vao(a,b,c,d,e,g); break
         case 4: texture(a,b,c,d,e,g,h); break
-        case 5: upload(a,b,c); break
+        case 5: upload(a,b,c,d,e); break
         case 6: fbo(a,b,c,d,e,g); break
         case 7: program(a,b,c,d,e,g,h); break
         case 9:
-          gl.bindFramebuffer(gl.FRAMEBUFFER,fbos[a])
+          drawTo(a)
           gl.viewport(e,g,b,c)
           if (h) {gl.enable(gl.SCISSOR_TEST);gl.scissor(e,g,b,c)}
           else gl.disable(gl.SCISSOR_TEST)
@@ -242,8 +287,10 @@ export function device(gl,memory,photos,debug,gather) {
           break
         case 13: {
           const t=textures[b]
-          gl.activeTexture(gl.TEXTURE0+a)
-          gl.bindTexture(t.target,t.obj)
+          bindings[t.type][a]=t
+          // The packet can request the current output as an input
+          // before beginning the next pass. Defer it until drawTo.
+          bind(a,t,t!==drawColor && t!==drawDepth)
           gl.bindSampler(a,samplers[c])
           break
         }
@@ -276,7 +323,7 @@ export function device(gl,memory,photos,debug,gather) {
           break
         case 17:
           gl.bindFramebuffer(gl.READ_FRAMEBUFFER,fbos[a])
-          gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,fbos[b])
+          drawTo(b,gl.DRAW_FRAMEBUFFER)
           gl.blitFramebuffer(0,0,c,d,0,0,e||c,g||d,gl.COLOR_BUFFER_BIT,e?gl.LINEAR:gl.NEAREST)
           break
         case 18: edit(textures[a]); gl.generateMipmap(textures[a].target); break
@@ -287,7 +334,7 @@ export function device(gl,memory,photos,debug,gather) {
             page.translate(0,t.y)
             page.scale(1,-1)
           }
-          page.drawImage(photos[b],0,0,t.x,t.y)
+          page.drawImage(photos[c],0,0,t.x,t.y)
           edit(t)
           gl.texSubImage3D(t.target,0,0,0,b,t.x,t.y,1,gl.RGBA,gl.UNSIGNED_BYTE,page.canvas)
           if (b+1===t.layers) {
@@ -302,6 +349,10 @@ export function device(gl,memory,photos,debug,gather) {
           stats.signs++
           break
         default: throw Error('Unknown command '+op)
+      }
+      if (editTarget) {
+        gl.bindTexture(editTarget,null)
+        editTarget=0
       }
       if (debug) {
         const error=gl.getError()
@@ -326,5 +377,5 @@ export function device(gl,memory,photos,debug,gather) {
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER,null)
     return {invalid,peak,historyWidth:textures[25].x}
   }
-  return {run,ready,stats,inspect:import.meta.env.DEV && inspect}
+  return {run,ready,stats,inspect:import.meta.env?.DEV && inspect}
 }

@@ -165,12 +165,12 @@ priv fn fast_turn(a: raohe.core.Mat4, b: raohe.core.Mat4) -> bool {
     trace < 2.999159
 }
 
-/// Input is the main camera's rigid view and WebGL projection, including
-/// its subpixel jitter. A footfall forces an immediate refresh.
+/// Input is the main camera's rigid view and base WebGL projection.
+/// A footfall forces an immediate refresh.
 pub fn PlanarMirror.update(mut m: PlanarMirror, view: raohe.core.Mat4, proj: raohe.core.Mat4,
                            width: u32, height: u32, quality: u32, stepped: bool) -> bool {
     if width == 0 || height == 0 { return false }
-    m.age = std.num.min(m.age + 1, 12)
+    m.age = std.num.min(m.age + 1, 5)
     let sin_pitch = (-view.m[6]).clamp(-1.0, 1.0)
     let cos_pitch = (1.0 - sin_pitch * sin_pitch).max(0.0).sqrt()
     let f = proj.m[5]
@@ -184,12 +184,11 @@ pub fn PlanarMirror.update(mut m: PlanarMirror, view: raohe.core.Mat4, proj: rao
     let shift = eye.sub(m.eye)
     let resized = m.scissor[2] != width || m.scissor[1] + m.scissor[3] != height
     let zoomed = proj.m[5] != m.proj.m[5] || proj.m[0] != m.proj.m[0]
-    // The pavement projects through the saved matrix, including its own
-    // jitter. Small movements can reuse it. Real jumps, zooms and fast
+    // Small movements reuse the saved matrix. Jumps, zooms and fast
     // turns refresh immediately, regardless of how input was delivered.
     let d2 = raohe.core.dot(shift, shift)
     if !resized && !stepped && !zoomed && m.quality == quality && !fast_turn(mirrored, m.view) {
-        let interval: u32 = if quality >= 2 { 2 } else if d2 < 0.000025 { 12 } else { 3 }
+        let interval: u32 = if quality >= 2 { 2 } else if d2 < 0.000025 { 5 } else { 3 }
         if d2 <= 0.0036 && m.age < interval { return false }
     }
     m.quality = quality
@@ -200,16 +199,13 @@ pub fn PlanarMirror.update(mut m: PlanarMirror, view: raohe.core.Mat4, proj: rao
     m.view = mirrored
     m.proj = proj
     m.proj.m[9] = -proj.m[9]
+    // Preserve the camera's XY projection exactly. Clip below-street
+    // fragments in the mirror shader so depth depends only on view Z.
+    let near: f32 = 0.15
+    let far: f32 = 120.0
+    m.proj.m[10] = (far + near) / (near - far)
+    m.proj.m[14] = 2.0 * near * far / (near - far)
     m.view_proj = raohe.core.mul(m.proj, m.view)
-    // Oblique near plane at y = -4 mm. Replace just clip Z, keeping XY/W
-    // identical for pavement reprojection. Bound the slope by the longest
-    // corner ray so even a rolled camera keeps the full visible sky.
-    let rx = (1.0 + m.proj.m[8].abs()) / m.proj.m[0]
-    let ry = (1.0 + m.proj.m[9].abs()) / m.proj.m[5]
-    let slope = 2.0 / (1.0 + rx * rx + ry * ry).sqrt()
-    for j in 0..4 { m.view_proj.m[j * 4 + 2] = -m.view_proj.m[j * 4 + 3] }
-    m.view_proj.m[6] += slope
-    m.view_proj.m[14] += slope * 0.004
     m.age = 0
     true
 }

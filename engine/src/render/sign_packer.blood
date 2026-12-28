@@ -3,24 +3,27 @@ namespace raohe
 @derive(Copy)
 priv struct Rect { x: u32 = 0, y: u32 = 0, w: u32 = 0, h: u32 = 0 }
 
+// Match the background overdraw in glyphs.js.
+priv const GUTTER: u32 = 4
+
 // Sort once by descending height. Search for the largest common scale
-// that fits, with a two-pixel gutter on all four edges of each sign.
-priv fn shelves(jobs: [raohe.geometry.SignJob], order: [u64], width: u32, scale: f32, mut rects: [Rect]) -> bool {
+// that fits, with a gutter on all four edges of each sign.
+priv fn shelves(jobs: [raohe.geometry.SignJob], order: [u64], width: u32, height: u32, scale: f32, mut rects: [Rect]) -> bool {
     let x: u32 = 0
     let y: u32 = 0
     let row: u32 = 0
     for i in order {
         let w = (jobs[i].width.to_f32() * scale).ceil().max(2.0).to_u32()
         let h = (jobs[i].height.to_f32() * scale).ceil().max(2.0).to_u32()
-        if x + w + 4 > width {
+        if x + w + 2 * GUTTER > width {
             y += row
             row = 0
             x = 0
         }
-        if y + h + 4 > width / 2 || w + 4 > width { return false }
-        rects[i] = Rect { x: x + 2, y: y + 2, w, h }
-        x += w + 4
-        row = std.num.max(row, h + 4)
+        if y + h + 2 * GUTTER > height || w + 2 * GUTTER > width { return false }
+        rects[i] = Rect { x: x + GUTTER, y: y + GUTTER, w, h }
+        x += w + 2 * GUTTER
+        row = std.num.max(row, h + 2 * GUTTER)
     }
     true
 }
@@ -46,7 +49,7 @@ priv fn raster_sign(mut w: CommandWriter, mut out: [u32], job: raohe.geometry.Si
     w.push(mut out, [CMD_RASTER_SIGN, SIGN, at, r.x, r.y, r.w, r.h, job.id])
 }
 
-priv fn pack_signs(mut scene: raohe.geometry.SceneBuilder, width: u32, mut w: CommandWriter, mut out: [u32]) {
+priv fn pack_signs(mut scene: raohe.geometry.SceneBuilder, width: u32, height: u32, mut w: CommandWriter, mut out: [u32]) {
     let n = scene.sign_jobs.len()
     let order = Vec.with_capacity<u64>(n)
     for i in 0..n { order.push(i) }
@@ -56,12 +59,12 @@ priv fn pack_signs(mut scene: raohe.geometry.SceneBuilder, width: u32, mut w: Co
     let hi: f32 = 1.0
     for step in 0..14 {
         let mid = (lo + hi) * 0.5
-        if shelves(scene.sign_jobs, order, width, mid, mut rects) { lo = mid } else { hi = mid }
+        if shelves(scene.sign_jobs, order, width, height, mid, mut rects) { lo = mid } else { hi = mid }
     }
-    assert shelves(scene.sign_jobs, order, width, lo, mut rects)
+    assert shelves(scene.sign_jobs, order, width, height, lo, mut rects)
     for i in 0..n { raster_sign(mut w, mut out, scene.sign_jobs[i], rects[i]) }
     let dx = 1.0 / width.to_f32()
-    let dy = 2.0 * dx
+    let dy = 1.0 / height.to_f32()
     for i in 0..scene.materials.rows.len() {
         if scene.materials.rows[i].tex_source != 1 { continue }
         let r = rects[scene.materials.rows[i].tex_layer.to_u64()]

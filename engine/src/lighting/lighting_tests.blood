@@ -333,15 +333,18 @@ test "dilation cannot reintroduce a lamp shaded exactly on the receiving surface
     assert gi.light_ids[surface] == 1 && gi.sh_r[surface + 3] == 0
 }
 
-test "mirror reuses stationary views, clips below the pavement and refreshes on movement" {
+test "mirror preserves perspective depth, refreshes by frame five and follows movement" {
     let mirror = PlanarMirror.new()
     let proj = raohe.core.perspective(std.f32.HALF_PI, 1.6, 0.07, 96.0)
     let view = raohe.core.translate(raohe.core.v3(0.0, -1.6, 0.0))
     assert mirror.update(view, proj, 640, 400, 0, false)
     let low = raohe.core.mul_point(mirror.view_proj, raohe.core.v3(0.0, -0.01, -6.0))
     let street = raohe.core.mul_point(mirror.view_proj, raohe.core.v3(0.0, 0.0, -6.0))
-    assert low.z < -1.0 && street.z > -1.0 && street.z < 1.0
-    for i in 0..11 {
+    let near = raohe.core.mul_point(mirror.view_proj, raohe.core.v3(0.0, 0.0, -0.15))
+    let far = raohe.core.mul_point(mirror.view_proj, raohe.core.v3(0.0, 0.0, -120.0))
+    assert (near.z + 1.0).abs() < 0.00001 && (far.z - 1.0).abs() < 0.00001
+    assert low.z == street.z && street.z > near.z && street.z < far.z
+    for i in 0..4 {
         proj.m[8] = i.to_f32() * 0.0001
         assert !mirror.update(view, proj, 640, 400, 0, false)
     }

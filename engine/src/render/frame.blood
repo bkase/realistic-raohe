@@ -8,6 +8,7 @@ priv const OVER: u32 = 8
 priv const REPLACE: u32 = 16
 priv const SCATTER: u32 = 24
 priv const REVERSE: u32 = 32
+priv const PREPASS_RANGE: f32 = 40.0
 
 priv fn CommandWriter.begin(mut w: CommandWriter, mut out: [u32], fbo: u32, x: u32, y: u32, clear: u32 = 0) {
     w.cmd(mut out, CMD_BEGIN_PASS, fbo, x, y, clear)
@@ -41,17 +42,9 @@ priv fn viewport(x: u32, y: u32) -> raohe.core.Vec4 {
     raohe.core.v4(x.to_f32(), y.to_f32(), 1.0 / x.to_f32(), 1.0 / y.to_f32())
 }
 
-priv fn halton(index: u32, base: u32) -> f32 {
-    let i = index
-    let f: f32 = 1.0
-    let value: f32 = -0.5
-    while i > 0 {
-        f /= base.to_f32()
-        value += f * (i % base).to_f32()
-        i /= base
-    }
-    value
-}
+// A centred four-frame rotation. Keep fine wires within 0.195 px of
+// their unjittered positions on each axis.
+priv const JITTER: [(f32, f32); 4] = [(0.125, -0.375), (-0.375, -0.125), (0.375, 0.125), (-0.125, 0.375)]
 
 @derive(Copy)
 pub struct InstanceCount {
@@ -126,8 +119,7 @@ priv fn instance_streams(mut w: CommandWriter, mut out: [u32], p: raohe.geometry
         let limit = p.max_distance[tier.to_u64()]
         if small { limit *= prototypes[i].mesh.key.range_percent.to_f32() / 100.0 }
         if limit == 0.0 { continue }
-        let depth: f32 = if billboard || p.pass_mask != raohe.geometry.PASS_MAIN { 0.0 }
-                         else if tier >= 2 { 3.5 } else { 4.5 }
+        let depth = if billboard || p.pass_mask != raohe.geometry.PASS_MAIN { 0.0f32 } else { limit.min(PREPASS_RANGE) }
         let id = (PROTOTYPE + k.to_u32()) * 3 + 2
         counts[k] = stream(mut w, mut out, p, limit, depth, prototypes[i].clusters, prototypes[i].instance_bounds,
                            prototypes[i].instances, id, 0, if small { k.to_u32() + 1 } else { 0 })
@@ -161,9 +153,8 @@ priv fn prepare(mut s: EngineState, mut w: CommandWriter, mut out: [u32], vp: ra
     }
     let depth = params
     if mask == raohe.geometry.PASS_MAIN {
-        // Preserve food contact shadows up close. Distant trim writes
-        // its own depth in forward and never enters the normal buffer.
-        depth.max_distance = [distances[0].min(30.0), distances[1].min(11.0), distances[2].min(3.5), distances[3].min(2.5)]
+        // Only the longest-range tier extends beyond the GTAO prepass.
+        depth.max_distance[0] = distances[0].min(PREPASS_RANGE)
     }
     for mesh in mut s.geometry { mesh.cull(depth) }
     params
@@ -296,7 +287,7 @@ priv fn capture(mut s: EngineState, mut w: CommandWriter, mut out: [u32], eye: r
     if !s.small || startup { capture_cube(mut s, mut w, mut out, eye, dt, busy, startup) }
     // The compact build never retakes its cube: it stands for wherever you are.
     let c = if s.small { raohe.core.v3(eye.x, (eye.y - 0.13).max(0.87), eye.z) } else { s.probe.center }
-    s.frame.u_probe = raohe.core.v4(c.x, c.y, c.z, 0.0)
+    s.frame.u_probe = raohe.core.v4(c.x, c.y, c.z, dt.clamp(0.004, 0.05))
 }
 
 priv fn capture_cube(mut s: EngineState, mut w: CommandWriter, mut out: [u32], eye: raohe.core.Vec3, dt: f32, busy: bool, startup: bool) {
@@ -380,8 +371,9 @@ priv fn forward(mut s: EngineState, mut w: CommandWriter, mut out: [u32], eye: r
     w.begin(mut out, SCENE, x, y)
     w.bind(mut out, 15, OPAQUE)
     ranges(s, mut w, mut out, TEST | OVER, raohe.shaders.PROG_SURFACE_BLEND, raohe.geometry.BUCKET_BLEND)
-    ranges(s, mut w, mut out, TEST | REPLACE, raohe.shaders.PROG_PVC, raohe.geometry.BUCKET_REFRACT)
-    w.bind(mut out, 16, OPAQUE)
+    ranges(s, mut w, mut out, TEST | WRITE | REPLACE, raohe.shaders.PROG_PVC, raohe.geometry.BUCKET_REFRACT)
+    // Steam reads full-resolution depth, including the nearest curtain.
+    w.begin(mut out, NO_DEPTH, x, y)
     w.bind(mut out, 15, STEAM_NOISE)
     w.instances(mut out, OVER, raohe.shaders.PROG_STEAM, PLUME, 6, s.weather.plume_count)
 }
@@ -433,7 +425,7 @@ priv fn resolve(s: EngineState, mut w: CommandWriter, mut out: [u32], parity: u3
     w.instances(mut out, OVER, raohe.shaders.PROG_DRIP, BEAD, 6, s.weather.drip_count)
 }
 
-priv fn finish_lens(s: EngineState, mut w: CommandWriter, mut out: [u32], dt: f32, parity: u32) {
+priv fn finish_lens(mut s: EngineState, mut w: CommandWriter, mut out: [u32], dt: f32, parity: u32) {
     let x = s.width
     let y = s.height
     let src = SCENE
@@ -454,11 +446,26 @@ priv fn finish_lens(s: EngineState, mut w: CommandWriter, mut out: [u32], dt: f3
     }
     w.single(mut out, METER, 64, 64, raohe.shaders.PROG_EXPOSURE_METER)
     w.mips(mut out, METER)
-    w.params(mut out, [if s.history { dt } else { 0.0f32 }])
+    // Exposure lives in fixed-size targets and survives TAA resets.
+    w.params(mut out, [if s.exposure_ready { dt } else { 0.0f32 }])
     w.bind(mut out, 28, EXPOSURE + 1 - parity)
     w.single(mut out, EXPOSURE + parity, 1, 1, raohe.shaders.PROG_EXPOSURE_ADAPT)
+    s.exposure_ready = true
     w.bind(mut out, 27, EXPOSURE + parity)
     w.single(mut out, 0, x, y, raohe.shaders.PROG_COMPOSITE)
+}
+
+// Six seconds at rest, then eight seconds to move one message left.
+// Update just the UV texel (column 3) when the LED column changes.
+priv fn scroll_ticker(mut ticker: GateTicker, time: f32, mut w: CommandWriter, mut out: [u32]) {
+    if ticker.row == std.u32.MAX { return }
+    let scroll = ((time + 1.0) % 14.0 - 6.0).max(0.0) / 8.0
+    let step = (scroll * 204.0).round().to_u32()
+    if ticker.step == step { return }
+    ticker.step = step
+    let uv = ticker.uv
+    let at = w.write_f32(mut out, [uv.x, uv.y, uv.z + uv.x * (step.to_f32() / 204.0), uv.w])
+    w.cmd(mut out, CMD_UPLOAD_TEXTURE, MATERIAL, at, ticker.row, 3, 1)
 }
 
 pub fn render_frame(mut s: EngineState, dt: f32, mut w: CommandWriter, mut out: [u32]) {
@@ -473,15 +480,16 @@ pub fn render_frame(mut s: EngineState, dt: f32, mut w: CommandWriter, mut out: 
         s.height = y
         resize(mut w, mut out, x, y, mx, my, s.small)
     }
-    s.history = !changed && !s.walk.teleported && s.frame_id != 0
+    s.history = !changed && !s.walk.teleported && s.frame_id != 0 && s.quality.tier == s.last_tier
+    s.last_tier = s.quality.tier
     let eye = raohe.core.v3(s.walk.x, s.walk.y, s.walk.z)
     let f = FrameUbo.new()
     f.u_view = raohe.core.invert(s.walk.camera_matrix())
     let base_proj = raohe.core.perspective(raohe.core.deg_to_rad(s.walk.fov), x.to_f32() / y.to_f32(), 0.045, 120.0)
     f.u_proj = base_proj
-    let idx = (s.frame_id % 16) + 1
-    let jx = halton(idx, 2)
-    let jy = halton(idx, 3)
+    let jitter = JITTER[(s.frame_id % 4).to_u64()]
+    let jx = jitter.0 * 0.52
+    let jy = jitter.1 * 0.52
     f.u_viewport = viewport(x, y)
     f.u_proj.m[8] -= jx * 2.0 * f.u_viewport.z
     f.u_proj.m[9] -= jy * 2.0 * f.u_viewport.w
@@ -494,9 +502,12 @@ pub fn render_frame(mut s: EngineState, dt: f32, mut w: CommandWriter, mut out: 
     f.u_grid_inv_extent.w = s.quality.samples.to_f32()
     f.u_cam_pos = raohe.core.v4(eye.x, eye.y, eye.z, s.time)
     f.u_params = raohe.core.v4(1.0, 0.0, s.quality.tier.to_f32(), 1.0)
-    f.u_player = raohe.core.v4(s.walk.vx, s.walk.vz, s.walk.crouch_t, if s.walk.sheltered { 1.0 } else { 0.0 })
+    let shelter: f32 = if s.walk.sheltered { 1.0 } else { 0.0 }
+    s.shelter_smooth += (shelter - s.shelter_smooth) * (1.0 - (-dt * 4.5).exp())
+    f.u_player = raohe.core.v4(s.walk.vx, s.walk.vz, s.walk.crouch_t, s.shelter_smooth)
     f.u_footsteps = s.walk.footsteps
     s.frame = f
+    scroll_ticker(mut s.ticker, s.time, mut w, mut out)
     let tiles = shadow_tiles(mut s, mut w, mut out, eye)
     w.bind(mut out, 15, AO)
     capture(mut s, mut w, mut out, eye, dt, tiles > 1)
@@ -505,5 +516,5 @@ pub fn render_frame(mut s: EngineState, dt: f32, mut w: CommandWriter, mut out: 
     atmosphere(mut s, mut w, mut out, eye)
     let parity = s.frame_id % 2
     resolve(s, mut w, mut out, parity)
-    finish_lens(s, mut w, mut out, dt, parity)
+    finish_lens(mut s, mut w, mut out, dt, parity)
 }

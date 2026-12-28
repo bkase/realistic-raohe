@@ -3,14 +3,16 @@
 // active uniforms: GLSL ES 3.00 has no layout(binding = n).
 //
 // Units 0..14 stay bound. Unit 15 alternates between screen inputs and
-// steam noise. Unit 31 belongs exclusively to host texture edits.
+// steam noise. Units 22 and 23 serve two programs at once: a unit holds one
+// texture per target, so bloom's 2D inputs and the street's 2D arrays share
+// them without rebinding. Unit 31 belongs exclusively to host texture edits.
 namespace raohe.shaders
 
 pub const FRAME_UBO_BINDING: u32 = 0
 pub const PASS_UBO_BINDING: u32 = 1
 
 /// Sampler name to texture unit.
-pub const SAMPLER_UNITS: [(str, u32); 32] = [
+pub const SAMPLER_UNITS: [(str, u32); 34] = [
     ("uMatTable", 0),
     ("uProcAlbedoH", 1),
     ("uProcNormRM", 2),
@@ -42,7 +44,9 @@ pub const SAMPLER_UNITS: [(str, u32); 32] = [
     ("uExposureTex", 27),
     ("uExposurePrev", 28),
     ("uMeterTex", 29),
-    ("uSrcCube", 30)
+    ("uSrcCube", 30),
+    ("uGroundAlbedoH", 22),
+    ("uGroundNormRM", 23)
 ]
 
 pub const PROGRAM_COUNT: u32 = 31

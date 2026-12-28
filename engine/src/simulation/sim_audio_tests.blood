@@ -207,9 +207,9 @@ test "device floors, caps, profiling override, compact lock and HUD statistics" 
     let fixed = QualityState.new(QualityOptions { scale: 0.1 })
     assert desktop.max_size == 1850 && close(desktop.pixel_ratio(2000, 1000, 2.0), 0.925)
     assert perf.max_size == 1440 && perf.level == 2 && perf.minimum == 2
-    assert mobile.max_size == 960 && mobile.level == 2 && mobile.mirror_skip == 2
-    assert close(mobile.pixel_ratio(440, 956, 3.0) * 956.0, 960.0)
-    assert close(mobile.pixel_ratio(1024, 768, 2.0), 0.78125)
+    assert mobile.max_size == 1080 && mobile.level == 2 && mobile.mirror_skip == 2
+    assert close(mobile.pixel_ratio(440, 956, 3.0) * 956.0, 1080.0)
+    assert close(mobile.pixel_ratio(1024, 768, 2.0), (540000.0f32 / (1024.0 * 768.0)).sqrt())
     assert fast.max_size == 820 && close(fast.pixel_ratio(440, 956, 3.0) * 956.0, 820.0)
     assert fast.minimum == 3 && fast.scale == 0.86 && fast.mirror_scale == 0.405
     assert compact.max_size == 700 && compact.locked && compact.level == 0 && compact.samples == 0
@@ -232,19 +232,22 @@ test "weather seeds are 16-byte rows, layered, deterministic, and scale by prefi
     let desktop = WeatherState.new(QualityOptions {}, [], [], 0)
     let mobile = WeatherState.new(QualityOptions { mobile: true }, [], [], 0)
     let compact = WeatherState.new(QualityOptions { mobile: true, compact: true }, [], [], 0)
-    assert desktop.rain.len() == 18000 * 4 && desktop.splashes.len() == 2600 * 4
-    assert mobile.rain.len() == 7000 * 4 && mobile.splashes.len() == 1100 * 4
-    assert compact.rain.len() == 4000 * 4 && compact.splashes.len() == 850 * 4
+    assert desktop.rain.len() == 19400 * 4 && desktop.splashes.len() == 2650 * 4
+    let (drops, rings) = mobile.draw_counts(QualityState.new(QualityOptions { mobile: true }).rain_scale)
+    assert drops == 13192 && rings == 1802
+    assert compact.rain.len() == 6800 * 4 && compact.splashes.len() == 850 * 4
     let rng = raohe.core.Rng.new(177)
     for i in 0..compact.rain.len() {
         assert desktop.rain[i] == rng.next_f32() && desktop.rain[i] == compact.rain[i]
     }
-    assert RAIN_DEPTHS[0] == 7.0 && RAIN_DEPTHS[1] == 18.0 && RAIN_DEPTHS[2] == 42.0
+    assert RAIN_DEPTHS[0] == 15.0 && RAIN_DEPTHS[1] == 28.0 && RAIN_DEPTHS[2] == 42.0
+    assert rain_layer(0.31 / 37.7) == 0 && rain_layer(0.33 / 37.7) == 1
+    assert rain_layer(0.74 / 37.7) == 1 && rain_layer(0.76 / 37.7) == 2
     let counts = desktop.rain_layers
-    assert counts[0] + counts[1] + counts[2] == 18000
-    assert counts[0] > 9300 && counts[1] > 4900 && counts[2] > 2200
+    assert counts[0] + counts[1] + counts[2] == 19400
+    assert counts[0] > 5800 && counts[1] > 7900 && counts[2] > 4400
     let (rain, splashes) = desktop.draw_counts(0.52)
-    assert rain == 9360 && splashes == 1352
+    assert rain == 10088 && splashes == 1378
     assert desktop.drips.is_empty() && desktop.plumes.is_empty()
 }
 
@@ -263,10 +266,20 @@ test "edge drips, heat kind, short bowl wisps and independent animated stall pha
         assert weather.drips[i * 8 + 4] == 2.6 && weather.drips[i * 8 + 5] > 0.0
     }
     assert close(weather.drips[55 * 8 + 1], 1.979)
-    assert weather.plumes.len() == (2 + 4 + 4 + 4) * 8
-    assert weather.plumes[4] < 0.5 && weather.plumes[4] < weather.plumes[2 * 8 + 4]
-    assert weather.plumes[3] < weather.plumes[2 * 8 + 3] && weather.plumes[5] < weather.plumes[2 * 8 + 5]
-    assert weather.plumes[6 * 8 + 6] == 1.0 && weather.plumes[10 * 8 + 6] == 0.32
+    assert weather.plume_count == 4 * 12 && weather.plumes.len() == 4 * 12 * 8
+    for i in 0..4 {
+        let first = i * 12 * 8
+        assert weather.plumes[first + 2] == i.to_f32()
+        for k in 0..12 {
+            let offset = first + k * 8
+            for j in 0..7 { assert weather.plumes[offset + j] == weather.plumes[first + j] }
+            assert close(weather.plumes[offset + 7], weather.plumes[first + 7] + k.to_f32() / 12.0)
+        }
+    }
+    assert weather.plumes[4] < 0.5 && weather.plumes[4] < weather.plumes[12 * 8 + 4]
+    assert weather.plumes[3] == bowl.radius && weather.plumes[12 * 8 + 3] == pot.radius
+    assert weather.plumes[5] < weather.plumes[12 * 8 + 5]
+    assert weather.plumes[24 * 8 + 6] == 1.0 && weather.plumes[36 * 8 + 6] == 0.32
     assert std.mem.size_of<StallMotion>() == 16 && weather.motion.len() == 46
     let before = weather.motion[1]
     let rain = weather.rain[77]

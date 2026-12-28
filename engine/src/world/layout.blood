@@ -34,13 +34,13 @@ priv fn stall(mut stalls: Vec<Stall>, x: f32, z: f32, side: i32, w: f32, d: f32,
     stalls.push(Stall { x, z, side, w, d, menu, center, index, rot })
 }
 
-/// src/layout.js insertion order is also the stall ID and seed order.
+/// Keep src/layout.js insertion and seed order, using the menu IDs from signs.blood.
 /// Keep JS calculations in double precision until the final world coordinates.
 pub fn layout() -> Vec<Stall> {
     let stalls = Vec.with_capacity<Stall>(46)
     let menus: [[u32; 15]; 2] = [
-        [1, 9, 3, 7, 2, 10, 11, 8, 6, 0, 3, 1, 7, 5, 4],
-        [6, 2, 11, 4, 12, 9, 0, 3, 10, 7, 1, 12, 8, 2, 6]
+        [1, 5, 2, 11, 3, 7, 6, 10, 4, 0, 2, 1, 11, 9, 8],
+        [4, 3, 6, 8, 12, 5, 0, 2, 7, 11, 1, 12, 10, 3, 4]
     ]
     let j: u64 = 0
     for i in 0..17 {
@@ -55,7 +55,7 @@ pub fn layout() -> Vec<Stall> {
         }
         j += 1
     }
-    let middle: [u32; 13] = [0, 4, 8, 10, 5, 1, 12, 3, 6, 2, 11, 9, 7]
+    let middle: [u32; 13] = [0, 8, 10, 7, 9, 1, 12, 2, 4, 3, 6, 5, 11]
     let depths: [f32; 13] = [-5.9, -9.42, -13.03, -17.25, -25.7, -29.5, -33.13,
                              -36.96, -40.4, -49.0, -52.62, -56.7, -60.5]
     for i in 0..13 {
@@ -63,9 +63,9 @@ pub fn layout() -> Vec<Stall> {
         let x = 0.27 * (i.to_f64() * 4.5).sin()
         stall(mut stalls, x.to_f32(), depths[i], side, 3.2, 1.85, middle[i], true)
     }
-    stall(mut stalls, -5.85, 2.85, -1, 3.54, 2.12, 3, false)
-    stall(mut stalls, 5.65, 2.86, 1, 3.54, 2.12, 11, false)
-    stall(mut stalls, -6.35, 6.6, -1, 3.54, 2.12, 10, false)
+    stall(mut stalls, -5.85, 2.85, -1, 3.54, 2.12, 2, false)
+    stall(mut stalls, 5.65, 2.86, 1, 3.54, 2.12, 6, false)
+    stall(mut stalls, -6.35, 6.6, -1, 3.54, 2.12, 7, false)
     stalls
 }
 

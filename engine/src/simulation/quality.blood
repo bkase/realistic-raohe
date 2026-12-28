@@ -111,7 +111,7 @@ pub fn QualityState.new(options: QualityOptions) -> QualityState {
     let q = QualityState {
         minimum, mobile, compact, locked: compact || fixed,
         scale_override: if fixed { scale_override } else { 0.0 },
-        max_size: if compact { 700 } else if mobile && performance { 820 } else if mobile { 960 } else if performance { 1440 } else { 1850 },
+        max_size: if compact { 700 } else if mobile && performance { 820 } else if mobile { 1080 } else if performance { 1440 } else { 1850 },
         mirror_scale: if compact { 0.35 } else if mobile { 0.405 } else { 0.54 }
     }
     apply_level(mut q, minimum)
@@ -128,7 +128,7 @@ pub fn QualityState.pixel_ratio(q: QualityState, width: u32, height: u32, dpr: f
         // Toolbars and tablets can make the viewport nearly square. Bound
         // the area too, keeping the screen targets within the texture budget.
         let pixels = width.to_f32() * height.to_f32()
-        ratio = ratio.min((480000.0 / pixels.max(1.0)).sqrt())
+        ratio = ratio.min((540000.0 / pixels.max(1.0)).sqrt())
     }
     ratio * q.scale
 }

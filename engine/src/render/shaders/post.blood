@@ -3,7 +3,7 @@
 //
 //   halfz          half R32F        <- uSceneDepth
 //   gtao           half RGBA8       <- uHalfZ, uSceneNormal, GI volumes
-//   gtao_blur      half RGBA8       <- uAoRaw, uHalfZ
+//   gtao_blur      half RGBA8       <- uAoRaw, uHalfZ; packed, see GLSL_AO_PACK
 //   taa            full RGBA16F     <- uSceneColor, uHistory; uPass[0].x = history valid
 //   bloom_down     each level half the last, R11F or RGBA16F <- uBloomSrc
 //   bloom_up       <- uBloomSrc (smaller level), uBloomHigh (same size); uPass[0].x = spread, 0 = .62
@@ -45,9 +45,12 @@ void main(){
 #endif
   vec3 V=normalize(-p),Nw=worldDir(N);if(dot(N,V)<.02)N=normalize(N+V*(.02-dot(N,V)));
   float rpx=min(RADIUS/z*uProj[1][1]*.5*float(sz.y),float(sz.y)*.22);
-  if(z>40.||rpx<1.5){oAo=vec4(octE(Nw),1.,1.);return;}
-  float j0=uParams.z>1.5?ign(gl_FragCoord.xy):ignT(gl_FragCoord.xy);
-  float j1=uParams.z>1.5?fract(j0*7.13):fract(j0*7.13+.7548777*mod(frameIndex(),64.));
+  // The prepass ends at 40 m. Fade out before it does, so no edge walks along.
+  float keep=1.-smoothstep(28.,38.,z);
+  if(keep<=0.||rpx<1.5){oAo=vec4(octE(Nw),1.,1.);return;}
+  // Fixed to the screen. The 4x4 filter that follows averages this pattern
+  // out within the frame; a moving one would shimmer in every corner.
+  float j0=ign(gl_FragCoord.xy),j1=fract(j0*7.13);
   float vis=0.;vec3 bent=vec3(0.);
   int slices=2,steps=uParams.z>1.5?3:4;
   for(int i=0;i<slices;i++){
@@ -67,9 +70,9 @@ void main(){
     vec3 L=mat3(uView)*(dl/max(len,1e-6));
     if(len>1e-5&&dot(N,L)>.05){vec3 st=L*(.09/8.),r=p+N*(.0015+.0012*z)+st*j0;
       for(int k=0;k<8;k++){r+=st;vec2 ndc=(r.xy*vec2(uProj[0][0],uProj[1][1])/-r.z-uProj[2].xy)*.5+.5;if(any(greaterThan(abs(ndc-.5),vec2(.5))))break;
-        float dz=-r.z-texelFetch(uHalfZ,ivec2(ndc*vec2(sz)),0).r;if(dz>.0012+.0008*z&&dz<.05){cs=float(k)/8.*.55;break;}}
+        float dz=-r.z-texelFetch(uHalfZ,clamp(ivec2(ndc*vec2(sz)),ivec2(0),sz-1),0).r;if(dz>.0012+.0008*z&&dz<.05){cs=float(k)/8.*.55;break;}}
       cs=mix(cs,1.,smoothstep(6.,9.,z));}}
-  oAo=vec4(octE(normalize(worldDir(bent)+Nw*1e-3)),vis,cs);
+  oAo=vec4(octE(normalize(mix(Nw,worldDir(bent)+Nw*1e-3,keep))),mix(1.,vis,keep),cs);
 }
 "#
 
@@ -84,7 +87,7 @@ void main(){
   g=clamp(g,-.05*z,.05*z);
   for(int y=-2;y<2;y++)for(int x=-2;x<2;x++){ivec2 p=clamp(q+ivec2(x,y),ivec2(0),m);vec4 a=texelFetch(uAoRaw,p,0);vec3 n=octD(a.rg);
     float w=exp(-abs(texelFetch(uHalfZ,p,0).r-z-dot(g,vec2(x,y)))/(.010+.010*z))*(.15+.85*pow(sat(dot(n,c)),4.));s+=a.ba*w;b+=n*w;W+=w;}
-  oAo=vec4(octE(normalize(b+c*1e-3)),s/max(W,1e-4));
+  s/=max(W,1e-4);oAo=packAo(octE(normalize(b+c*1e-3)),s.x,s.y,z);
 }
 "#
 
@@ -95,25 +98,42 @@ layout(location=0) out vec4 oColor;
 vec3 Y(vec3 c){return vec3(dot(c,vec3(.25,.5,.25)),dot(c,vec3(.5,0.,-.5)),dot(c,vec3(-.25,.5,-.25)));}
 vec3 iY(vec3 c){return vec3(c.x+c.y-c.z,c.x+c.z,c.x-c.y-c.z);}
 vec3 squash(vec3 c){return c/(1.+peak(c));}
-vec3 unsquash(vec3 c){return c/max(1.-peak(c),1e-3);}
-vec3 catmull(vec2 uv){vec2 s=vec2(textureSize(uHistory,0)),p=uv*s,c=floor(p-.5)+.5,f=p-c,w0=f*(-.5+f*(1.-.5*f)),w1=1.+f*f*(-2.5+1.5*f),w2=f*(.5+f*(2.-1.5*f)),w3=f*f*(-.5+.5*f),w=w1+w2,m=(c+w2/w)/s,a=(c-1.)/s,b=(c+2.)/s;
-  vec4 r=vec4(textureLod(uHistory,vec2(m.x,a.y),0.).rgb,1.)*w.x*w0.y+vec4(textureLod(uHistory,vec2(a.x,m.y),0.).rgb,1.)*w0.x*w.y+vec4(textureLod(uHistory,m,0.).rgb,1.)*w.x*w.y+vec4(textureLod(uHistory,vec2(b.x,m.y),0.).rgb,1.)*w3.x*w.y+vec4(textureLod(uHistory,vec2(m.x,b.y),0.).rgb,1.)*w.x*w3.y;return max(r.rgb/r.a,0.);}
+vec3 unsquash(vec3 c){return c/max(1.-peak(c),.01);}
+// Catmull-Rom in five bilinear taps. zr = the depths they cover.
+vec3 catmull(vec2 uv,out vec2 zr){vec2 s=vec2(textureSize(uHistory,0)),p=uv*s,c=floor(p-.5)+.5,f=p-c,w0=f*(-.5+f*(1.-.5*f)),w1=1.+f*f*(-2.5+1.5*f),w2=f*(.5+f*(2.-1.5*f)),w3=f*f*(-.5+.5*f),w=w1+w2,m=(c+w2/w)/s,a=(c-1.)/s,b=(c+2.)/s;
+  vec4 t0=textureLod(uHistory,m,0.),t1=textureLod(uHistory,vec2(m.x,a.y),0.),t2=textureLod(uHistory,vec2(a.x,m.y),0.),t3=textureLod(uHistory,vec2(b.x,m.y),0.),t4=textureLod(uHistory,vec2(m.x,b.y),0.);
+  zr=vec2(min(t0.a,min(min(t1.a,t2.a),min(t3.a,t4.a))),max(t0.a,max(max(t1.a,t2.a),max(t3.a,t4.a))));
+  float k0=w.x*w.y,k1=w.x*w0.y,k2=w0.x*w.y,k3=w3.x*w.y,k4=w.x*w3.y;
+  return max((t0.rgb*k0+t1.rgb*k1+t2.rgb*k2+t3.rgb*k3+t4.rgb*k4)/(k0+k1+k2+k3+k4),0.);}
 void main(){
   ivec2 q=ivec2(gl_FragCoord.xy),lim=textureSize(uSceneColor,0)-1;vec2 px=uViewport.zw,u=gl_FragCoord.xy*px;
-  vec4 C=texelFetch(uSceneColor,q,0);vec3 m=vec3(0.),m2=vec3(0.),F=vec3(0.);float zn=C.a,W=0.;ivec2 zq=q;
-  for(int y=-1;y<2;y++)for(int x=-1;x<2;x++){ivec2 p=clamp(q+ivec2(x,y),ivec2(0),lim);vec4 s=texelFetch(uSceneColor,p,0);vec3 c=Y(squash(s.rgb));m+=c;m2+=c*c;
-    if(s.a<zn){zn=s.a;zq=p;}vec2 d=vec2(x,y)-uJitter.xy;float w=exp(-2.29*dot(d,d));F+=c*w;W+=w;}
+  vec4 C=texelFetch(uSceneColor,q,0);vec3 m=vec3(0.),m2=vec3(0.),F=vec3(0.),lo=vec3(9.),hi=vec3(-9.);float W=0.,zn=1e4,zx=0.;
+  for(int y=-1;y<2;y++)for(int x=-1;x<2;x++){ivec2 p=clamp(q+ivec2(x,y),ivec2(0),lim);vec4 s=texelFetch(uSceneColor,p,0);zn=min(zn,s.a);zx=max(zx,s.a);vec3 c=Y(squash(s.rgb));m+=c;m2+=c*c;lo=min(lo,c);hi=max(hi,c);
+    vec2 d=vec2(x,y)-uJitter.xy;float w=exp(-2.29*dot(d,d));F+=c*w;W+=w;}
   m/=9.;vec3 sd=sqrt(max(m2/9.-m*m,0.)),cur=F/W;
-  // Move with the closest surface in the neighbourhood, or edges tear.
-  vec2 zu=(vec2(zq)+.5)*px;vec4 h=uPrevViewProj*vec4(eyePos()+worldDir(viewFromUv(zu,zn)),1.);
-  vec2 mv=(h.xy/max(h.w,1e-4)*.5+.5-uJitter.zw*px)-(zu-uJitter.xy*px),hu=u+mv;
+  // Follow this pixel's own surface. Borrowing the nearest neighbour's motion
+  // drags the wall behind every awning and lantern along with it.
+  vec4 h=uPrevViewProj*vec4(eyePos()+worldDir(viewFromUv(u,C.a)),1.);
+  vec2 mv=(h.xy/max(h.w,1e-4)*.5+.5-uJitter.zw*px)-(u-uJitter.xy*px),hu=u+mv;
   float ok=uPass[0].x*step(1e-3,h.w)*step(max(abs(hu.x-.5),abs(hu.y-.5)),.5),speed=length(mv/px);
-  // A tight clamp follows the noise of nine samples, so loosen it while the
-  // pixel stands still. Real changes still fade in over some twenty frames.
-  vec3 H=ok>0.?Y(squash(catmull(hu))):cur,e=sd*mix(mix(2.4,1.25,sat(speed*2.)),.85,sat(speed*.1))+1e-4,d=H-m,a=abs(d/e);float k=max(a.x,max(a.y,a.z));H=k>1.?m+d/k:H;
-  vec3 c=unsquash(iY(mix(H,cur,mix(1.,mix(.045,.15,sat(speed*.06)),ok))));
-  if(!(c.r+c.g+c.b<1e4))c=C.rgb;
-  oColor=vec4(max(c,0.),C.a);
+  vec3 H=cur;
+  if(ok>0.){vec2 zr;H=Y(squash(catmull(hu,zr)));
+    // Was this surface there last frame? Compare the depths around both points,
+    // not one with one: wires and tile edges come and go with the jitter, and
+    // starting them afresh each time is exactly what makes them flash.
+    float dz=h.w-C.a,off=max(max(zr.x-zx-dz,zn+dz-zr.y),0.);ok*=1.-smoothstep(.006+.004*C.a,.03+.03*C.a,off);
+    // Moving, keep to the colours around the pixel. At rest their range breathes
+    // with the jitter, and clipping to it would pump; there the history forgets
+    // by itself. Never pull it below the pixel: a lamp is one bright texel in
+    // nine, and makes a poor average.
+    float rest=1.-sat(speed*3.),g=2.;vec3 a=min(max(lo,m-sd*g),cur),b=max(min(hi,m+sd*g),cur),
+      K=clamp(H,a,b),d=abs(H-K);float gap=max(d.x,max(d.y,d.z))/(.06+cur.x+H.x);H=mix(K,H,rest);
+    // Five frames of memory, so that steam, rain and lamps do not lag. A change
+    // no larger than the detail around the pixel is only the jitter, though, and
+    // is averaged out for longer. Moving pixels that disagree start over.
+    d=abs(cur-H)/(sd+.004);float calm=1.-smoothstep(.8,2.2,max(d.x,max(d.y,d.z)));
+    ok*=mix(.79,.93,calm)-.40*(1.-rest)*smoothstep(.25,.75,gap);}
+  oColor=vec4(storable(unsquash(iY(mix(cur,H,ok)))),C.a);
 }
 "#
 
@@ -156,11 +176,13 @@ in vec2 vUv;
 uniform sampler2D uSceneColor;
 layout(location=0) out vec4 oMeter;
 void main(){
-  vec2 c=vUv-.5,px=1./vec2(textureSize(uSceneColor,0)),o=vec2(.25/64.);vec3 s=vec3(0.);
-  for(int i=0;i<4;i++)s+=min(textureLod(uSceneColor,clamp(vUv+o*vec2(i&1,i>>1)*2.-o,px,1.-px),0.).rgb,vec3(8.));
+  // Sixteen even taps to a cell. With fewer, a lamp slipping between them
+  // nudges the exposure of the whole street.
+  vec2 c=vUv-.5,px=1./vec2(textureSize(uSceneColor,0));vec3 s=vec3(0.);
+  for(int i=0;i<16;i++)s+=min(textureLod(uSceneColor,clamp(vUv+(vec2(i&3,i>>2)-1.5)/256.,px,1.-px),0.).rgb,vec3(8.));
   float w=1.3-dot(c,c)*1.77;vec2 f=(vUv-vec2(.5,.478))*vec2(1.4,1.);float k=exp(-dot(f,f)*54.);
   // Focus averages in dioptres: a gap between two signs cannot pull it to infinity.
-  oMeter=vec4(log(.009+dot(s*.25,vec3(.222,.708,.07)))*w,w,clamp(1./max(textureLod(uSceneColor,vUv,0.).a,.05),.065,1.95)*k,k);
+  oMeter=vec4(log(.009+dot(s*.0625,vec3(.222,.708,.07)))*w,w,clamp(1./max(textureLod(uSceneColor,vUv,0.).a,.05),.065,1.95)*k,k);
 }
 "#
 
@@ -199,30 +221,33 @@ vec3 oetf(vec3 c){return mix(12.92*c,1.055*pow(max(c,1e-6),vec3(1./2.4))-.055,st
 // Each gathers light from a wide angle, so it never looks darker than the view.
 vec4 lensDrop(vec2 u,float asp){vec2 q=u*vec2(asp,1.)*vec2(4.3,3.5),id=floor(q);float r=h21(id+.7),T=uTime*(.045+.05*r)+r*13.,a=fract(T),s=h21(id+floor(T)*3.1);
   if(s<.80)return vec4(0.);vec2 d=fract(q)-vec2(.3+.4*h21(id+5.+floor(T)),.72-.34*a*a);d.y*=.86;float R=.075+.16*(s-.8)*5.*r,l=length(d)/R;
-  return vec4(d/R*exp(-l*l*.4),smoothstep(1.,.80,l)*smoothstep(0.,.03,a)*smoothstep(1.,.65,a),smoothstep(.55,.96,l));}
+  return vec4(d/R*exp(-l*l*.4),(1.-smoothstep(.80,1.,l))*smoothstep(0.,.03,a)*(1.-smoothstep(.65,1.,a)),smoothstep(.55,.96,l));}
 void main(){
   vec2 u=vUv,c=u-.5,px=1./vec2(textureSize(uSceneColor,0));float asp=uViewport.x*uViewport.w;vec2 ex=texelFetch(uExposureTex,ivec2(0),0).rg;
   vec4 s=textureLod(uSceneColor,u,0.);vec3 h=s.rgb;
-  // Restore the bite TAA's filter took out, without ringing on neon.
+  // Restore the bite TAA's filter took out. The budget is a share of the
+  // pixel itself, so nothing rings around neon or sparkles in the dark.
   vec3 n0=textureLod(uSceneColor,u+vec2(px.x,0.),0.).rgb,n1=textureLod(uSceneColor,u-vec2(px.x,0.),0.).rgb,n2=textureLod(uSceneColor,u+vec2(0.,px.y),0.).rgb,n3=textureLod(uSceneColor,u-vec2(0.,px.y),0.).rgb;
-  vec3 lo=min(h,min(min(n0,n1),min(n2,n3))),hi=max(h,max(max(n0,n1),max(n2,n3)));h=clamp(h+(h-(n0+n1+n2+n3)*.25)*.32,lo*.85,hi*1.12);
+  vec3 most=.003+h*.092;h+=clamp((h-(n0+n1+n2+n3)*.25)*.38,-most,most);
   // A wide lens barely defocuses: only what leaves the focal plane by dioptres.
   if(uParams.z<.5&&ex.y>0.){float coc=min(.0042,.0021*max(0.,abs(ex.y-1./max(s.a,.05))-.22));
-    if(coc>px.y*.8){vec3 a=h;float W=1.;for(int i=0;i<10;i++){float r=sqrt((float(i)+.5)/10.),t=2.3999632*float(i)+ign(gl_FragCoord.xy)*6.283;vec4 k=textureLod(uSceneColor,u+coc*r*vec2(cos(t)/asp,sin(t)),0.);float w=k.a>s.a-.12*s.a?1.:.12;a+=min(k.rgb,vec3(24.))*w;W+=w;}h=a/W;}}
+    if(coc>px.y*.47){vec3 a=s.rgb;float W=1.;for(int i=0;i<10;i++){float r=sqrt((float(i)+.5)/10.),t=2.3999632*float(i)+ign(gl_FragCoord.xy)*6.283;vec4 k=textureLod(uSceneColor,u+coc*r*vec2(cos(t)/asp,sin(t)),0.);float w=mix(.12,1.,smoothstep(.76*s.a,.92*s.a,k.a));a+=min(k.rgb,vec3(24.))*w;W+=w;}h=mix(h,a/W,smoothstep(px.y*.47,px.y*1.47,coc));}}
   vec3 b=textureLod(uBloomTex,u,0.).rgb,w=textureLod(uHalationTex,u,0.).rgb;
-  if(uPlayer.w<.5&&uParams.w>.05&&uParams.z<1.5){vec4 d=lensDrop(u,asp);if(d.z>.001){vec3 k=textureLod(uBloomTex,clamp(u-d.xy*.16*vec2(1./asp,1.),vec2(.01),vec2(.99)),0.).rgb;h=mix(h,max(k*(.8+.5*d.w),h*.9),d.z*.6);}}
+  float wet=(1.-uPlayer.w)*uParams.w;if(wet>.01&&uParams.z<1.5){vec4 d=lensDrop(u,asp);d.z*=wet;if(d.z>.001){vec3 k=textureLod(uBloomTex,clamp(u-d.xy*.16*vec2(1./asp,1.),vec2(.01),vec2(.99)),0.).rgb;h=mix(h,max(k*(.8+.5*d.w),h*.9),d.z*.6);}}
   h=mix(h,b,.075);
   // Halation: red light scattered back off the film base, seen only where
   // the surroundings are darker than the glow.
   h+=max(w-h*.25,0.)*vec3(1.,.27,.055)*.05;
-  h*=ex.x*(uParams.x>0.?uParams.x:1.)*1.7*(1.-.42*dot(c,c));
+  h*=ex.x*(uParams.x>0.?uParams.x:1.)*1.62*(1.-.42*dot(c,c));
   // AgX bleaches a bright red to salmon, but silk, lacquer and red neon are
   // what this street is made of. Keep the curve's brightness and give reds
   // their own ratios back, letting go again where a real sensor would clip.
   float top=max(peak(h),1e-4),red=smoothstep(.60,.93,1.-h.g/top)*smoothstep(.45,.80,1.-h.b/top)*step(top,h.r)*(1.-smoothstep(4.,16.,top));
   // As in colour film, a strong red layer holds back the weakest one, which
   // here is mostly haze lying over the dye.
-  vec3 d=oetf(agx(h,1.18,1.32)),dye=max(h-.70*min(h.g,h.b),0.)/max(top-.70*min(h.g,h.b),1e-4);d=mix(d,oetf(dye)*peak(d),.93*red);
+  // Shadows lean to the blue of the night sky, tungsten keeps the middle.
+  vec3 cool=vec3(1.002,1.007,1.046)*mix(vec3(.960,.996,1.060),vec3(1.),smoothstep(.02,.32,lum(h)));
+  vec3 d=oetf(agx(h*cool,1.06,1.30)),dye=max(h-.70*min(h.g,h.b),0.)/max(top-.70*min(h.g,h.b),1e-4);d=mix(d,oetf(dye)*peak(d),.93*red);
   ivec3 bn=ivec3((ivec2(gl_FragCoord.xy)+ivec2(int(mod(frameIndex()*37.,64.)),int(mod(frameIndex()*17.,64.))))&(textureSize(uProcNormRM,0).xy-1),23);
   vec4 g=texelFetch(uProcNormRM,bn,0);
   // Triangular dither hides 8-bit steps in the indigo; the shadows keep a
@@ -256,6 +281,7 @@ pub fn gtao_fs(normal_from_depth: bool) -> str {
 /// 4x4 depth- and normal-aware box over the raw occlusion.
 pub fn gtao_blur_fs() -> str {
     let s = begin()
+    s.push(GLSL_AO_PACK)
     s.push(GTAO_BLUR_FS)
     s
 }

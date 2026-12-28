@@ -1,5 +1,13 @@
 import assert from 'node:assert/strict'
 
+// Allow for rounding the two backing dimensions to whole pixels.
+function checkSize([w,h]) {
+  assert.ok(Math.max(w,h)<=1080 && (w-.5)*(h-.5)<=540000,`${w} × ${h} exceeds the phone cap`)
+}
+
+// Includes the 2048² sign atlas, 512² pavement pair and their mipmaps.
+const textureBudgetMiB=66
+
 // Exercise the touch layout in a browser engine on this host. The timings
 // from an emulated viewport do not predict the frame rate of a real phone.
 export async function phoneCheck(browser,url,watch){
@@ -34,9 +42,10 @@ export async function phoneCheck(browser,url,watch){
   console.log('Touch viewport',info)
   assert.ok(info.mobile && info.hasBounce && !info.probe && !info.samples)
   assert.equal(info.programs,31)
-  assert.ok(info.size[1]<=960 && info.size[1]>info.size[0])
+  checkSize(info.size)
+  assert.ok(info.size[1]>info.size[0])
   assert.ok(info.compact || info.profile>=2)
-  assert.ok(info.wasmMiB<65 && info.geometryMiB<38 && info.textureMiB<45 && info.totalMiB<145)
+  assert.ok(info.wasmMiB<65 && info.geometryMiB<42 && info.textureMiB<textureBudgetMiB && info.totalMiB<160)
   await page.waitForFunction(()=>document.querySelector('#frame-meter')?.textContent.includes('fps'))
   if(browser.browserType().name()==='chromium'){
     const cdp=await page.context().newCDPSession(page)
@@ -75,7 +84,7 @@ export async function phoneCheck(browser,url,watch){
   })
   console.log('Rotated viewport after walking',state)
   assert.ok(!state.lost && !state.error && !state.shaderError && !state.samples)
-  assert.ok(state.size[0]<=960)
+  checkSize(state.size)
   assert.ok(state.programs<=info.programs+2)
   // A browser toolbar or tablet increases the area at the same long side.
   for (const [width,height] of [[440,788],[1024,768]]) {
@@ -84,8 +93,11 @@ export async function phoneCheck(browser,url,watch){
       const gl=market.gl
       return Math.abs(gl.drawingBufferWidth/gl.drawingBufferHeight-aspect)<.01
     },width/height)
-    const texture=await page.evaluate(()=>market.stats.texture/1048576)
-    assert.ok(texture<45,`${width} × ${height} used ${texture} MiB of textures`)
+    const {size,texture}=await page.evaluate(()=>({
+      size:[market.gl.drawingBufferWidth,market.gl.drawingBufferHeight],texture:market.stats.texture/1048576
+    }))
+    checkSize(size)
+    assert.ok(texture<textureBudgetMiB,`${width} × ${height} used ${texture} MiB of textures`)
   }
   await page.close()
 }

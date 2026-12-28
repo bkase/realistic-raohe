@@ -33,8 +33,12 @@ priv const NO_DEPTH: u32 = 47
 priv const CUBE_FBO: u32 = 48
 priv const STEAM_NOISE: u32 = 49
 priv const FILTER_FBO: u32 = 50
+priv const GROUND_ALBEDO: u32 = 51
+priv const GROUND_NORMAL: u32 = 52
 
-// Sized GL formats. Texture flags: linear 1, mipmaps 2, repeat 4.
+// Texture flags: linear 1, mipmaps 2, repeat 4, anisotropy 8.
+priv const ANISO: u32 = 8
+// Sized GL formats.
 priv const RG8: u32 = 0x822b
 priv const R11G11B10F: u32 = 0x8c3a
 priv const R8: u32 = 0x8229
@@ -97,11 +101,22 @@ pub fn programs(mut w: CommandWriter, mut out: [u32], first: u64, end: u64) {
 }
 
 pub fn surface_arrays(mut w: CommandWriter, mut out: [u32], size: u32, small: bool) {
-    w.tex(mut out, ALBEDO, SRGB, size, size, 7, 1, raohe.art.LAYER_COUNT)
-    w.tex(mut out, NORMAL_RM, RGBA, size, size, 7, 1, raohe.art.LAYER_COUNT)
+    w.tex(mut out, ALBEDO, SRGB, size, size, 7 | ANISO, 1, raohe.art.LAYER_COUNT)
+    w.tex(mut out, NORMAL_RM, RGBA, size, size, 7 | ANISO, 1, raohe.art.LAYER_COUNT)
+    // Only the street needs full-size arrays on a phone. Units 22/23
+    // keep these array bindings alongside bloom's 2D textures.
+    if small {
+        let road = raohe.art.SIZE_DESKTOP.to_u32()
+        w.tex(mut out, GROUND_ALBEDO, SRGB, road, road, 7 | ANISO, 1)
+        w.tex(mut out, GROUND_NORMAL, RGBA, road, road, 7 | ANISO, 1)
+    }
+    w.bind(mut out, 22, if small { GROUND_ALBEDO } else { ALBEDO })
+    w.bind(mut out, 23, if small { GROUND_NORMAL } else { NORMAL_RM })
     let side: u32 = if small { 512 } else { 1536 }
-    w.tex(mut out, PHOTO, SRGB, side, side, 3, 1, 5)
-    for i in 0..5 { w.cmd(mut out, CMD_REQUEST_IMAGE, PHOTO, i.to_u32()) }
+    // Page zero only appears on rasterized menus. Upload pages 1..4
+    // into layers 0..3 and translate their material indices below.
+    w.tex(mut out, PHOTO, SRGB, side, side, 3 | ANISO, 1, 4)
+    for i in 0..4 { w.cmd(mut out, CMD_REQUEST_IMAGE, PHOTO, i.to_u32(), i.to_u32() + 1) }
     w.mips(mut out, PHOTO)
 }
 
@@ -132,12 +147,63 @@ pub fn asphalt(mut s: raohe.art.Synth, bytes: [u8]) {
     }
 }
 
-pub fn materials(mut w: CommandWriter, mut out: [u32], mut scene: raohe.geometry.SceneBuilder, small: bool) {
-    let width: u32 = if small { 1536 } else { 4096 }
-    w.tex(mut out, SIGN, SRGB, width, width / 2, 3)
-    pack_signs(mut scene, width, mut w, mut out)
+// Preserve layer zero for other materials in the smaller procedural array.
+priv fn reduce_ground(src: [u8], mut dst: [u8]) {
+    let width = raohe.art.SIZE_MOBILE
+    let step = raohe.art.SIZE_DESKTOP / width
+    for y in 0..width {
+        for x in 0..width {
+            let sum = [0u32; 4]
+            for j in 0..step {
+                let p = ((y * step + j) * raohe.art.SIZE_DESKTOP + x * step) * 4
+                for i in 0..step {
+                    for k in 0..4 { sum[k] += src[p + 4 * i + k].to_u32() }
+                }
+            }
+            for k in 0..4 { dst[(y * width + x) * 4 + k] = (sum[k] / (step * step).to_u32()).to_u8() }
+        }
+    }
+}
+
+priv fn mobile_ground(mut w: CommandWriter, mut out: [u32], road: raohe.art.Synth) -> raohe.art.Synth {
+    let a = w.write_bytes(mut out, road.albedo_height)
+    let b = w.write_bytes(mut out, road.normal_rough_metal)
+    w.upload(mut out, GROUND_ALBEDO, a)
+    w.upload(mut out, GROUND_NORMAL, b)
+    w.mips(mut out, GROUND_ALBEDO)
+    w.mips(mut out, GROUND_NORMAL)
+    let small = raohe.art.Synth.new(raohe.art.SIZE_MOBILE)
+    reduce_ground(road.albedo_height, mut small.albedo_height)
+    reduce_ground(road.normal_rough_metal, mut small.normal_rough_metal)
+    small
+}
+
+pub struct GateTicker {
+    pub row: u32 = std.u32.MAX
+    pub uv: raohe.core.Vec4 = raohe.core.Vec4 {}
+    pub step: u32 = 0
+}
+
+pub fn materials(mut w: CommandWriter, mut out: [u32], mut scene: raohe.geometry.SceneBuilder, small: bool, mut ticker: GateTicker) {
+    let width: u32 = if small { 2048 } else { 4096 }
+    let height: u32 = 2048
+    w.tex(mut out, SIGN, SRGB, width, height, 3 | ANISO)
+    pack_signs(mut scene, width, height, mut w, mut out)
+    if ticker.row != std.u32.MAX {
+        // Show one of the two adjacent copies of the message at a time.
+        let i = ticker.row.to_u64()
+        scene.materials.rows[i].uv_scale.x *= 0.5
+        let m = scene.materials.rows[i]
+        ticker.uv = raohe.core.v4(m.uv_scale.x, m.uv_scale.y, m.uv_bias.x, m.uv_bias.y)
+    }
     w.upload(mut out, SIGN, 0)
     w.mips(mut out, SIGN)
+    for m in mut scene.materials.rows {
+        if m.tex_source == 2 {
+            assert m.tex_layer >= 1 && m.tex_layer <= 4
+            m.tex_layer -= 1
+        }
+    }
     let data: Vec<f32> = []
     scene.materials.pack_f32(mut data)
     let at = w.write_f32(mut out, data)
@@ -265,7 +331,7 @@ priv fn target(mut w: CommandWriter, mut out: [u32], id: u32, format: u32, x: u3
 priv fn resize(mut w: CommandWriter, mut out: [u32], x: u32, y: u32, mx: u32, my: u32, small: bool) {
     let hx = (x + 1) / 2
     let hy = (y + 1) / 2
-    w.tex(mut out, MIRROR_DEPTH, Z16, mx, my)
+    w.tex(mut out, MIRROR_DEPTH, Z24, mx, my)
     target(mut w, mut out, MIRROR, HDR, mx, my, 3, MIRROR_DEPTH)
     w.tex(mut out, DEPTH, Z24, x, y)
     target(mut w, mut out, NORMAL, RG8, x, y, 0, DEPTH)
@@ -274,7 +340,7 @@ priv fn resize(mut w: CommandWriter, mut out: [u32], x: u32, y: u32, mx: u32, my
     target(mut w, mut out, AO, RGBA, hx, hy)
     target(mut w, mut out, SCENE, HDR, x, y, 1, DEPTH)
     w.cmd(mut out, CMD_CREATE_FBO, NO_DEPTH, SCENE)
-    // PVC and steam read view depth from alpha. A half-size linear copy
+    // PVC samples opaque colour and view depth. A half-size linear copy
     // supplies the blur on small screens without a second mip chain.
     if small { target(mut w, mut out, OPAQUE, HDR, hx, hy) }
     else { target(mut w, mut out, OPAQUE, HDR, x, y, 3) }

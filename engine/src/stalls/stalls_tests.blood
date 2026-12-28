@@ -39,15 +39,15 @@ priv fn validate_signs(s: raohe.geometry.SceneBuilder) {
             assert m.tex_layer.to_u64() < s.sign_jobs.len()
             let _ = signs.insert(m.tex_layer)
         } else if m.tex_source == 2 {
-            assert m.tex_layer < 4
+            assert m.tex_layer >= 1 && m.tex_layer < 4
             let _ = pages.insert(m.tex_layer)
-            let size: f32 = if m.tex_layer == 0 { 0.25 } else { 1.0 / 3.0 }
+            let size: f32 = 1.0 / 3.0
             assert m.uv_scale.x < size && m.uv_scale.x > size * 0.95 && m.uv_scale.y == m.uv_scale.x
             assert m.uv_bias.x > 0.0 && m.uv_bias.y > 0.0
             assert m.uv_bias.x + m.uv_scale.x < 1.0 && m.uv_bias.y + m.uv_scale.y < 1.0
         }
     }
-    assert signs.len() == s.sign_jobs.len() && signs.len() >= 40 && pages.len() == 4
+    assert signs.len() == s.sign_jobs.len() && signs.len() >= 40 && pages.len() == 3
     for i in 0..s.sign_jobs.len() {
         let job = s.sign_jobs[i]
         assert job.id == i.to_u32() && !job.glyphs.is_empty()
@@ -92,6 +92,30 @@ priv fn validate_lights(s: raohe.geometry.SceneBuilder) {
         if h.kind == .Smoke { smoke = true }
     }
     assert steam && oil && smoke
+}
+
+test "each menu board carries one rasterized photo and one physical quad" {
+    let s = raohe.geometry.SceneBuilder.new()
+    for id in 0..13 {
+        let signs = shop_signs(mut s, id.to_u32())
+        let job = s.materials.rows[signs.board.to_u64()].tex_layer.to_u64()
+        assert s.sign_jobs[job].photo.is_some()
+        menu_board(mut s, signs, v(0.0, 0.0, 0.0), 1.0, 0.5)
+    }
+    assert s.chunks.len() == 1 && s.chunks[0].indices.len() == 13 * 6
+}
+
+test "mobile vessels, lids and round food retain at least twenty segments after primitive reduction" {
+    let s = raohe.geometry.SceneBuilder.new()
+    s.reduced = true
+    let _ = raohe.geometry.register_prototypes(mut s)
+    let p = v(0.0, 0.0, 0.0)
+    vessel(mut s, 0, p, [q(0.085, 0.0), q(0.2, 0.2)])
+    assert s.chunks[0].vertex_count() == 2 * 21
+    post(mut s, 0, p, 0.16, 0.02)
+    assert s.chunks[0].indices.len() == 20 * (6 + 12)
+    oval(mut s, 0, p, 0.12, 0.04, 0.11)
+    assert s.chunks[0].vertex_count() == (2 + 4 + 11) * 21
 }
 
 test "night market layout, shelter, lamps, food and finite draw bounds" {

@@ -16,7 +16,7 @@ priv fn empty_scene() -> ArchScene {
 
 priv fn street() -> ArchScene {
     let w = empty_scene()
-    build_architecture(mut w.s, w.p, ARCH_SEED)
+    let _ = build_architecture(mut w.s, w.p, ARCH_SEED)
     build_street_furniture(mut w.s, w.p, ARCH_SEED)
     w
 }
@@ -56,7 +56,14 @@ test "skipping ahead lands where stepping does" {
 
 test "lots, lamps, shelter and collision match the original street" {
     let w = empty_scene()
-    build_architecture(mut w.s, w.p, ARCH_SEED)
+    let ticker = build_architecture(mut w.s, w.p, ARCH_SEED)
+    let row = w.s.materials.rows[ticker.to_u64()]
+    assert row.tex_source == 1
+    let job = w.s.sign_jobs[row.tex_layer.to_u64()]
+    assert job.width == 2048 && job.glyphs.len() == 6
+    for i in 0..3 {
+        assert job.glyphs[i].text == job.glyphs[i + 3].text && job.glyphs[i].x + 1024.0 == job.glyphs[i + 3].x
+    }
     assert w.s.lamps.len() == 276 && w.s.blocks.len() == 61 && w.s.roofs.len() == 46 && w.s.contacts.len() == 61
     assert lamp_is(w.s.lamps[0], -4.57, 2.72, 0.88, 7962367, 1.83, 5.0)
     assert lamp_is(w.s.lamps[14], 1.89, 4.07136, 0.0, 16727305, 1.75, 5.5)
@@ -111,6 +118,19 @@ test "every mesh is finite, indexed and bound to a material" {
     }
     for b in w.s.occluders { assert finite_box(b) }
     assert w.s.prototypes[w.p.sphere_impostor_bulb.to_u64()].instance_bounds.len() > 2500
+}
+
+test "matching finishes still distinguish atlas offsets and subsurface tints" {
+    let table = raohe.MaterialTable.new()
+    let m = raohe.MaterialDef { tex_source: 2, tex_layer: 4 }
+    let first = arch_material(mut table, m)
+    assert arch_material(mut table, m) == first
+    m.uv_bias.x = 0.3
+    assert arch_material(mut table, m) != first
+    m.uv_bias.y = 0.2
+    let offset = arch_material(mut table, m)
+    m.sss_tint.z = 0.6
+    assert arch_material(mut table, m) != offset && table.rows.len() == 4
 }
 
 test "materials stay inside the frozen texture tables" {

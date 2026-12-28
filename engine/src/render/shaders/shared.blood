@@ -16,6 +16,9 @@
 //   Scene alpha Linear view depth in metres. In the mirror it is the distance
 //               from the mirrored eye, which the pavement turns into ray length.
 //               Blend with (ONE, ONE_MINUS_SRC_ALPHA, ZERO, ONE) to keep it.
+//   AO target   The blurred AO packs linear view depth beside its normal, see
+//               GLSL_AO_PACK. The surface shader already uses all 16 samplers
+//               a phone guarantees, so it cannot bind uHalfZ as well.
 //   Roof map    uv = (xz + (24, 76)) / (48, 96). R = height / 20 m,
 //               G = contact darkness (0 = open), B = puddle bias, A = parasol.
 //   GI volumes  w = mean incident radiance, xyz = 2 * mean(radiance * dir).
@@ -77,6 +80,8 @@ layout(std140) uniform FrameUBO {
   vec4 uProbe;
 };
 #define uTime uCamPos.w
+// Seconds since the last frame, clamped to [.004, .05] by the host.
+#define uDt uProbe.w
 #define MAIN_PASS (uParams.y<.5)
 #define MIRROR_PASS (uParams.y>.5&&uParams.y<1.5)
 vec3 eyePos(){return -(uView[3].xyz*mat3(uView));}
@@ -96,6 +101,10 @@ pub const GLSL_MATH: str = r#"
 float sq(float x){return x*x;}
 float lum(vec3 c){return dot(c,vec3(.2126,.7152,.0722));}
 float peak(vec3 c){return max(c.r,max(c.g,c.b));}
+// Storable radiance. Highlights saturate; only a NaN turns black.
+vec3 storable(vec3 c){c=clamp(c,vec3(0.),vec3(64.));return c.r+c.g+c.b>=0.?c:vec3(0.);}
+// Scale the whole colour, so a capped lamp keeps its hue.
+vec3 capped(vec3 c,float m){return c*min(1.,m/max(peak(c),1e-4));}
 float ign(vec2 p){return fract(52.9829189*fract(dot(p,vec2(.06711056,.00583715))));}
 float ignT(vec2 p){return fract(ign(p)+.61803399*mod(frameIndex(),256.));}
 vec2 octE(vec3 n){n/=abs(n.x)+abs(n.y)+abs(n.z);vec2 s=vec2(n.x>=0.?1.:-1.,n.y>=0.?1.:-1.);return (n.z>=0.?n.xy:(1.-abs(n.yx))*s)*.5+.5;}
@@ -170,13 +179,14 @@ Mat fetchMat(uint id,uint more){int i=int(id);vec4 a=texelFetch(uMatTable,ivec2(
 // Signs and lamps look brighter to water and steel than to the lens: the film
 // keeps its physical F0 of .02 and still returns a readable neon streak.
 vec3 twoLuminance(vec3 e,float mirrorScale){return min(e*mix(1.,max(mirrorScale,1.),step(.5,uParams.y)),vec3(24.));}
-float alphaAt(Mat m,vec2 uv){vec2 u=uv*m.uvS+m.uvB;return m.opacity*(m.src==1?texture(uSignAtlas,u).a:m.src==2?texture(uPhotoAtlas,vec3(u,m.layer)).a:1.);}
+// Cutout coverage. The caller takes the UV derivatives before it branches.
+float alphaAt(Mat m,vec2 uv,vec2 du,vec2 dv){vec2 u=uv*m.uvS+m.uvB;du*=m.uvS;dv*=m.uvS;return m.opacity*(m.src==1?textureGrad(uSignAtlas,u,du,dv).a:m.src==2?textureGrad(uPhotoAtlas,vec3(u,m.layer),du,dv).a:1.);}
 struct Tex{vec3 alb;float h,a;vec3 N;float rough,metal;};
 mat3 cotangent(vec3 N,vec3 px,vec3 py,vec2 ux,vec2 uy){vec3 a=cross(py,N),b=cross(N,px),T=a*ux.x+b*uy.x,B=a*ux.y+b*uy.y;float s=inversesqrt(max(max(dot(T,T),dot(B,B)),1e-24));return mat3(T*s,B*s,N);}
 // uvScale.x == 0 selects world-space triplanar mapping with uvScale.y tiles per
 // metre. Sculpted meshes have no UVs, and boxes of any size keep one grain size.
-Tex sampleTex(Mat m,vec2 uv0,vec3 P,vec3 N,vec3 px,vec3 py){
-  vec2 du=dFdx(uv0),dv=dFdy(uv0);
+// px, py, du and dv are the screen derivatives of P and uv0.
+Tex sampleTex(Mat m,vec2 uv0,vec3 P,vec3 N,vec3 px,vec3 py,vec2 du,vec2 dv){
   Tex t;t.alb=vec3(1.);t.h=.5;t.a=1.;t.N=N;t.rough=m.rough;t.metal=m.metal;
   if(m.layer<-.5||m.layer>254.5)return t;
   bool proc=m.src==0||m.src==3;
@@ -205,12 +215,14 @@ Tex sampleTex(Mat m,vec2 uv0,vec3 P,vec3 N,vec3 px,vec3 py){
 pub const GLSL_BRDF: str = r#"
 float D_ggx(float nh,float a2){float d=(nh*a2-nh)*nh+1.;return a2/max(PI*d*d,1e-7);}
 float V_smith(float nl,float nv,float a2){return .5/max(nl*sqrt((nv-nv*a2)*nv+a2)+nv*sqrt((nl-nl*a2)*nl+a2),1e-5);}
-vec3 F_schlick(vec3 f0,float u){float x=1.-u,y=x*x;return f0+(1.-f0)*(y*y*x);}
-float F_water(float u){float x=1.-u,y=x*x;return .02+.98*y*y*x;}
+vec3 F_schlick(vec3 f0,float u){float x=max(1.-u,0.),y=x*x;return f0+(1.-f0)*(y*y*x);}
+float F_water(float u){float x=max(1.-u,0.),y=x*x;return .02+.98*y*y*x;}
 float D_aniso(float nh,float th,float bh,float at,float ab){float s=at*ab;vec3 d=vec3(ab*th,at*bh,s*nh);float k=s/max(dot(d,d),1e-9);return s*k*k/PI;}
 float V_aniso(float nl,float nv,float tl,float bl,float tv,float bv,float at,float ab){return min(.5/max(nl*length(vec3(at*tv,ab*bv,nv))+nv*length(vec3(at*tl,ab*bl,nl)),1e-5),4.);}
-// Widen alpha^2 by the normal's screen-space variance: no sparkling edges.
-float specAA(vec3 N,float a2){vec3 x=dFdx(N),y=dFdy(N);return sat(a2+min(.5*(dot(x,x)+dot(y,y)),.18));}
+// Screen-space variance of the vertex normal, which widens alpha^2 so edges do
+// not sparkle. A bumped normal is itself built from derivatives: differencing
+// it again is noise, so take these from the interpolated normal, before any branch.
+float normalVar(vec3 nx,vec3 ny){return min(.5*(dot(nx,nx)+dot(ny,ny)),.18);}
 // Porous base under a water film (Lekner-Dorf): light trapped by total internal
 // reflection. Keeps 54% of a .1 albedo; the usual pow(A,1.8) keeps 16%.
 vec3 wetAlbedo(vec3 A,float w,float por){return mix(A,.98*A*.528/(1.-.472*A),w*por);}
@@ -238,7 +250,8 @@ GI gather(vec3 P,vec3 N,vec3 bent){vec3 u=gridUvw(P+N*.24);vec4 r=textureLod(uGi
   GI o;o.E=vec3(shE(r,bent),shE(g,bent),shE(b,bent));o.back=vec3(shE(r,-N),shE(g,-N),shE(b,-N));
   vec3 d=r.xyz*.3+g.xyz*.59+b.xyz*.11;float L=dot(vec3(r.w,g.w,b.w),vec3(.3,.59,.11)),l=length(d);
   o.dir=l>1e-6?d/l:N;o.dom=sat(.5*l/max(L,1e-5));o.sky=s.w*(.5+.5*dot(N,normalize(s.xyz*2.-1.+vec3(0,1e-3,0))));
-  o.E+=vec3(.030,.044,.095)*o.sky;return o;}
+  // City glow off the clouds, and a little of it even under the deepest roof.
+  o.E+=mix(vec3(.012,.012,.015),vec3(.044,.066,.105),o.sky);return o;}
 "#
 
 /// One depth texture bound twice: unit 12 through a comparing sampler object,
@@ -247,12 +260,13 @@ pub const GLSL_SHADOW: str = r#"
 uniform sampler2DShadow uShadowCmp;
 uniform sampler2D uShadowRaw;
 const float SK=.277154,SA=1.014295,SB=.106501;
-float shadowPCSS(vec3 d,vec3 N,float slot,float lampR,vec2 rnd,int nb,int np){
+// `soft` fades from a fixed small kernel (0) to contact hardening (1).
+float shadowPCSS(vec3 d,vec3 N,float slot,float lampR,vec2 rnd,int nb,int np,float soft){
   float tile=float(textureSize(uShadowRaw,0).x)*.25,texel=d.y/(SK*tile),nl=sat(dot(N,normalize(d)));
   d-=N*texel*(.6+1.9*sqrt(1.-nl*nl));
   float z=max(d.y,.106);vec2 q=vec2(-d.x,d.z)*SK/z;float e=max(abs(q.x),abs(q.y));if(e>.49)return 1.;
   vec2 org=vec2(mod(slot-1.,4.),floor((slot-1.)*.25))*.25;float lo=1.5/tile*.25,hi=.25-lo;q=(q+.5)*.25;
-  float ref=SA-SB/z,srch=clamp(lampR*SK/z*.4,lo,.022),zb=0.,cnt=0.,a0=rnd.x*2.*PI,pen=lo;
+  float ref=SA-SB/z,srch=clamp(lampR*SK/z*.4,lo,.022),zb=0.,cnt=0.,hit=1.,a0=rnd.x*2.*PI,pen=lo;
   // Rotate the fixed golden-angle spiral once. Blocker and comparison
   // taps share the directions, with independent radial normalisation.
   // The three quality presets use (nb,np) = (5,8), (4,5), or (0,4).
@@ -267,8 +281,10 @@ float shadowPCSS(vec3 d,vec3 N,float slot,float lampR,vec2 rnd,int nb,int np){
     BLOCKER(p0) BLOCKER(p1) BLOCKER(p2) BLOCKER(p3)
     if(nb==5)BLOCKER(p4)
 #undef BLOCKER
-    if(cnt<.5)return 1.;
-    zb/=cnt;pen=clamp(lampR*(z-zb)/zb*SK/z*.25,lo*.7,.03);
+    // A few stray taps decide whether a blocker exists at all. Ease the shadow
+    // in with their share instead of switching it on with the first one.
+    hit=mix(1.,smoothstep(0.,.55,cnt/float(nb)),soft);if(hit<=0.)return 1.;
+    if(cnt>.5){zb/=cnt;pen=mix(lo,clamp(lampR*max(z-zb,0.)/max(zb,.05)*SK/z*.25,lo*.7,.03),soft);}
   }
   float scale=pen*inversesqrt(float(np));
 #define PCF(P) textureLod(uShadowCmp,vec3(org+clamp(q+scale*(P),lo,hi),ref),0.)
@@ -279,7 +295,8 @@ float shadowPCSS(vec3 d,vec3 N,float slot,float lampR,vec2 rnd,int nb,int np){
     v+=PCF(rot*vec2(-.25960430,.96571507)*sqrt(6.+rnd.y));
     v+=PCF(rot*vec2(-.46090702,-.88744843)*sqrt(7.+rnd.y));}
 #undef PCF
-  return mix(v/float(np),1.,smoothstep(.40,.49,e));}
+  // Light still scatters into the darkest shadow: never let one reach black.
+  return mix(1.,.08+.92*v/float(np),hit*(1.-smoothstep(.40,.49,e)));}
 "#
 
 /// Roof map lookups and the surface wetness model.
@@ -292,7 +309,7 @@ float openSky(vec2 xz,float y){float h=roofMap(xz).r*20.;h=max(h,roofMap(xz-WIND
 // x = coverage, y = signed slope across the thread.
 vec2 streaks(float u,float y,float t){vec2 o=vec2(0.);
   for(int i=0;i<2;i++){float k=i==0?21.:47.,c=u*k,id=floor(c),r=h21(vec2(id,3.7+k)),f=fract(c)-.5+.22*sin(y*(5.+r*9.)+r*40.)+.08*sin(y*31.+r*9.);
-    float w=.10+.16*r,a=smoothstep(w,w*.35,abs(f))*step(.42,r),p=fract(y*(.22+.3*r)+t*(.05+.16*r)+r*9.),run=smoothstep(0.,.05,p)*smoothstep(1.,.18,p);
+    float w=.10+.16*r,a=(1.-smoothstep(w*.35,w,abs(f)))*step(.42,r),p=fract(y*(.22+.3*r)+t*(.05+.16*r)+r*9.),run=smoothstep(0.,.05,p)*(1.-smoothstep(.18,1.,p));
     o.x=max(o.x,a*run);o.y+=a*run*f/w;}
   return o;}
 // Beads on non-porous paint, plastic and steel. xy = slope, z = coverage.
@@ -307,9 +324,13 @@ vec3 beads(vec2 q,float t){vec3 o=vec3(0.);
 /// they would really hit, or reflections slide as you pass a cart.
 pub const GLSL_PROBE_BOX: str = r#"
 vec3 probeRay(vec3 c,vec3 P,vec3 R){
+  // At the centre itself nothing moves, and an axis-aligned ray never meets
+  // two of the walls: both would divide zero by zero.
+  if(length(P-c)<1e-4)return R;
+  R=mix(R,vec3(1e-5),lessThan(abs(R),vec3(1e-5)));
   float cov=smoothstep(.3,3.5,-c.z)*(1.-smoothstep(3.,6.,abs(c.x)));vec3 b=c+sign(R)*mix(vec3(6.3,5.8,6.),vec3(2.45,1.95,4.4),cov);if(R.y<0.)b.y=0.;
   // Outside the room there is no wall to aim for: far things see it as distant.
-  vec3 k=(b-P)/(R+vec3(1e-5)),e=abs(P-c)/abs(b-c);float far=smoothstep(.7,1.15,max(e.x,e.z));
+  vec3 k=(b-P)/R,e=abs(P-c)/max(abs(b-c),vec3(1e-3));float far=smoothstep(.7,1.15,max(e.x,e.z));
   return R+(P-c)*(1.-far)/clamp(min(k.x,min(k.y,k.z)),.85,7.);}
 "#
 
@@ -325,17 +346,31 @@ vec3 envSpec(vec3 P,vec3 R,float rough){return textureLod(uEnvCube,envRay(P,R),r
 float envLocal(GI gi,vec3 N){float p=lum(textureLod(uEnvCube,N,envLods()).rgb);return clamp((lum(gi.E)+.004)/(p+.004),.12,2.2);}
 "#
 
-pub const GLSL_BLUE_NOISE: str = r#"
-vec4 blueNoise(vec2 px){return texelFetch(uProcNormRM,ivec3(ivec2(px)&(textureSize(uProcNormRM,0).xy-1),23),0);}
-vec2 blueR2(vec2 px,float salt){return fract(blueNoise(px+salt*37.).rg+mod(frameIndex()+salt*11.,256.)*vec2(.7548777,.5698403));}
+/// The blurred AO target, RGBA8, as one 32-bit word: octahedral bent normal
+/// (7 + 7 bits), visibility (7), contact shadow (4), view depth (7). Depth is
+/// logarithmic in .8 m + z, so a step is always two thirds of the surface's rejection
+/// tolerance, and 45 m stands for everything beyond the prepass.
+pub const GLSL_AO_PACK: str = r#"
+vec4 packAo(vec2 oct,float vis,float cs,float z){uvec2 o=uvec2(sat(oct)*127.+.5);
+  uint w=o.x|(o.y<<7u)|(uint(sat(vis)*127.+.5)<<14u)|(uint(sat(cs)*15.+.5)<<21u)|(uint(sat(log2((.8+max(z,0.))*1.25)*.171256)*127.+.5)<<25u);
+  return vec4(uvec4(w,w>>8u,w>>16u,w>>24u)&255u)/255.;}
+void unpackAo(vec4 t,out vec2 oct,out vec2 occ,out float z){uvec4 b=uvec4(t*255.+.5);uint w=b.x|(b.y<<8u)|(b.z<<16u)|(b.w<<24u);
+  oct=vec2(uvec2(w,w>>7u)&127u)/127.;occ=vec2(float((w>>14u)&127u)/127.,float((w>>21u)&15u)/15.);z=.8*exp2(float(w>>25u)*.045978)-.8;}
 "#
 
-/// Capillary rings from rain. xy = slope, z = the crown's bright flash.
+/// Fixed to the screen. A pattern that moved would have to be averaged out by
+/// a history short enough to forget it. Needs uProcNormRM.
+pub const GLSL_BLUE_NOISE: str = r#"
+vec4 blueNoise(vec2 px){return texelFetch(uProcNormRM,ivec3(ivec2(px)&(textureSize(uProcNormRM,0).xy-1),23),0);}
+"#
+
+/// Capillary rings from rain. xy = slope, z = the crown's bright flash. `fp` is
+/// the pixel's width in metres: waves it cannot resolve leave before they alias.
 pub const GLSL_RIPPLES: str = r#"
-vec3 ring(vec2 p,float t,float sc){p*=sc;vec2 i=floor(p),f=fract(p)-.5;float r=h21(i+3.1),T=t*(.8+.5*r)+r*17.,a=fract(T);i+=floor(T)*7.73;
+vec3 ring(vec2 p,float t,float sc,float fp){float cyc=fp*sc*17.5,keep=1.-smoothstep(.10,.38,cyc);if(keep<=0.)return vec3(0.);p*=sc;vec2 i=floor(p),f=fract(p)-.5;float r=h21(i+3.1),T=t*(.8+.5*r)+r*17.,a=fract(T);i+=floor(T)*7.73;
   vec2 v=f-.5*(vec2(h21(i),h21(i+9.2))-.5);float l=length(v)+1e-4,x=l-(.23*sqrt(a)+.02);
-  float env=exp(-x*x*900.)*(1.-a)*(1.-a)*smoothstep(.5,.42,max(abs(f.x),abs(f.y)));
-  return vec3(v/l*cos(x*110.)*env,smoothstep(.05,.0,l)*smoothstep(.10,0.,a));}
+  float env=exp(-x*x*900.)*(1.-a)*(1.-a)*(1.-smoothstep(.42,.5,max(abs(f.x),abs(f.y))));
+  return vec3(v/l*cos(x*110.)*env,(1.-smoothstep(0.,.05,l))*(1.-smoothstep(0.,.10,a)))*keep;}
 "#
 
 /// The full-screen triangle vertex shader every post pass shares.

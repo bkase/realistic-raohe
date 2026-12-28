@@ -5,7 +5,7 @@ export function paint(ctx,photos,u,f,text,i,x,y,w,h) {
   const width = u[i], height = u[i+1], photo = u[i+4], count = u[i+5]
   ctx.save()
   ctx.fillStyle = color(u[i+2])
-  ctx.fillRect(x-2,y-2,w+4,h+4)
+  ctx.fillRect(x-4,y-4,w+8,h+8)
   ctx.translate(x,y)
   ctx.scale(w/width,h/height)
   ctx.beginPath()

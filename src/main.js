@@ -176,7 +176,7 @@ async function start() {
   const compact=params.has('compact') || /swiftshader|llvmpipe/i.test(gpu)
   const progress=loading.querySelector('progress')
   const small=mobile||compact
-  const assets=await loadAssets(small)
+  const assets=await loadAssets()
   const {module}=assets
   const {exports:e}=await WebAssembly.instantiate(module)
   e.__wasm_call_ctors()
@@ -199,7 +199,7 @@ async function start() {
     e.blood_free(ptr,inputBytes)
     e.blood_free(out,capacity)
   }
-  allocate(Math.max(assets.data[1].length,assets.data[2].length),(small?8:20)*MiB)
+  allocate(Math.max(assets.data[1].length,assets.data[2].length),(small?3:20)*MiB)
   function packet(status) {
     if (buffer!==e.memory.buffer) {
       buffer=e.memory.buffer
@@ -261,22 +261,37 @@ async function start() {
   if (meter) meter.id='frame-meter'
   const speaker=audio(module)
   listen(speaker)
-  let animation
+  let animation,resizeTimer
+  // Let CSS fit the last committed drawing buffer while browser toolbars
+  // animate. Commit the new size and pixel ratio together once they settle.
+  function resize() {
+    words[9]=innerWidth
+    words[10]=innerHeight
+    input[11]=devicePixelRatio
+  }
+  function scheduleResize() {
+    clearTimeout(resizeTimer)
+    resizeTimer=setTimeout(resize,mobile||coarse||navigator.maxTouchPoints?130:55)
+  }
+  resize()
+  addEventListener('resize',scheduleResize)
   addEventListener('pagehide',event=>{
     if (!event.persisted) {
+      removeEventListener('resize',scheduleResize)
+      clearTimeout(resizeTimer)
       cancelAnimationFrame(animation)
       e.rm_close(h)
       free()
     }
   })
   function frame(now) {
-    words[9]=innerWidth;words[10]=innerHeight;input[11]=devicePixelRatio
     slab.set(words)
     const i=packet(e.rm_tick(h,now,ptr,words.length,out,capacity/4))
     words[12]&=3
     words[19]=0
     input[1]=input[2]=input[3]=input[6]=input[7]=0
-    if (view.width!==u[i] || view.height!==u[i+1]) {view.width=u[i];view.height=u[i+1]}
+    if (view.width!==u[i]) view.width=u[i]
+    if (view.height!==u[i+1]) view.height=u[i+1]
     gpuHost.run(out,capacity)
     for(let j=0;j<6;j++) market.pose[j]=f[i+2+j]
     market.sheltered=!!u[i+8];market.parasol=!!u[i+9];market.steps=u[i+10]

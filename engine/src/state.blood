@@ -13,7 +13,9 @@ priv const FIRST_VOLUME: u32 = 39
 priv const LAST_VOLUME: u32 = FIRST_VOLUME + 4
 priv const MIB: u64 = 1024 * 1024
 priv const BUILD_WORDS: u64 = 20 * MIB / 4
-priv const SMALL_BUILD_WORDS: u64 = 8 * MIB / 4
+// A phone streams 2 MiB of geometry at a time. Its largest asset packet
+// carries the 512px pavement pair and their 128px copies (2.125 MiB).
+priv const SMALL_BUILD_WORDS: u64 = 3 * MIB / 4
 priv const TICK_WORDS: u64 = 4 * MIB / 4
 priv const SMALL_TICK_WORDS: u64 = MIB / 4
 
@@ -29,6 +31,7 @@ pub struct EngineState {
     pub stage: u32 = 0
     pub shader_cursor: u64 = 0
     pub sign_count: u32 = 0
+    pub ticker: GateTicker = GateTicker {}
     pub gi: Option<raohe.lighting.Irradiance> = .None
     pub options: raohe.sim.QualityOptions
     pub small: bool
@@ -54,6 +57,9 @@ pub struct EngineState {
     pub width: u32 = 0
     pub height: u32 = 0
     pub history: bool = false
+    pub exposure_ready: bool = false
+    pub last_tier: u32 = 0
+    pub shelter_smooth: f32 = 0.0
     pub bounce: bool = false
     pub budget_clock: f64 = 0.0
 }
@@ -161,7 +167,7 @@ priv fn build_stage(mut s: EngineState, input: [u32], mut w: CommandWriter, mut 
         s.options.scale = std.f32.from_bits(input[0])
         s.quality = raohe.sim.QualityState.new(s.options)
         let size = if s.small { raohe.art.SIZE_MOBILE } else { raohe.art.SIZE_DESKTOP }
-        s.synth = .Some(raohe.art.Synth.new(size))
+        s.synth = .Some(raohe.art.Synth.new(raohe.art.SIZE_DESKTOP))
         surface_arrays(mut w, mut out, size.to_u32(), s.small)
     } else if stage == 1 || stage == GUARDIAN_STAGE {
         w.request(if stage == 1 { GROUND_IMAGES } else { GUARDIAN_DATA })
@@ -172,7 +178,7 @@ priv fn build_stage(mut s: EngineState, input: [u32], mut w: CommandWriter, mut 
         upload_layer(mut w, mut out, synth, stage - 1)
         if stage < 24 { s.synth = .Some(move synth) }
     } else if stage == 25 {
-        raohe.world.build_architecture(mut s.scene, s.ids, s.seed)
+        s.ticker.row = raohe.world.build_architecture(mut s.scene, s.ids, s.seed).to_u32()
     } else if stage == 26 {
         raohe.world.build_temple(mut s.scene, s.ids, s.seed)
         if !s.small { s.stage += 3 }
@@ -197,7 +203,7 @@ priv fn build_stage(mut s: EngineState, input: [u32], mut w: CommandWriter, mut 
         raohe.stalls.build_dining(mut s.scene, s.ids, raohe.world.dining())
     } else if stage == 34 {
         s.sign_count = s.scene.sign_jobs.len().to_u32()
-        materials(mut w, mut out, mut s.scene, s.small)
+        materials(mut w, mut out, mut s.scene, s.small, mut s.ticker)
         s.scene.sign_jobs = []
         s.scene.materials.rows = []
     } else if stage == 38 {
@@ -265,6 +271,7 @@ pub fn EngineState.asset(mut state: EngineState, id: u32, bytes: [u8], mut out: 
             return publish(mut state, w, mut out, STATUS_ERROR)
         }
         asphalt(mut synth, bytes)
+        if state.small { synth = mobile_ground(mut w, mut out, synth) }
         upload_layer(mut w, mut out, synth, 0)
         state.synth = .Some(move synth)
     } else {

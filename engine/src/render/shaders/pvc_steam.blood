@@ -1,12 +1,16 @@
-// Clear PVC rain curtains and cooking steam. Both read the opaque scene from
-// units 15 and 16 respectively: RGB radiance, alpha = view depth.
+// Clear PVC rain curtains and cooking steam.
 //
-// Curtain    replaces what is behind it: blend (ONE, ZERO, ZERO, ONE), which
-//            keeps the depth stored in alpha. UVs are metres, u across and
-//            v up; the material's uvScale converts them (0 leaves them alone).
-// Steam      (ONE, ONE_MINUS_SRC_ALPHA, ZERO, ONE), no depth write.
-//            Per-instance rows: aRow0 = base.xyz, radius at the base,
-//            aRow1 = height, density, kind (0 steam, 1 smoke), seed.
+// Curtain    reads the opaque scene from unit 15: RGB radiance, alpha = view
+//            depth. It replaces what is behind it: blend (ONE, ZERO, ZERO, ONE),
+//            which keeps the depth stored in alpha. It writes depth, so of two
+//            sheets the nearer one stays. UVs are metres, u across and v up;
+//            the material's uvScale converts them (0 leaves them alone).
+//            Opacity is how much of the sheet's own surface covers the view.
+// Steam      (ONE, ONE_MINUS_SRC_ALPHA, ZERO, ONE), no depth attachment: it
+//            fades against uSceneDepth itself. One quad per puff.
+//            aRow0 = the source's base.xyz, radius
+//            aRow1 = height a puff climbs, density, kind (0 steam, 1 smoke),
+//                    phase (puffs of one source spread it over 0 to 1)
 //            The vertex buffer is any quad whose UVs run 0 to 1.
 namespace raohe.shaders
 
@@ -37,32 +41,37 @@ vec4 running(vec2 q,float t){float k=17.,id=floor(q.x*k),r=h11(id+4.7);if(r<.35)
   float per=5.+9.*h11(id*1.7),T=t/per+r*7.,a=fract(T),seed=h21(vec2(id,floor(T))),y=1.9-2.6*(a*a*(.55+.45*a)+.012*sin(a*70.+seed*9.));
   float x=(fract(q.x*k)-.5+.30*(seed-.5)+.14*sin(q.y*17.+seed*20.)+.05*sin(q.y*43.))/k;vec4 o=lens(vec2(x,(q.y-y)*(q.y>y?.62:1.)),.0062+.004*seed);
   float behind=q.y-y;if(behind>0.&&behind<.9){float c=floor(q.y*150.),e=h21(vec2(c,id));o=over(o,lens(vec2(x+(e-.5)*.003,(fract(q.y*150.)-.5)/150.),.0026*e*(1.-behind/.9)+1e-4));
-    float film=smoothstep(.0042,.001,abs(x))*(1.-behind/.9);o.xy+=vec2(sign(x),0.)*film*.22*(1.-o.z);o.z=max(o.z,film*.35);}
+    float film=(1.-smoothstep(.001,.0042,abs(x)))*(1.-behind/.9);o.xy+=vec2(sign(x),0.)*film*.22*(1.-o.z);o.z=max(o.z,film*.35);}
   return o;}
 
 void main(){
   Mat m=fetchMat(vMat,0u);
   vec3 V=normalize(eyePos()-vP),N=normalize(vN);if(dot(N,V)<0.)N=-N;
-  vec2 q=vUv*(m.uvS.x==0.?vec2(1.):m.uvS)+m.uvB;float wet=openSky(vP.xz+N.xz*.2,vP.y)*uParams.w,seen=mix(.25,1.,wet);
+  vec2 q=vUv*(m.uvS.x==0.?vec2(1.):m.uvS)+m.uvB;float wet=openSky(vP.xz+N.xz*.2,vP.y)*uParams.w,seen=mix(.7,1.,wet);
   // The sheet hangs in soft vertical folds.
   vec3 side=normalize(vec3(-N.z,1e-4,N.x));float fold=sin(q.x*11.+1.7*sin(q.x*3.1)+.35*q.y)*.10+sin(q.x*29.+q.y*2.)*.03;N=normalize(N+side*fold);
   float fw=length(fwidth(q));vec4 d=vec4(0.);
-  if(fw<.012){d=clinging(q,95.,1.-.5*seen);d=over(d,clinging(q+3.3,210.,1.-.62*seen));}
-  if(fw<.02&&wet>.05)d=over(d,running(q,uTime));
-  d*=1.-smoothstep(.006,.02,fw);
+  // Each size of bead leaves once the pixel can no longer hold its shape.
+  float big=1.-smoothstep(.005,.013,fw),small=1.-smoothstep(.0025,.0065,fw),run=(1.-smoothstep(.006,.016,fw))*smoothstep(.02,.2,wet);
+  if(big>0.)d=clinging(q,58.,1.-.46*seen)*big;
+  if(small>0.)d=over(d,clinging(q+3.3,128.,1.-.60*seen)*small);
+  if(run>0.)d=over(d,running(q,uTime)*run);
   vec2 uv=gl_FragCoord.xy*uViewport.zw;float z=1./gl_FragCoord.w,nv=sat(dot(N,V));
   vec3 Nv=mat3(uView)*N;
   // A drop is a short lens: it shows the scene upside down.
   vec2 off=(Nv.xy*.010*fold*8.-d.xy*d.z*.085)/max(z*.6,.7)*vec2(uViewport.y*uViewport.z,1.),to=clamp(uv+off,vec2(.002),vec2(.998));
-  vec4 bg=textureLod(uScreenAux,to,mix(1.3,.0,d.z));
+  vec4 bg=textureLod(uScreenAux,to,mix(.6,.0,d.z));
   if(bg.a<z-.03)bg=textureLod(uScreenAux,uv,0.);
   vec3 c=bg.rgb*mix(m.base*vec3(.90,.925,.93),vec3(.97),d.z)*(1.-.78*d.w*d.z);
   GI gi=gather(vP,N,N);vec3 R=reflect(-V,normalize(N+side*d.x*d.z*.9+vec3(0,1,0)*d.y*d.z*.9));
-  float F=.04+.96*pow(1.-nv,5.);vec3 env=envSpec(vP,R,.10);
-  // Haze of scuffs lights up when a lamp is behind the sheet.
-  c=c*(1.-F)+env*F*envLocal(gi,N)+(gi.back*.030+gi.E*.012)*(1.-d.z);
-  if(!(c.r+c.g+c.b<1e4))c=bg.rgb;
-  oColor=vec4(min(c,vec3(64.)),1.);
+  float F=.04+.96*pow(max(1.-nv,0.),5.);vec3 env=envSpec(vP,R,.10);
+  // Haze of scuffs lights up when a lamp is behind the sheet. A bead gathers
+  // the light from above into a bright crescent low on its far side.
+  c=c*(1.-F)+env*F*envLocal(gi,N)+(gi.back*.070+gi.E*.040)*(1.-d.z)+(gi.back+gi.E)*.34*d.z*smoothstep(.30,.75,dot(d.xy,vec2(.42,-.80)));
+  // The plastic is mostly clear: its tint, haze and gloss cover the view only as
+  // far as the material says. Beads of water are solid little lenses.
+  c=mix(bg.rgb,c,max(clamp(m.opacity*1.4,.25,1.),d.z*.85));
+  oColor=vec4(storable(c),1.);
 }
 "#
 
@@ -70,58 +79,70 @@ priv const STEAM_VS: str = r#"
 layout(location=2) in vec2 aUv;
 layout(location=5) in vec4 aRow0;
 layout(location=6) in vec4 aRow1;
-out vec3 vP;
-flat out vec4 vBase;
-flat out vec4 vKind;
+uniform usampler3D uLightIds;
+uniform sampler2D uLightTable;
+out vec2 vQ;
+out float vZ;
+flat out vec4 vLit;
+flat out vec4 vPuff;
 void main(){
-  vec3 eye=eyePos(),w=aRow0.xyz+vec3(0.,aRow1.x*.5,0.)-eye;vec2 q=aUv*2.-1.;
-  float R=aRow0.w*3.4+aRow1.x*.16;vec3 r=normalize(vec3(-w.z,1e-5,w.x)),f=normalize(w),u=normalize(mix(vec3(0,1,0),cross(r,f)*sign(cross(r,f).y+1e-6),.35));
-  vP=aRow0.xyz+vec3(0.,aRow1.x*.5,0.)+r*q.x*R+u*q.y*(aRow1.x*.55+R*.25);
-  vBase=aRow0;vKind=aRow1;gl_Position=uViewProj*vec4(vP,1.);
-  if(length(w)>26.)gl_Position=vec4(2.,2.,2.,1.);
+  vQ=aUv*2.-1.;vZ=0.;vLit=vec4(0.);vPuff=vec4(0.);gl_Position=vec4(2.,2.,2.,1.);
+  float H=max(aRow1.x,.05),smoke=sat(aRow1.z),seed=fract(aRow1.w*7.31+aRow0.x*3.7+aRow0.z*5.3),turn=6.2832*fract(seed*13.7+aRow1.w*5.),t=uTime;
+  // Climb, spread and dissolve, then start over at the pot. The puff is clear
+  // at both ends of its life, so nothing shows where it wraps around.
+  float age=fract(t*(.41+.28*seed)+aRow1.w),a=smoothstep(0.,.12,age)*(1.-smoothstep(.38,1.,age));
+  float size=.065+.58*max(aRow0.w-.04,0.)+min(H*.57,.72)*age;
+  vec3 p=aRow0.xyz+vec3(cos(turn),0.,sin(turn))*aRow0.w*.55;
+  p.y+=age*H*(.66+.37*seed);
+  vec2 sway=vec2(.25*sin(t*.93+p.z+seed*3.)-.12,.21*cos(t*1.14+p.x+seed))*H*.86;p.xz+=age*sway;
+  vec3 eye=eyePos(),w=p-eye;float far=length(w);vec4 c=uViewProj*vec4(p,1.);
+  a*=smoothstep(.3,1.,c.w)*(1.-smoothstep(17.,23.,far));
+  if(a<.002||c.w<.2)return;
+  // Lit once per puff, by the volume and by its two nearest lamps, with a
+  // forward lobe: steam glows when the bulb hangs behind it.
+  vec3 V=w/far,u=gridUvw(p),L=shBacklight(textureLod(uGiShR,u,0.),textureLod(uGiShG,u,0.),textureLod(uGiShB,u,0.),-V)*.8,D=vec3(0.);
+  ivec3 g=textureSize(uLightIds,0);uvec4 ids=texelFetch(uLightIds,clamp(ivec3(u*vec3(g)),ivec3(0),g-1),0);
+  for(int j=0;j<2;j++){int id=int(ids[j]);if(id==0)break;vec4 l=texelFetch(uLightTable,ivec2(0,id),0);vec3 I=texelFetch(uLightTable,ivec2(1,id),0).rgb,d=l.xyz-p;float d2=dot(d,d),mu=dot(d,V)*inversesqrt(d2+1e-5);
+    D+=I*sq(sat(1.-d2/(l.w*l.w)))/(d2+.26)*(.05+.13*pow(sat(.5+.5*mu),4.));}
+  L=min(L,vec3(2.))*.6+capped(D,1.6)*.8+vec3(.110,.132,.165);
+  // White vapour mixes the lamps' colours. Smoke is brown and swallows light.
+  L=mix(L,vec3(lum(L)),.35)*mix(vec3(.95,.98,1.05),vec3(.42,.38,.34),smoke);
+  // A bowl gives off a thin wisp, a pot a column.
+  vLit=vec4(L,a*aRow1.y*mix(.5,1.,smoothstep(.4,.7,H)));vPuff=vec4(seed*61.,age,size,turn+(seed-.5)*2.4*age);
+  vec3 rt=vec3(uView[0].x,uView[1].x,uView[2].x),up=vec3(uView[0].y,uView[1].y,uView[2].y);
+  c=uViewProj*vec4(p+rt*vQ.x*size+up*vQ.y*size*1.35,1.);vZ=c.w;gl_Position=c;
 }
 "#
 
 priv const STEAM_FS: str = r#"
-in vec3 vP;
-flat in vec4 vBase;
-flat in vec4 vKind;
-uniform sampler2D uSceneColor;
-uniform usampler3D uLightIds;
+in vec2 vQ;
+in float vZ;
+flat in vec4 vLit;
+flat in vec4 vPuff;
+uniform sampler2D uSceneDepth;
 uniform sampler3D uSteamNoise;
+layout(location=0) out vec4 oColor;
 // Trilinear filtering supplies all eight lattice samples at once. Warp
 // just the fractional part to retain the smoothstep noise kernel.
 float plumeNoise(vec3 x){
   vec3 f=fract(x);return textureLod(uSteamNoise,(floor(x)+f*f*(3.-2.*f)+.5)/64.,0.).r;}
-uniform sampler2D uLightTable;
-layout(location=0) out vec4 oColor;
 void main(){
-  vec3 eye=eyePos(),rd=normalize(vP-eye),q=eye-vBase.xyz;float H=vKind.x,smoke=vKind.z,seed=vKind.w*17.3,t=uTime;
-  // Closest approach of the ray to the column's axis; the plume is a tapered
-  // gaussian around it, so its optical depth needs no long march.
-  float A=dot(rd.xz,rd.xz)+1e-4,sc=-dot(q.xz,rd.xz)/A;vec3 c=q+rd*sc;float y=c.y/H;
-  if(y<-.05||y>1.05||sc<.05)discard;
-  float r=vBase.w*(1.+2.4*sat(y)),od=0.;
-  // Reject the portion hidden behind the stall before the sixteen 3D
-  // noise samples. The same soft intersection still feathers the rim.
-  float zs=dot(vP-eye,-vec3(uView[0].z,uView[1].z,uView[2].z))*sc/max(length(vP-eye),1e-3),scene=textureLod(uSceneColor,gl_FragCoord.xy*uViewport.zw,0.).a;
-  if(zs<=.25||scene-zs<=-r*.8)discard;
-  vec2 lean=vec2(.16*sin(t*.9+seed)-.10,.13*cos(t*1.1+seed))*y*y*H;
-  int n=uParams.z>1.5?2:4;float jit=ignT(gl_FragCoord.xy);
-  for(int i=0;i<n;i++){float s=((float(i)+jit)/float(n)*2.-1.)*1.7*r;vec3 p=c+rd*s;float yy=p.y/H;if(yy<0.||yy>1.)continue;
-    vec2 x=p.xz-lean;vec3 w=vec3(x*7.5,p.y*3.2-t*(1.15-.35*smoke))+seed;
-    float curl=plumeNoise(w*.8),f=.55*plumeNoise(w+curl*1.6)+.30*plumeNoise(w*2.3+vec3(0.,0.,-t*.9))+.15*plumeNoise(w*4.9);
-    float g=exp(-dot(x,x)/(r*r));od+=smoothstep(.30,.78,f+.32*g-.16*yy)*g*smoothstep(0.,.07,yy)*sq(1.-yy);}
-  od*=vKind.y*3.4*2.*1.7*r/float(n);
-  od*=smoothstep(-r*.8,r*.8,scene-zs)*smoothstep(.25,.9,zs);
-  float a=1.-exp(-od);if(a<.002)discard;
-  // Lit by the volume, plus the two nearest lamps with a forward Mie lobe.
-  vec3 P=vBase.xyz+c,uvw=gridUvw(P);vec4 sr=textureLod(uGiShR,uvw,0.),sg=textureLod(uGiShG,uvw,0.),sb=textureLod(uGiShB,uvw,0.);
-  vec3 L=shBacklight(sr,sg,sb,-rd)*.8+vec3(.006,.008,.014);
-  ivec3 g=textureSize(uLightIds,0);uvec4 ids=texelFetch(uLightIds,clamp(ivec3(uvw*vec3(g)),ivec3(0),g-1),0);
-  for(int j=0;j<2;j++){int id=int(ids[j]);if(id==0)break;vec4 l=texelFetch(uLightTable,ivec2(0,id),0);vec3 I=texelFetch(uLightTable,ivec2(1,id),0).rgb,d=l.xyz-P;float d2=dot(d,d),mu=dot(d,rd)*inversesqrt(d2+1e-5);
-    L+=I*sq(sat(1.-d2/(l.w*l.w)))/(d2+.12)*(.045+.14*pow(sat(.5+.5*mu),6.));}
-  oColor=vec4(L*mix(vec3(.93,.95,1.),vec3(.40,.37,.34),smoke)*a,a);
+  float dd=dot(vQ,vQ);if(dd>=1.)discard;
+  // Feather where the puff meets the counter, the pot or a curtain.
+  float size=vPuff.z,room=linearZ(texelFetch(uSceneDepth,ivec2(gl_FragCoord.xy),0).r)-vZ,soft=smoothstep(-.25*size,.75*size,room);
+  if(soft<=0.)discard;
+  // Two or three slices through slowly churning noise, in puff space so that
+  // the billows travel and turn with it. Only its peaks condense: threads and
+  // curls with clear air between them, not a milky disc. No per-frame dither,
+  // steam sparkles with it.
+  float cs=cos(vPuff.w),sn=sin(vPuff.w);vec2 e=mat2(cs,sn,-sn,cs)*vQ;
+  vec3 q=vec3(e*vec2(4.4,3.3)+vPuff.x,vPuff.x*.37+vPuff.y*5.7+uTime*.6);q.y-=uTime*1.1;
+  q.xy+=(plumeNoise(q*1.34+11.3)-.5)*1.45;
+  int n=uParams.z>1.5?2:3;float od=0.;
+  for(int i=0;i<n;i++){vec3 x=q+vec3(0.,0.,float(i)*.72);od+=smoothstep(.56,1.08,plumeNoise(x)+.55*plumeNoise(x*2.9+8.)-.51*dd);}
+  float a=1.-exp(-od/float(n)*(1.-dd)*soft*vLit.a*.38);
+  if(a<.002)discard;
+  oColor=vec4(vLit.rgb*a,a);
 }
 "#
 
@@ -144,17 +165,17 @@ pub fn pvc_fs() -> str {
     s
 }
 
-/// Steam and smoke columns, vertex stage. One quad per plume.
+/// Steam and smoke, vertex stage. One quad per rising puff.
 pub fn steam_vs() -> str {
     let s = begin()
+    s.push(GLSL_GI)
     s.push(STEAM_VS)
     s
 }
 
-/// Steam and smoke columns, fragment stage.
+/// Steam and smoke, fragment stage.
 pub fn steam_fs() -> str {
     let s = begin()
-    s.push(GLSL_GI)
     s.push(STEAM_FS)
     s
 }

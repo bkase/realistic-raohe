@@ -46,11 +46,11 @@ async function ground(size) {
   } finally { release(ctx) }
 }
 
-export async function loadAssets(small) {
+export async function loadAssets() {
   const [module,photos,road,lions] = await Promise.all([
     bytes('raohe.wasm').then(WebAssembly.compile),
     Promise.all(['food','cooking','cooking-produce','dining','architecture/shops'].map(name=>image(name+'.webp'))),
-    ground(small?128:512),
+    ground(512),
     bytes('architecture/guardians.bin'),
     document.fonts.load('700 36px Market'),
     document.fonts.load('700 36px Brush')

@@ -71,7 +71,7 @@ priv fn print_sign(mut s: raohe.geometry.SceneBuilder, move job: raohe.geometry.
 
 @derive(Copy)
 priv struct Signs {
-    marquee: u16, alternate: u16, board: u16, crop: u16, price: u16, vertical: u16, light: u32
+    marquee: u16, alternate: u16, board: u16, price: u16, vertical: u16, light: u32
 }
 
 priv fn shop_signs(mut s: raohe.geometry.SceneBuilder, id: u32) -> Signs {
@@ -94,7 +94,7 @@ priv fn shop_signs(mut s: raohe.geometry.SceneBuilder, id: u32) -> Signs {
     glyph(mut alt, "$$${m.price}", 898.0, 109.0, 76.0, 0xffce6a)
     let menu = raohe.geometry.SignJob { id: 0, width: 512, height: 256, background: 0xfff1cf,
         foreground: 0x261613, accent: m.accent, menu: .Some(id) }
-    // Reserve the left portion for the separate, inset photo quad.
+    // Rasterize the photo and lettering together. The cutlet uses cooking.webp.
     menu.photo = .Some(if id == 10 { 16 + m.cell } else { m.cell })
     glyph(mut menu, m.subtitle, 375.0, 37.0, 33.0, m.accent)
     glyph(mut menu, m.item, 375.0, 99.0, 41.0, 0x261613)
@@ -118,16 +118,13 @@ priv fn shop_signs(mut s: raohe.geometry.SceneBuilder, id: u32) -> Signs {
         foreground: 0xfff4c6, accent: m.fg, menu: .Some(id) }
     glyph(mut banner, m.title, 96.0, 272.0, 80.0, 0xfff4c6, true)
     Signs { marquee: print_sign(mut s, move main, 1.48), alternate: print_sign(mut s, move alt, 1.07),
-        board: print_sign(mut s, move menu, 0.63),
-        // There is no cutlet in food.webp. Use the fried crust in cooking.webp.
-        crop: photo(mut s, if id == 10 { 1 } else { 0 }, m.cell, true), price: print_sign(mut s, move price, 0.34),
+        board: print_sign(mut s, move menu, 0.63), price: print_sign(mut s, move price, 0.34),
         vertical: print_sign(mut s, move banner, 0.39), light: m.light }
 }
 
 priv fn menu_board(mut s: raohe.geometry.SceneBuilder, signs: Signs, p: raohe.core.Vec3, w: f32, h: f32, yaw: f32 = 0.0, tilt: f32 = 0.0) {
     pose(mut s, p, yaw, tilt)
     face(mut s, signs.board, v(0.0, 0.0, 0.0), w, h)
-    face(mut s, signs.crop, v(-0.262 * w, 0.0, 0.001), 0.424 * w, 0.86 * h)
     s.pop_mat()
 }
 

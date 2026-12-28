@@ -356,7 +356,7 @@ priv fn temple_gilt_board() -> raohe.MaterialDef {
 
 // The grand plaque reads from right to left, as it does over the real door.
 priv fn temple_title(mut scene: raohe.geometry.SceneBuilder) -> u16 {
-    let job = raohe.geometry.SignJob { id: 0, width: 832, height: 208, background: 0x5c0f0c, foreground: 0xffce68, accent: 0xe59644 }
+    let job = raohe.geometry.SignJob { id: 0, width: 832, height: 208, background: 0x340f0c, foreground: 0xffce68, accent: 0xe59644 }
     for i in 0..5 {
         temple_glyph(mut job, TEMPLE_NAME[i], 416.0 + (2.0 - i.to_f32()) * 146.0, 154.0, 141.0, 0xffce68, 0x210605, 5.0)
     }

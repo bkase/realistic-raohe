@@ -7,8 +7,16 @@ priv const SIDES: [f32; 2] = [-1.0, 1.0]
 priv fn v(x: f32, y: f32, z: f32) -> raohe.core.Vec3 { raohe.core.v3(x, y, z) }
 priv fn q(r: f32, h: f32) -> raohe.core.Vec2 { raohe.core.v2(r, h) }
 
+// Primitive builders halve these counts again on mobile. Keep at least
+// 20 actual sides on broad silhouettes, including matching rims and lids.
+priv fn round_sides(reduced: bool, n: u32, radius: f32) -> u32 {
+    if !reduced { return n }
+    if radius >= 0.10 || n >= 40 { return std.num.max(40, n) }
+    std.num.max(6, n / 2)
+}
+
 priv fn post(mut s: raohe.geometry.SceneBuilder, m: u16, p: raohe.core.Vec3, r: f32, h: f32, n: u32 = 12) {
-    let sides = if s.reduced { std.num.max(n / 2, 6) } else { n }
+    let sides = round_sides(s.reduced, n, r)
     raohe.geometry.add_cylinder(mut s, p, r, h, sides, m)
 }
 
@@ -76,7 +84,9 @@ priv fn bend(mut s: raohe.geometry.SceneBuilder, m: u16, points: [raohe.core.Vec
 }
 
 priv fn vessel(mut s: raohe.geometry.SceneBuilder, m: u16, p: raohe.core.Vec3, profile: [raohe.core.Vec2], n: u32 = 24) {
-    let sides = if s.reduced { std.num.max(6, n / 2) } else { n }
+    let radius: f32 = 0.0
+    if s.reduced { for point in profile { radius = radius.max(point.x) } }
+    let sides = round_sides(s.reduced, n, radius)
     raohe.geometry.add_lathe(mut s, p, profile, sides, m)
 }
 
@@ -86,7 +96,7 @@ priv fn hoop(mut s: raohe.geometry.SceneBuilder, m: u16, p: raohe.core.Vec3, r: 
 
 priv fn oval(mut s: raohe.geometry.SceneBuilder, m: u16, p: raohe.core.Vec3, rx: f32, ry: f32, rz: f32, n: u32 = 12) {
     s.push_trs(p, v(0.0, 0.0, 0.0), v(rx, ry, rz))
-    let sides = if s.reduced { std.num.max(6, n / 2) } else { n }
+    let sides = round_sides(s.reduced, n, rx.max(rz))
     raohe.geometry.add_sphere(mut s, v(0.0, 0.0, 0.0), 1.0, sides, sides / 2, m)
     s.pop_mat()
 }
@@ -165,8 +175,8 @@ priv fn glaze(mut s: raohe.geometry.SceneBuilder, color: u32, rough: f32 = 0.24)
 
 // Assets are laid out from top left. Inset each crop for filtered sampling.
 priv fn crop(mut m: raohe.MaterialDef, page: u32, cell: u32) {
-    let n: u32 = if page == 0 { 4 } else { 3 }
-    let inset: f32 = if page == 0 { 0.012 } else { 0.022 }
+    let n: u32 = 3
+    let inset: f32 = 0.022
     let scale = (1.0 - inset * 2.0) / n.to_f32()
     m.tex_source = 2
     m.tex_layer = page
@@ -174,15 +184,12 @@ priv fn crop(mut m: raohe.MaterialDef, page: u32, cell: u32) {
     m.uv_bias = q(((cell % n).to_f32() + inset) / n.to_f32(), ((n - 1 - cell / n).to_f32() + inset) / n.to_f32())
 }
 
-// `print` is a backlit menu photograph, whichever sheet it is cut from.
-priv fn photo(mut s: raohe.geometry.SceneBuilder, page: u32, cell: u32, print: bool = false) -> u16 {
+priv fn photo(mut s: raohe.geometry.SceneBuilder, page: u32, cell: u32) -> u16 {
     let m = food_material(0xffffff, 0.28)
     // Frying oil in these shots is far more orange than the crust it leaves.
     let crust = (page == 1 && (cell == 6 || cell == 7)) || (page == 3 && cell == 6)
     m.base_color = if page == 1 && cell == 7 { v(1.16, 1.22, 1.24) } else if crust { v(1.30, 1.62, 2.10) } else { v(1.22, 1.20, 1.16) }
-    if page == 0 || print {
-        m = raohe.MaterialDef { roughness: 0.51, emissive: v(0.34, 0.32, 0.29) }
-    } else if (page == 1 || page == 3) && cell <= 2 {
+    if (page == 1 || page == 3) && cell <= 2 {
         let steel = cell == 0 || (page == 1 && cell == 1)
         m = raohe.MaterialDef { roughness: if cell == 2 && page == 1 { 0.58 } else { 0.29 },
             shader_mode: if steel { 4 } else { 0 }, metallic: if steel { 0.87 } else { 0.04 },

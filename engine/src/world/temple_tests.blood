@@ -417,6 +417,7 @@ test "signs carry the temple's names and point at their own jobs" {
             last = best
         }
         if text == "福" { fortune = true }
+        if text == "宮祐慈山松" { assert job.background == 0x340f0c }
         for w in wanted { if text == w { seen += 1 } }
         let users: u64 = 0
         for row in scene.materials.rows { if row.tex_source == 1 && row.tex_layer == job.id { users += 1 } }
